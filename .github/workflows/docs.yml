@@ -52,21 +52,17 @@ jobs:
 
       - run: pnpm --dir lagrange/packages/webui install --no-frozen-lockfile
       - run: pnpm --dir lagrange/packages/webui build:docs:all
-      # Built from inside the lagrange checkout: bundle discovery is cwd
-      # packages/webui. LAGRANGE_SKIP_LIVE drops the live-demo lane; midori's
-      # docs carry no live TSX examples, so nothing real is skipped.
-      # LAGRANGE_WEBUI_STRICT (lagrange #237) turns a skipped or failed webui
-      # lane into a build failure -- the engine-side belt behind the assert
-      # below. The toml carries the cname, so lagrange emits _site/CNAME and no
-      # manual echo step is needed.
-      # lagrange v0.3.48 ships no Cargo.lock, so a fresh resolve takes the newest
-      # 0.6.x of hikari-components. 0.6.5 is unusable from the registry: its
-      # published .scss files cannot resolve their own imports (the build stops
-      # at @use variables), so the webui lane dies before lagrange runs. Pin the
-      # last version that resolves until hikari ships a fixed crate; this step
-      # disappears with that release.
-      - name: Pin hikari-components to the last version whose SCSS resolves
-        run: cargo update --manifest-path lagrange/Cargo.toml -p hikari-components --precise 0.6.4
+
+      # lagrange v0.3.48 ships no Cargo.lock, so the build takes the newest of
+      # every "^0.6" in its manifest. hikari-components 0.6.5 compiles its own
+      # component stylesheets through tairitsu-macros scss!; with the newest
+      # tairitsu-macros (0.6.6 and later) those sixteen stylesheets stop
+      # resolving their imports and the crate fails to build. Pin the macro line
+      # to the last version the crate was released against. Delete this step
+      # when hikari ships a components release that builds against the current
+      # macros, or when lagrange ships a tag with a Cargo.lock.
+      - name: Pin tairitsu-macros to the line hikari-components was built against
+        run: cargo update --manifest-path lagrange/Cargo.toml -p tairitsu-macros --precise 0.6.5
 
       - name: Build docs through the webui lane
         env:
