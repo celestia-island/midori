@@ -53,16 +53,6 @@ jobs:
       - run: pnpm --dir lagrange/packages/webui install --no-frozen-lockfile
       - run: pnpm --dir lagrange/packages/webui build:docs:all
 
-      # lagrange v0.3.48 ships no Cargo.lock, so the build takes the newest of
-      # every "^0.6" in its manifest. hikari-components 0.6.5 compiles its own
-      # component stylesheets through tairitsu-macros scss!; with the newest
-      # tairitsu-macros (0.6.6 and later) those sixteen stylesheets stop
-      # resolving their imports and the crate fails to build. Pin the macro line
-      # to the last version the crate was released against. Delete this step
-      # when hikari ships a components release that builds against the current
-      # macros, or when lagrange ships a tag with a Cargo.lock.
-      - name: Pin tairitsu-macros to the line hikari-components was built against
-        run: cargo update --manifest-path lagrange/Cargo.toml -p tairitsu-macros --precise 0.6.5
 
       - name: Build docs through the webui lane
         env:
