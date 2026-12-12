@@ -1,0 +1,31 @@
+# What the chest board must look like at one instant.
+#
+# The two material modes are the point: the enclosure declares `holographic` and
+# is drawn in the plugin's flat colour, while the two pumps declare `native` and
+# keep the materials their file came with. An independent review deleted the
+# `native` handling and got a picture where the pumps turned white — and nothing
+# in the repository noticed, because this scene had no spec and no lane.
+at = 0.4
+
+size = [1280, 720]
+
+[[samples]]
+name = "the background"
+at = [40, 20]
+color = "#0b1020"
+
+[[counts]]
+name = "the enclosure, in the holographic colour"
+color = "#7fd4ff"
+at_least = 5000
+
+# The stand-in assets are the repository's own `cube.glb`, whose material is a
+# dark grey. A native model shows it — **lit**, because a PBR material's
+# appearance is a function of the light, and an unlit `#363636` was showing the
+# albedo flat. The scene renders with `Tonemapping::None`, so the engine's
+# default sun is deliberately dim: #828282 is a lit grey with room above it,
+# where a "sunlight" 9,000 lux clipped the same surface to pure white.
+[[counts]]
+name = "the two pumps, in their own material, under the default sun"
+color = "#828282"
+at_least = 2000

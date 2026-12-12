@@ -1,0 +1,58 @@
+# Two poses and a state machine that fades between them.
+#
+# `walk` holds the cube at x = -1.5 and `run` at +1.5. The machine starts on
+# `walk` and switches to `run` at two seconds with a one-second cross-fade, so
+# between 2 s and 3 s the cube is *between* the two poses — which is what a
+# blend is, and what a scene without one cannot show.
+#
+# The machine has to be written above the tracks that name its states: a track
+# that waits for a machine to appear would do nothing with no way to say so, so
+# the document order is the answer (the mount refuses the other order by name).
+schema = 1
+id = "gait"
+
+[window]
+title = "midori — gait"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "walker"
+kind = "model.gltf"
+[nodes.transform]
+x = 0.0
+[nodes.config]
+asset = "cube.glb"
+color = "#d2a8ff"
+
+[[nodes]]
+id = "gait"
+kind = "anim.fsm"
+[nodes.config]
+fade = 1.0
+keys = [["walk", 0.0], ["run", 2.0]]
+
+[[nodes]]
+id = "walk"
+kind = "anim.track"
+[nodes.config]
+target = "walker"
+axis = "x"
+keys = [[0.0, -1.5]]
+state = "walk"
+
+[[nodes]]
+id = "run"
+kind = "anim.track"
+[nodes.config]
+target = "walker"
+axis = "x"
+keys = [[0.0, 1.5]]
+state = "run"

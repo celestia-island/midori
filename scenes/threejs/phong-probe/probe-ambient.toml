@@ -1,0 +1,39 @@
+# The ambient-only probe: the grey plane under nothing but a white ambient of
+# π — three.js `AmbientLight(0xffffff, Math.PI)` over a Lambert (or Phong)
+# plane. Irradiance = π, diffuse = π × 0.5 / π = 0.5 linear → sRGB 188 on both
+# engines, or the lit modes are still dropping the ambient. (They were, until
+# this probe existed: `basic.wesl` read no ambient at all.)
+
+schema = 1
+id = "three-r185-phong-probe-ambient"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "fill"
+kind = "light.ambient"
+
+[nodes.config]
+color = "#ffffff"
+intensity = 3.141592653589793
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane.glb"
+native = true
+phong = { specular = [0.05, 0.05, 0.05], shininess = 30 }

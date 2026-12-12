@@ -1,0 +1,28 @@
+# The vertex-colour probe: a quad whose vertices carry COLOR_0 (left red,
+# right blue) under an unlit white material. Any tint, or a missing colour
+# attribute, is a visible defect: the left centre must read red, the right
+# centre blue, and nothing else may appear.
+
+schema = 1
+id = "three-r185-vtxcol-probe"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+
+[[nodes]]
+id = "quad"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "vtxquad.glb"
+native = true

@@ -1,0 +1,23 @@
+[package]
+name = "midori-engine"
+description = "The engine: loads a scene document and mounts every node through the plugin that owns its kind."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy = { workspace = true }
+midori-plugin = { workspace = true }
+midori-scene = { workspace = true }
+
+[dev-dependencies]
+midori-plugin-ui = { workspace = true }

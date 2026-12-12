@@ -1,0 +1,131 @@
+# `perf-tiny` with the camera turned around at z=900 looking at z=1000, so all
+# 2000 cubes are behind it and nothing is drawn.
+#
+# It says which stage the quadratic cost is in: if this is as slow as
+# `perf-tiny` (1877.31 ms), the cost is in extracting and preparing every mesh
+# whether or not it is visible; if it collapses, the cost is per *queued* item
+# in the phases and the render graph.
+#
+# Measured: see the note in `perf-tiny`.
+#
+# The object count is a dial. `perf-250-tiny`, `perf-500-tiny`, `perf-half-tiny`
+# (1000) and `perf-1500-tiny` (1500) are this scene with fewer of the root's
+# children (`tools/one_material_glb.py --nodes N`). At 64x64, one mesh and one
+# material:
+#
+#   objects    p50          change per 250 objects
+#    250       74.50 ms     —
+#    500      193.30 ms    +118.80
+#   1000      547.34 ms    +177.02
+#   1500     1136.61 ms    +294.64
+#   2000     1877.31 ms    +370.35
+#
+# Every block of 250 costs more than the one before, so the time is quadratic
+# in the object count: `t ~ 0.21 n + 3.66e-4 n^2` fits all five points to
+# within 5%, and at 2000 objects the quadratic term is 78% of it.
+#
+# Three things it is not:
+#   * not fill rate — `perf-8px` draws the same 2000 objects into 8x8 and costs
+#     1818.52 ms against 1877.31 at 64x64, so 64x fewer fragments changes
+#     almost nothing;
+#   * not the main world — `--breakdown` gives main 26.38 ms / render 55.17 ms
+#     at 250 objects and main 30.93 / render **1815.15** at 2000. The main world
+#     is flat; the render sub-app is where the second-order term lives;
+#   * not the document's pointer — removing `hover` measured 1948.01 ms.
+#
+# It is not the *visible* work either: `perf-culled` is this scene with the
+# camera turned around, so nothing is drawn, and it costs the same.
+
+# The same scene as `perf-shared-mesh`, drawn into 64x64 instead of 1280x720.
+#
+# One question: is the 2660 ms it takes there **fill rate** (pixels behind all
+# those overlapping cubes) or **per-draw** (2000 draw calls)? Shrinking the
+# viewport by 225x leaves the draw count alone, so a collapse means fill rate and
+# no change means the draws themselves. Measured: 1877.31 ms — 30% less, so fill
+# rate is about a quarter of it and the rest is per object.
+#
+# The object count is a dial: `perf-half-tiny` (1000) and `perf-1500-tiny` (1500)
+# are the same scene with fewer of the root's children. At 64x64, one mesh and
+# one material:
+#
+#   1000 objects   547.34 ms
+#   1500 objects  1136.61 ms   (+589.27 for the second 500)
+#   2000 objects  1877.31 ms   (+740.70 for the third 500)
+#
+# Each block of 500 costs 26% more than the one before it, so the cost is
+# **superlinear** in the object count — not a constant per-object price.
+#
+# `cubes.glb` here is `tools/one_material_glb.py`'s rewrite of the example's
+# export: every primitive points at material 0 and the other 1999 are dropped.
+# Nodes, meshes, geometry and the BIN chunk are byte-identical, so this draws
+# the same 2000 cubes in one colour (the hover colour's red).
+#
+# It exists to answer one question the matrix needs: is midori's per-frame cost
+# driven by the number of objects, the number of materials, or the number of
+# distinct *meshes*? Same object count, one mesh, one material — three scenes
+# along one axis:
+#
+#   webgl_interactive_cubes   2000 meshes, 2000 materials   p50 5101.84 ms
+#   perf-one-material         2000 meshes,    1 material    p50 2992.16 ms
+#   perf-shared-mesh          1 mesh,         1 material    this scene
+
+# three.js r185 `webgl_interactive_cubes`, expressed as a midori scene.
+#
+# The official example builds 2000 cubes at Math.random(): no two loads draw
+# the same picture. cubes.glb is THREE.GLTFExporter r185's export of the
+# example's own scene after the adapter pinned Math.random to mulberry32 at
+# seed 185 (reference/cubes.json holds the same numbers as data), so this
+# document and the three.js reference frames show the same 2000 cubes.
+#
+# The exporter writes each MeshLambertMaterial as a PBR material with
+# metallicFactor 0 and roughnessFactor 1 — a purely diffuse surface, which
+# is what Lambert is. midori's native path draws it with that material.
+#
+# The camera orbits at radius 5, 0.1 degrees per frame, looking at the
+# origin; the frames compared are frame 1 (theta 0.1) and frame 61 (6.1).
+
+schema = 1
+id = "perf-culled"
+
+[window]
+title = "three.js r185 webgl_interactive_cubes — midori"
+width = 64
+height = 64
+resizable = true
+background = "#f0f0f0"
+frame_rate = 60.0
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 900.0]
+look_at = [0.0, 0.0, 1000.0]
+
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 1.0
+y = 1.0
+z = 1.0
+
+[nodes.config]
+look_at = [0.0, 0.0, 1000.0]
+intensity = 3.0
+
+[[nodes]]
+id = "cubes"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "cubes.glb"
+native = true
+lambert = true
+# The pointer at the screen centre, turning the cube under it the red
+# three.js's own `INTERSECTED.material.emissive.setHex( 0xff0000 )` gives it.
+hover = [0.0, 0.0, 1.0, 0.0, 0.0]

@@ -1,0 +1,23 @@
+[package]
+name = "midori-compute"
+description = "GPU compute in tiers, checked against the CPU's own answer: the M2 probe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "midori-compute"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { workspace = true }
+serde_json = "1"

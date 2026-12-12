@@ -1,0 +1,77 @@
+# The second example with one dial turned: `MeshLambertMaterial` becomes
+# `MeshPhongMaterial` (specular 0.15 linear, shininess 24), which is what the
+# 66-example Phong cluster is about. Same seed, same 2000 cubes, same orbit,
+# same pointer — so this board isolates the shading mode, and the adapter that
+# produced the reference frames differs from the Lambert one in exactly that
+# material line (`harness/webgl_interactive_cubes_phong.html`).
+
+# three.js r185 `webgl_interactive_cubes`, expressed as a midori scene.
+#
+# The official example builds 2000 cubes at Math.random(): no two loads draw
+# the same picture. cubes.glb is THREE.GLTFExporter r185's export of the
+# example's own scene after the adapter pinned Math.random to mulberry32 at
+# seed 185 (reference/cubes.json holds the same numbers as data), so this
+# document and the three.js reference frames show the same 2000 cubes.
+#
+# The exporter writes each MeshLambertMaterial as a PBR material with
+# metallicFactor 0 and roughnessFactor 1 — a purely diffuse surface, which
+# is what Lambert is. midori's native path draws it with that material.
+#
+# The camera orbits at radius 5, 0.1 degrees per frame, looking at the
+# origin; the frames compared are frame 1 (theta 0.1) and frame 61 (6.1).
+
+schema = 1
+id = "three-r185-webgl-interactive-cubes-phong"
+
+[window]
+title = "three.js r185 webgl_interactive_cubes — midori"
+width = 1280
+height = 720
+resizable = true
+background = "#f0f0f0"
+frame_rate = 60.0
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0087269, 0.0087269, 5.0]
+look_at = [0.0, 0.0, 0.0]
+
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+# The example's own frame loop: `theta += 0.1` a frame at 60 frames a second
+# is 6 degrees a second, and its first drawn frame has already advanced once.
+# The path is (r sinθ, r sinθ, r cosθ) — x and y both take the sine, so it is
+# a circle in the plane x = y, not a ring. The still at `--at 0` is that first
+# frame; the still at `--at 1` is frame 61.
+[camera.orbit]
+radius = 5.0
+degrees_per_second = 6.0
+phase_degrees = 0.1
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 1.0
+y = 1.0
+z = 1.0
+
+[nodes.config]
+look_at = [0.0, 0.0, 0.0]
+intensity = 3.0
+
+[[nodes]]
+id = "cubes"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "cubes.glb"
+native = true
+phong = { specular = [0.15, 0.15, 0.15], shininess = 24.0 }
+# The pointer at the screen centre, turning the cube under it the red
+# three.js's own `INTERSECTED.material.emissive.setHex( 0xff0000 )` gives it.
+hover = [0.0, 0.0, 1.0, 0.0, 0.0]

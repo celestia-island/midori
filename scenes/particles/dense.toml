@@ -1,0 +1,33 @@
+# A field dense enough to see, with a budget so large it never thins.
+#
+# The tiering is measured by `midori profile` on `swarm.toml` and `roomy.toml`;
+# this scene is for the *picture*, so its budget is deliberately out of reach:
+# a still lane is not a performance measurement, and a field that thinned
+# during the shader compiler's first frames would be a picture of the compiler
+# rather than of the scene.
+schema = 1
+id = "dense"
+
+[window]
+title = "midori — a dense field"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 9.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "field"
+kind = "particles.field"
+[nodes.config]
+count = 20000
+spread = [6.0, 3.0, 6.0]
+size = 0.09
+color = "#9ecbff"
+speed = 0.6
+seed = 7
+fixed = 20000

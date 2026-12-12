@@ -1,0 +1,25 @@
+# midori scene plugin manifest: an akivili plugin manifest (schema 1) plus the
+# `[[scene.kinds]]` section that names the scene node kinds this plugin
+# interprets. Every field outside that section follows akivili's rules.
+schema = 1
+id = "midori-model"
+version = "0.1.0"
+provider = "official"
+description = "World-space glTF models, tinted by the scene."
+form = "scene.native"
+
+[title_i18n]
+"en" = "Models"
+"zh-Hans" = "模型"
+"zh-Hant" = "模型"
+"ja" = "モデル"
+"ko" = "모델"
+"de" = "Modelle"
+"fr" = "Modèles"
+"es" = "Modelos"
+"ru" = "Модели"
+"ar" = "نماذج"
+
+[[scene.kinds]]
+kind = "model.gltf"
+summary = "A glTF asset placed in world space and drawn with one flat color from the scene."

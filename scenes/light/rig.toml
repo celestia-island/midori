@@ -1,0 +1,84 @@
+# A rig: two spheres the scene's own lights have to reach, and nothing else does.
+#
+# `lights = "scene"` is the point. The engine lights a three-dimensional world
+# with a sun and an ambient fill unless the document says otherwise; here the
+# document says otherwise, and then places its own: a sun straight above, and
+# an ambient fill. The spheres stand left and right, and the camera looks down
+# at them, so every sphere shows two parts of its surface: the top, turned
+# towards the sun, and the front, turned away from it and reached by the fill
+# alone.
+#
+# What tells the sun apart is the top, at an exact pixel (measured, and in
+# `rig.still.toml`): with `lights = "scene"` it is (104,104,107); with
+# `lights = "default"` the engine's own sun lands on it too and it is
+# (119,119,122), the right sphere's (137,137,140). Take the scene's sun away and the tops are as dark as the
+# fronts; take its fill away and the fronts are black. (This scene cannot tell
+# whether the engine turned Bevy's default global fill off — its own fill
+# writes that slot afterwards; `studio-none.toml` is what shows that half.)
+# The still is the MOUNT half; `rig-refresh.session.toml` edits `look_at`
+# live and checks the refresh-and-remount half against the turned sun's pixels.
+#
+# `matte.glb` is the tool's dielectric fixture (metallic 0, roughness 0.75, a
+# grey base): it scatters the light it receives, so the same light leaves a
+# visible gradient across it. `metal.glb`, what `studio.toml` shows, is the
+# metal fixture (metallic 1, roughness 0.12) — a metal has no diffuse colour of
+# its own, so without an environment to reflect it is lit almost evenly.
+# Both fixtures are written by `tools/make_glb.py` (`… --check` holds the
+# committed bytes to it), so they are auditable.
+schema = 1
+id = "light-rig"
+
+[window]
+title = "Two spheres lit by the scene's own sun"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 2.1, 4.4]
+look_at = [0.0, 0.0, 0.0]
+# The scene places every light there is.
+lights = "scene"
+
+[[nodes]]
+id = "fill"
+kind = "light.ambient"
+[nodes.config]
+intensity = 40.0
+
+[[nodes]]
+id = "key"
+kind = "light.directional"
+[nodes.transform]
+x = 0.0
+y = 8.0
+z = 0.0
+[nodes.config]
+look_at = [0.0, 0.0, 0.0]
+intensity = 900.0
+
+[[nodes]]
+id = "left"
+kind = "model.gltf"
+[nodes.transform]
+x = -1.05
+y = 0.0
+z = 0.0
+[nodes.config]
+asset = "matte.glb"
+native = true
+scale = 2.0
+
+[[nodes]]
+id = "right"
+kind = "model.gltf"
+[nodes.transform]
+x = 1.05
+y = 0.0
+z = 0.0
+[nodes.config]
+asset = "matte.glb"
+native = true
+scale = 2.0

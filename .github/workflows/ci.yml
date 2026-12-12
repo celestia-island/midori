@@ -1,0 +1,56 @@
+name: CI
+
+# Manual compile lane only (workspace trigger policy: CI does not run on pull
+# requests; the sub-minute basic checks run on trunk pushes through the
+# celestia-devtools callers in this directory).
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Least privilege: this lane reads the tree and nothing else. A public
+# repository's default token is read-only anyway; saying so explicitly keeps it
+# that way if the repository default is ever loosened.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Lane escape hatch, in the devtools callee's own shape
+    # (fromJSON(vars.X_RUNNER || '<labels>'), cnb-mirror-sync.yml): an unset
+    # repository variable resolves to the empty string and || takes the
+    # fallback, so the self-hosted farm labels stay the default and this line
+    # changes nothing until someone sets CI_RUNNER. Setting it to a JSON array
+    # naming ubuntu-latest re-lanes the job without a tree edit: it then runs
+    # on GitHub-hosted, which is free and unlimited on a public repository. That
+    # is the fallback that matters here: midori has no farm guarantee, so a
+    # compile lane nobody picks up must be movable by configuration, not by a
+    # commit.
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '["self-hosted","linux","x64","local"]') }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  licenses:
+    # Same lane escape hatch as the compile lane above: a licence check that
+    # queues behind a healthy farm is not a licence check.
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '["self-hosted","linux","x64","local"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --version
+      - run: cargo deny check licenses bans sources

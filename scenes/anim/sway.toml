@@ -1,0 +1,50 @@
+# A scene that moves.
+#
+# One cube and one track: the cube stands at x = -1.5, and the track moves it
+# to +1.5 and back over four seconds, for ever. A still of it has to say which
+# instant it is of (`--at`), or the same scene gives a different picture every
+# run — so `sway.still.toml` beside this file names the moment.
+schema = 1
+id = "sway"
+
+[window]
+title = "midori — sway"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "left"
+kind = "model.gltf"
+[nodes.transform]
+x = -1.5
+[nodes.config]
+asset = "cube.glb"
+color = "#58a6ff"
+
+[[nodes]]
+id = "sway"
+kind = "anim.track"
+[nodes.config]
+target = "left"
+axis = "x"
+keys = [[0.0, -1.5], [2.0, 1.5], [4.0, -1.5]]
+mode = "loop"
+
+# A sound, so that the film made from this scene has one. (It had none: the film
+# lane checked the audio stream's codec and sample rate, which a silent track
+# satisfies, and an independent review measured the film at -91 dB — a film with
+# no sound in it, described as one with sound.)
+[[nodes]]
+id = "tone"
+kind = "sound.wav"
+[nodes.config]
+asset = "tone-a.wav"
+gain = 0.6
+repeat = true

@@ -1,0 +1,53 @@
+# The fog probe against three.js: the ambient-only Lambert plane (0.5 linear
+# lit, sRGB 187) under one fog. three.js's depth is the view-space distance
+# along the camera axis (5 here) and its linear factor is a smoothstep, so
+# `Fog(#000000, 2, 6)` at depth 5 gives smoothstep(2, 6, 5) = 0.84375 and the
+# centre reads 0.5 x 0.15625 = 0.078 linear, sRGB 78. `FogExp2(#000000, 0.2)`
+# gives 1 - exp(-1) = 0.632 and reads 0.184, sRGB 118. `Fog(#ffffff, 2, 6)`
+# mixes the plane up to 0.922, sRGB 245. The lit modes recompute three.js's
+# ramp in `basic.wesl`; the PBR path would draw Bevy's own and disagree.
+
+# The fog probe: the grey plane under nothing but a white ambient of
+# π — three.js `AmbientLight(0xffffff, Math.PI)` over a Lambert (or Phong)
+# plane. Irradiance = π, diffuse = π × 0.5 / π = 0.5 linear → sRGB 188 on both
+# engines, or the lit modes are still dropping the ambient. (They were, until
+# this probe existed: `basic.wesl` read no ambient at all.)
+
+schema = 1
+id = "three-r185-lambert-probe-fog-exp2"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[camera.fog]
+kind = "exponential"
+color = "#000000"
+density = 0.2
+
+[[nodes]]
+id = "fill"
+kind = "light.ambient"
+
+[nodes.config]
+color = "#ffffff"
+intensity = 3.141592653589793
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane.glb"
+native = true
+lambert = true

@@ -1,0 +1,74 @@
+# The physics scene, with a camera and something to look at.
+#
+# Same bodies as `fall.toml` — the trace lane measures that one — plus a
+# `model.gltf` on each so the simulation is visible. The model is a *child* of
+# the body node, so the node's transform (which physics writes) moves the model.
+schema = 1
+id = "balls"
+
+[window]
+title = "midori — balls"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 3.0, 12.0]
+look_at = [0.0, 2.0, 0.0]
+
+[[nodes]]
+id = "world"
+kind = "physics.world"
+[nodes.config]
+gravity = [0.0, -9.81, 0.0]
+
+[[nodes]]
+id = "floor"
+kind = "physics.body"
+[nodes.transform]
+y = -0.5
+[nodes.config]
+shape = "cuboid"
+half_extents = [8.0, 0.5, 8.0]
+mass = 0.0
+  [[nodes.children]]
+  id = "plate"
+  kind = "model.gltf"
+  [nodes.children.config]
+  asset = "cube.glb"
+  color = "#30363d"
+
+[[nodes]]
+id = "ball-a"
+kind = "physics.body"
+[nodes.transform]
+y = 4.0
+[nodes.config]
+shape = "ball"
+radius = 0.5
+restitution = 0.55
+  [[nodes.children]]
+  id = "one"
+  kind = "model.gltf"
+  [nodes.children.config]
+  asset = "cube.glb"
+  color = "#58a6ff"
+
+[[nodes]]
+id = "ball-b"
+kind = "physics.body"
+[nodes.transform]
+x = 1.8
+y = 5.5
+[nodes.config]
+shape = "ball"
+radius = 0.4
+restitution = 0.7
+  [[nodes.children]]
+  id = "two"
+  kind = "model.gltf"
+  [nodes.children.config]
+  asset = "cube.glb"
+  color = "#3fb950"

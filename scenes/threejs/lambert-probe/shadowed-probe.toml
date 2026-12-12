@@ -1,0 +1,50 @@
+# The same grey plane as `probe-face-on.toml`, with the one difference that
+# matters to the Lambert mode: a directional light that casts shadows.
+#
+# Until round 50 the Lambert mode was REFUSED while a shadow-casting sun
+# existed (basic.wesl drew no shadow), and this plane read 185 — the PBR
+# material with Burley's lobe. Since round 51 the lit modes cast and receive
+# (`enable_shadows`) and read Bevy's own directional shadow lookup, so the
+# Lambert mode takes this scene and reads 184, its face-on value: nothing
+# stands between the sun and the plane, so the shadow factor is 1. The scene
+# stays as the guard that a shadowed sun no longer refuses the lit modes.
+
+schema = 1
+id = "three-r185-lambert-probe-shadowed"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 1.0
+
+[nodes.config]
+look_at = [0.0, 0.0, 0.0]
+intensity = 3.0
+shadows = true
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane.glb"
+native = true
+lambert = true

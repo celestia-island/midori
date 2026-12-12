@@ -1,0 +1,40 @@
+# What the rendered `gait.toml` must contain — half way through a cross-fade.
+#
+# The machine switches from `walk` to `run` at two seconds over one second, so
+# at 2.5 s the cube is at the mean of the two poses: x = 0. Measured, its own
+# colour spans x 271..368 and its centre is 319, the middle of a 640-wide
+# picture — where neither pose on its own would put it. The first assertion is
+# therefore about blending, and the other two are what a scene without a blend
+# cannot say.
+at = 2.5
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Half way between the poses: the cube is here at 2.5 s.
+[[samples]]
+name = "the cube, half way between walking and running"
+at = [319, 200]
+color = "#d2a8ff"
+
+# And neither pose's own place: this is the assertion a single track cannot
+# pass, whatever it is told to do.
+[[samples]]
+name = "where walking alone would keep it, now empty"
+at = [182, 200]
+color = "#0b1020"
+
+[[samples]]
+name = "where running alone would put it, not there yet"
+at = [456, 200]
+color = "#0b1020"
+
+[[counts]]
+name = "the cube, between two poses"
+color = "#d2a8ff"
+at_least = 6000
+at_most = 13000

@@ -1,0 +1,65 @@
+# Two buses, two places, one filter.
+#
+# `sfx` is where the two tones live: one stands to the left of the listener and
+# one to the right, each four units away with a falloff of four, so each is heard
+# at `1 / (1 + 4/4)` — a half — and off to its own side.
+#
+# `muffled` is the same pair of tones behind a 800 Hz one-pole low-pass: the
+# 1,320 Hz one comes out much quieter there, which is what a bus filter is for.
+schema = 1
+id = "mixed"
+
+[window]
+title = "midori — mixed"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 0.0]
+look_at = [0.0, 0.0, -1.0]
+
+[[nodes]]
+id = "sfx"
+kind = "sound.bus"
+[nodes.config]
+name = "sfx"
+gain = 1.0
+
+[[nodes]]
+id = "muffled"
+kind = "sound.bus"
+[nodes.config]
+name = "muffled"
+gain = 1.0
+lowpass = 800.0
+
+[[nodes]]
+id = "left"
+kind = "sound.wav"
+[nodes.transform]
+x = -4.0
+[nodes.config]
+asset = "tone-a.wav"
+bus = "sfx"
+falloff = 4.0
+
+[[nodes]]
+id = "right"
+kind = "sound.wav"
+[nodes.transform]
+x = 4.0
+[nodes.config]
+asset = "tone-b.wav"
+bus = "sfx"
+falloff = 4.0
+
+[[nodes]]
+id = "behind-the-filter"
+kind = "sound.wav"
+[nodes.config]
+asset = "tone-b.wav"
+bus = "muffled"
+start = 1.2

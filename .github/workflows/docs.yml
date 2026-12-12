@@ -1,0 +1,104 @@
+name: Deploy Documentation
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  # One global pages lane with supersede-in-flight, the himari shape rather
+  # than a per-ref group: this workflow triggers only on master pushes and
+  # manual dispatch, so it never sees two refs at once, and a per-ref group
+  # would let two overlapping publishes race for the same Pages deployment.
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # The docs surface is the lagrange webui shell, rendered at build time
+    # through a Node SSR pass over that bundle. That needs lagrange's SOURCES
+    # (the bundle is not an npm package), its webui build, and Node. Pinned to
+    # the released tag the family's docs lanes standardize on: floating master
+    # would let an engine regression land on this site before it was reviewed.
+    #
+    # Hosted, not the farm: this is a Pages publish lane, one of the standing
+    # hosted exceptions, and it needs no GPU and no self-hosted toolchain.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: celestia-island/lagrange
+          ref: v0.3.48
+          path: lagrange
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - run: pnpm --dir lagrange/packages/webui install --no-frozen-lockfile
+      - run: pnpm --dir lagrange/packages/webui build:docs:all
+      # Built from inside the lagrange checkout: bundle discovery is cwd
+      # packages/webui. LAGRANGE_SKIP_LIVE drops the live-demo lane; midori's
+      # docs carry no live TSX examples, so nothing real is skipped.
+      # LAGRANGE_WEBUI_STRICT (lagrange #237) turns a skipped or failed webui
+      # lane into a build failure -- the engine-side belt behind the assert
+      # below. The toml carries the cname, so lagrange emits _site/CNAME and no
+      # manual echo step is needed.
+      - name: Build docs through the webui lane
+        env:
+          LAGRANGE_SKIP_LIVE: "1"
+          LAGRANGE_WEBUI_STRICT: "1"
+        run: >
+          cd lagrange
+          && cargo run --release -- build
+          --src "$GITHUB_WORKSPACE/docs" --out "$GITHUB_WORKSPACE/_site"
+
+      # The build must not ship a half-rendered site as a success. Assert that
+      # a build actually happened and is non-trivial rather than trusting the
+      # exit code: 'ok is True' plus a positive page count catches an empty or
+      # aborted publish. (The 'lane' field this once read is gone -- lagrange
+      # #240 retired the legacy chrome lane and deleted it from the status
+      # file. The trailing print is defensive so an older engine still shows
+      # what it wrote.)
+      - name: Require a successful, non-empty build
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          path = os.path.join(os.environ["GITHUB_WORKSPACE"], "_site", "build_status.json")
+          s = json.load(open(path))
+          ok, pages = s.get("ok"), s.get("pages")
+          print("ok:", ok, "| pages:", pages, "| lane:", s.get("lane"))
+          good = ok is True and isinstance(pages, int) and pages > 0
+          sys.exit(0 if good else 1)
+          PY
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

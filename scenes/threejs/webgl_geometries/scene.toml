@@ -1,0 +1,65 @@
+# The matrix's geometry catalogue: `webgl_geometries` (r185). Sixteen primitives
+# — sphere, icosahedron, octahedron, tetrahedron, plane, box, circle, ring,
+# cylinder, lathe, torus, torus knot, capsule, and three parametric surfaces —
+# laid out on a grid, all with the same Phong material and UV-grid texture,
+# double-sided, under a 0xcccccc x 1.5 ambient and a white point light riding
+# on the camera at 2.5 with **decay 0**.
+#
+# The adapter pins the orbiting camera where t = 0 puts it — (800, 500, 0),
+# looking at the origin — and makes the texture path and import map absolute
+# (the harness page lives under /harness/). Everything else is upstream.
+#
+# None of this document is an approximation any more. Until round 49 it had
+# two: a directional light standing in for the camera's decay-0 point light,
+# and the PBR path shading what the Phong mode refused (the material is
+# double-sided, and the mode used to cull back faces). The headlight (round
+# 43) and double-sidedness (round 49) retired both; the Phong mode now does
+# three.js's own arithmetic, with its own defaults as the example sets them.
+#
+# What the board proves: every primitive geometry in the right place with the
+# right size and the UV grid mapped onto it. What it records rather than
+# bounds: the shading differences above.
+
+schema = 1
+id = "three-r185-geometries"
+
+[window]
+width = 1280
+height = 720
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [800.0, 500.0, 0.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "fill"
+kind = "light.ambient"
+
+[nodes.config]
+color = "#cccccc"
+intensity = 1.5
+
+[[nodes]]
+id = "headlight"
+kind = "light.headlight"
+
+[nodes.config]
+color = "#ffffff"
+intensity = 2.5
+
+[[nodes]]
+id = "catalogue"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "geometries.glb"
+native = true
+# MeshPhongMaterial's own defaults (specular 0x111111, shininess 30), now that
+# the Phong mode draws double-sided materials and the camera's headlight.
+phong = { specular = [0.00561, 0.00561, 0.00561], shininess = 30.0 }

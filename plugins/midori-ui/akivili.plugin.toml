@@ -1,0 +1,31 @@
+# midori scene plugin manifest: an akivili plugin manifest (schema 1) plus the
+# `[[scene.kinds]]` section that names the scene node kinds this plugin
+# interprets. Every field outside that section follows akivili's rules.
+schema = 1
+id = "midori-ui"
+version = "0.1.0"
+provider = "official"
+description = "Interface nodes and text, laid out by Bevy UI."
+form = "scene.native"
+
+[title_i18n]
+"en" = "Interface"
+"zh-Hans" = "界面"
+"zh-Hant" = "介面"
+"ja" = "インターフェース"
+"ko" = "인터페이스"
+"de" = "Oberfläche"
+"fr" = "Interface"
+"es" = "Interfaz"
+"ru" = "Интерфейс"
+"ar" = "الواجهة"
+
+[[scene.kinds]]
+kind = "ui.node"
+summary = "A flexbox container: size, padding, gap, alignment, background, border and corner radius."
+space = "interface"
+
+[[scene.kinds]]
+kind = "ui.text"
+summary = "A single run of text with font size, color, weight, style and alignment."
+space = "interface"

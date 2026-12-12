@@ -1,0 +1,37 @@
+schema = 1
+id = "offscreen-probe"
+
+# The main camera faces the RED cube; the offscreen camera `side` faces the
+# BLUE one from the other side of the pair. `render` reads the main camera
+# (red); `render --target side` reads the offscreen image (blue).
+
+[window]
+width = 320
+height = 240
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [-1.5, 2.5, 3.0]
+look_at = [-1.5, 2.5, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[cameras]]
+id = "side"
+mode = "3d"
+fov = 45.0
+position = [3.0, 0.0, 0.0]
+look_at = [1.5, 0.0, 0.0]
+width = 240
+height = 160
+
+[[nodes]]
+id = "cubes"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "cubes.glb"
+native = true

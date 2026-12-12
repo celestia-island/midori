@@ -1,0 +1,33 @@
+# The twenty-seventh parity board: the convex-hull example's translucently
+# shaded hull. The census blocked this on `double_sided`; that reason is STALE —
+# midori's native path carries `doubleSided` and `alphaMode: BLEND` (the round-237
+# board uses the same pair), and the hull renders.
+#
+# What IS tested: the hull's SILHOUETTE and PLACEMENT — the polygon outline, the
+# facets, the position and the size (bbox x[445..810] y[184..535] against
+# x[448..808] y[185..532]; lit 101,337 against 101,544, one tenth of a percent).
+#
+# THE TWO RECORDED DIFFERENCES, both named rather than tuned away:
+#  1. THE BLUE POINTS ARE MISSING. The example draws a THREE.Points cloud of the
+#     same vertices inside the hull (blue, alphaTest 0.5, the disc sprite).
+#     GLTFExporter writes it as a mode-0 primitive, which midori does not draw
+#     (round 186) — so the exported GLB carries the hull only.
+#  2. THE HULL READS DARKER. It is a 50%-opaque DoubleSide Lambert under an
+#     ambient 0x666666 and a decay-0 point light; midori blends the same
+#     material in a different space and reads a stop darker. The facets and the
+#     outline still land.
+#
+# Also not carried: the AxesHelper (line segments).
+#
+# Measured on this pair (tools/board.py, 2026-12-05, `--at 0`):
+#   whole-frame MAD 9.139        weakest correlation 0.966570
+#   bbox three x[445..810] y[184..535] against midori x[448..808] y[185..532]
+
+moments = [0.0]
+
+[[agreement]]
+name = "every pixel: the translucent convex hull (the Points cloud is not carried)"
+reference = "reference/three-000-1280x720.png"
+at = 0.0
+max_mean_difference = 11.00
+min_correlation = 0.95

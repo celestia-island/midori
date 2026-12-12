@@ -1,0 +1,29 @@
+# midori scene plugin manifest: an akivili plugin manifest (schema 1) plus the
+# `[[scene.kinds]]` section that names the scene node kinds this plugin
+# interprets. Every field outside that section follows akivili's rules.
+schema = 1
+id = "midori-sound"
+version = "0.1.0"
+provider = "official"
+description = "Sound sources in a scene: a WAV per node, placed in time."
+form = "scene.native"
+
+[title_i18n]
+"en" = "Sound"
+"zh-Hans" = "声音"
+"zh-Hant" = "聲音"
+"ja" = "サウンド"
+"ko" = "사운드"
+"de" = "Klang"
+"fr" = "Son"
+"es" = "Sonido"
+"ru" = "Звук"
+"ar" = "الصوت"
+
+[[scene.kinds]]
+kind = "sound.bus"
+summary = "A named group of sounds with its own gain and its own filter."
+
+[[scene.kinds]]
+kind = "sound.wav"
+summary = "A WAV file played from a moment in the scene's timeline, at a gain."

@@ -1,0 +1,27 @@
+# The skybox probe, equirectangular spelling: a 2:1 image whose left half is
+# red and right half blue, with the top rows green-tinted. three.js maps it
+# with `equirectUv` (u = atan2(z, x) / 2pi + 0.5): looking along nx reads
+# the left half (red, across the seam);
+# the upper pixel reads the green-tinted top. midori resamples it into the
+# same six faces on the CPU, then mounts Bevy's skybox.
+
+schema = 1
+id = "three-r185-skybox-probe-equirect-nx"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 0.0]
+look_at = [-1.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[camera.skybox]
+kind = "equirect"
+image = "equirect.png"

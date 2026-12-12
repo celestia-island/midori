@@ -1,0 +1,42 @@
+# What the rendered `shapes.toml` must contain. Coordinates are image pixels,
+# origin top-left. The scene places its shapes in world space (origin at the
+# window centre, y up), so each expectation below is derived from the scene:
+#
+#   window 960x540 → screen x = 480 + world x, screen y = 270 - world y
+#   plate   top-left (-380, 190), 520x300 → x 100..620,  y  80..380
+#   marker  centre   (-120,  40), 140x140 → x 290..430,  y 160..300
+#   stripe  top-right (160,-100), 180x48  → x 460..640,  y 370..418
+#
+# Every sample is taken well inside its shape and outside the others.
+#
+# The still is the window's own framebuffer, exactly `size` pixels: where the
+# window sits on the X screen does not move anything in it.
+size = [960, 540]
+
+[[samples]]
+name = "window background"
+at = [4, 4]
+color = "#0b1020"
+
+[[samples]]
+name = "plate (shape.rect, top-left anchor)"
+at = [120, 100]
+color = "#334155"
+
+[[samples]]
+name = "marker (shape.rect, centre anchor, z = 1)"
+at = [360, 230]
+color = "#f78166"
+
+[[samples]]
+name = "stripe (shape.rect, top-right anchor)"
+at = [600, 395]
+color = "#58a6ff"
+
+# The label is an interface node at the top-left. Its glyphs are the only
+# near-white pixels on this screen: a correct render measures about 1,150 px,
+# an absent label 0.
+[[counts]]
+name = "label glyphs (ui.text)"
+color = "#e6edf3"
+at_least = 700

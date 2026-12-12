@@ -1,0 +1,13 @@
+# The same sphere with the environment taken away: nothing to reflect, and
+# `lights = "scene"` places no other light.
+size = [500, 400]
+
+[[samples]]
+name = "the background"
+at = [20, 20]
+color = "#0b1020"
+
+[[counts]]
+name = "the metal, with nothing to reflect"
+color = "#000000"
+at_least = 50000

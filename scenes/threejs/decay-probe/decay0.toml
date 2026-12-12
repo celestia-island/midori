@@ -1,0 +1,33 @@
+schema = 1
+id = "decay-probe-decay0"
+[window]
+width = 320
+height = 240
+background = "#000000"
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 1100.0]
+look_at = [0.0, 0.0, 1000.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+[[nodes]]
+id = "ember"
+kind = "light.point"
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 1100.0
+[nodes.config]
+color = "#ff2200"
+intensity = 3.0
+decay = 0.0
+range = 20000.0
+[[nodes]]
+id = "quad"
+kind = "model.gltf"
+[nodes.config]
+asset = "scene.glb"
+native = true
+lambert = true

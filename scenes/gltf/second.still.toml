@@ -1,0 +1,32 @@
+# Scene 1 of `two-stations.glb`: one cube, on the right, and nothing on the
+# left.
+#
+# The band is the point. One cube is 7,142 pixels and both together are
+# 14,285 (measured), so a floor of 6,000 alone would pass a loader that drew
+# both scenes; a ceiling of 8,000 alone would pass one that drew neither.
+# Together they say
+# "one cube", and the point samples say which: the right cube is blue, the
+# place where the left one would be is background.
+size = [480, 320]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Inside the right cube (x = 303..395), well clear of its edge.
+[[samples]]
+name = "the right cube"
+at = [349, 160]
+color = "#58a6ff"
+
+[[samples]]
+name = "where the left cube would be"
+at = [130, 160]
+color = "#0b1020"
+
+[[counts]]
+name = "one cube, and only one"
+color = "#58a6ff"
+at_least = 6000
+at_most = 8000

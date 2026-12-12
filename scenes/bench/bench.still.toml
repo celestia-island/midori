@@ -1,0 +1,30 @@
+# What the rendered `scene.toml` must contain.
+#
+# The scene is a document: one glTF model, tinted `#58a6ff`, under a
+# perspective camera, with one line of interface text over it. The still is
+# the scene's own framebuffer, exactly `size` pixels.
+#
+# The model is drawn flat, and the camera does no tonemapping, so the color on
+# screen is the color the document names — to the byte. That is what makes a
+# pixel check worth running: it fails when the model does not appear, when the
+# tint is dropped, and when a color curve creeps back in.
+
+size = [960, 540]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# A 1-unit cube at the origin, seen from (-2.6, 1.8, 3.4): a few tens of
+# thousands of pixels. A cube that fails to load, or loads untinted, gives 0.
+[[counts]]
+name = "the model, in the color the scene names"
+color = "#58a6ff"
+at_least = 20000
+
+# The interface text is drawn over the model, at the top of the window.
+[[counts]]
+name = "interface text"
+color = "#e6edf3"
+at_least = 300

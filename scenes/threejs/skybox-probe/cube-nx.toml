@@ -1,0 +1,27 @@
+# The skybox probe, cube spelling: six faces each one colour with a bright
+# top half and a dark bottom half (+x red, -x green, +y blue, -y yellow,
+# +z magenta, -z cyan), the camera at the origin looking along nx.
+# three.js `scene.background = cubeTexture` paints nx's colour in the
+# centre; the upper pixel reads the bright half and the lower the dark one
+# only if the face's rows are mounted the right way up.
+
+schema = 1
+id = "three-r185-skybox-probe-cube-nx"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 0.0]
+look_at = [-1.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[camera.skybox]
+kind = "faces"
+faces = ["faces/px.png", "faces/nx.png", "faces/py.png", "faces/ny.png", "faces/pz.png", "faces/nz.png"]

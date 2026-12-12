@@ -1,0 +1,33 @@
+# Two scenes in one file, each a cube at its own place.
+#
+# `two-stations.glb` holds the same mesh twice: scene 0 at x = -1.5, scene 1
+# at x = +1.5. Each scene on its own covers about 7,140 pixels; BOTH together
+# cover about 14,280. That is what makes a ceiling mean something here: a
+# loader that drew both scenes, or the wrong one on top of the right one,
+# could not be told from the right one by a floor alone, and can by a band.
+#
+# The pair `first` / `second` says whether `scene = N` selects anything: this
+# file asks for the left cube, `second.toml` (the same file, `scene = 1`) for the
+# right, and each must show exactly one, in its own place.
+schema = 1
+id = "second"
+
+[window]
+title = "Scene 1: the cube on the right"
+width = 480
+height = 320
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "unit"
+kind = "model.gltf"
+[nodes.config]
+asset = "two-stations.glb"
+scene = 1
+color = "#58a6ff"

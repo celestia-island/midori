@@ -1,0 +1,34 @@
+# What `midori frames --encode` must produce from this scene.
+#
+# The film is written by ffmpeg from the pictures the engine rendered and the
+# mix it wrote; this file says what the result has to be, and `tools/film.py`
+# checks it by asking `ffprobe` (a tool that is not ours) and by decoding every
+# frame back and comparing it with the one that went in.
+scene = "sway.toml"
+seconds = 2.0
+fps = 8
+
+video = "vp9"
+audio = "opus"
+width = 640
+height = 400
+sample_rate = 48000
+channels = 2
+
+# The film has to have sound in it, and this scene's sound is loud: measured
+# -10.5 dB, so a floor of -25 is well clear of a real film and well above the
+# -91 dB of a track of silence. The number belongs to the scene; the default in
+# the tool is only a default. (A mean cannot see a film that is loud for one
+# second and silent for the next — that is a known limit of measuring loudness
+# this way, not a claim this lane makes.)
+min_mean_volume = -25.0
+
+# A lossy codec is allowed to be wrong; it is not allowed to be wrong a lot.
+# Measured on this film: the mean absolute difference is 1.12 of 255, so a
+# ceiling of 6 leaves the check room to be about the encode rather than about
+# one run's luck.
+max_mean_difference = 6.0
+
+# The container rounds a frame's duration up to whole timebase ticks: 2.000 s
+# of pictures came back as 2.008 s. A tenth of a frame is the tolerance.
+max_duration_error = 0.125

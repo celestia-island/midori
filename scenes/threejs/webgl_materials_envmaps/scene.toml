@@ -1,0 +1,56 @@
+# The matrix's environment-maps example: `webgl_materials_envmaps` (r185). A
+# chrome sphere — `MeshBasicMaterial({ envMap: cube })`, a raw reflection — in
+# front of the same cube as the background: six Bridge2 photos (+x, -x, +y,
+# -y, +z, -z), a 70-degree camera at (0, 0, 2.5) looking at the origin.
+#
+# The example's SUBJECT is the switch between a cube and an equirect as the
+# environment (and refraction); its initial state is the cube, and that is
+# the frame. The background is `[camera.skybox]` with the six files (round
+# 53); the sphere is `envmap = true`, which mirrors the scene's environment
+# (`light.environment` with the same six files, round 60). three.js samples
+# the cube directly for the material's reflection; midori reflects the
+# equirectangular image the six faces are stitched into, which goes through a
+# 256-wide resample per face — the reflection reads a touch softer.
+#
+# The adapter drops the GUI, OrbitControls and the loop, makes the paths
+# absolute, and renders once the six faces and the equirect are in. The
+# exporter drops `envMap` (no glTF for it): the sphere exports as a white
+# unlit mesh and the document names the mirror.
+
+schema = 1
+id = "three-r185-materials-envmaps"
+
+[window]
+width = 1280
+height = 720
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 2.5]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[camera.skybox]
+kind = "faces"
+faces = ["bridge2/posx.jpg", "bridge2/negx.jpg", "bridge2/posy.jpg", "bridge2/negy.jpg", "bridge2/posz.jpg", "bridge2/negz.jpg"]
+
+[[nodes]]
+id = "sky"
+kind = "light.environment"
+
+[nodes.config]
+faces = ["bridge2/posx.jpg", "bridge2/negx.jpg", "bridge2/posy.jpg", "bridge2/negy.jpg", "bridge2/posz.jpg", "bridge2/negz.jpg"]
+intensity = 1.0
+
+[[nodes]]
+id = "sphere"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "sphere.glb"
+native = true
+envmap = true

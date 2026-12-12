@@ -1,0 +1,38 @@
+# The orientation probe: a synthetic sky whose colour names the direction it
+# lights from (+x red, -x green, +y blue, -y yellow, +z magenta, -z cyan), on
+# the chrome sphere. The camera looks down -z at the sphere: its right side
+# reflects +x (red), its top +y (blue), its centre -z... no: the centre
+# reflects back toward the camera, which is +z (magenta).
+
+schema = 1
+id = "three-r185-envmap-probe-directions"
+
+[window]
+width = 512
+height = 256
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 40.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sky"
+kind = "light.environment"
+
+[nodes.config]
+image = "directions.png"
+intensity = 1.0
+
+[[nodes]]
+id = "spheres"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "spheres.glb"
+native = true

@@ -1,0 +1,48 @@
+# The double-sided probe: the 4x4 plane turned around (rotate y = pi) so its
+# BACK face is what the camera sees, under the intensity-3 sun from +z. three.js
+# `side: DoubleSide` draws the back face and lights it with the flipped
+# normal — so it reads exactly the face-on value (184 Lambert / 213 Phong).
+# A single-sided material culls it: black. The exported GLB carries
+# `doubleSided: true`; midori's pipeline must stop culling and flip the normal.
+
+schema = 1
+id = "three-r185-lambert-probe-doublesided"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 1.0
+
+[nodes.config]
+look_at = [0.0, 0.0, 0.0]
+intensity = 3.0
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.transform]
+rotate = [0.0, 3.141592653589793, 0.0]
+
+[nodes.config]
+asset = "plane4-double.glb"
+native = true
+lambert = true

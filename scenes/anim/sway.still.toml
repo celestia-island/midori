@@ -1,0 +1,37 @@
+# What the rendered `sway.toml` must contain — at one instant of it.
+#
+# The scene's cube travels from x = -1.5 to +1.5 and back over four seconds;
+# at two seconds it is at the far end of its travel. A still of an animated
+# scene has to say which moment it is of, or the same scene gives a different
+# picture every run, so `at` names the moment and both lanes pin their clock to
+# it. What the three assertions below hold is the animation itself: the cube is
+# where the curve says at that second, in its own colour, and the place it
+# started from is empty.
+at = 2.0
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# The middle of where the cube is at two seconds (measured: it spans
+# x 399..514), so a cube that did not move cannot pass this.
+[[samples]]
+name = "the cube, where the curve puts it at two seconds"
+at = [456, 200]
+color = "#58a6ff"
+
+# And where it started: at two seconds that part of the picture is its
+# background. This is the assertion a static scene cannot make.
+[[samples]]
+name = "where the cube started, now empty"
+at = [182, 200]
+color = "#0b1020"
+
+[[counts]]
+name = "the cube, at the far end of its travel"
+color = "#58a6ff"
+at_least = 6000
+at_most = 13000

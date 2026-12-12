@@ -1,0 +1,30 @@
+# Eight views of `two.views.toml`, and what has to be true of every one.
+#
+# M0's acceptance line is `--headless --stills --views N`, and until this file
+# existed no lane in the repository passed `--views` at all: the flag worked, and
+# nothing checked it. `two.still.toml`'s samples are written for the default
+# camera, so they are not the assertions to make here — a view is a different
+# place to stand, and what holds from every place is what this spec asks for:
+# the background is the background, and both models are on screen somewhere, in
+# their own colours, from all eight sides. A `--views 8` that wrote eight copies
+# of one picture would pass these, which is why `tools/still.py` also checks that
+# the eight are eight *distinct* files.
+
+views = 8
+
+size = [640, 400]
+
+[[samples]]
+name = "the background, from any side"
+at = [4, 4]
+color = "#0b1020"
+
+[[counts]]
+name = "one model, from any side"
+color = "#58a6ff"
+at_least = 1200
+
+[[counts]]
+name = "the other model, from any side"
+color = "#f78166"
+at_least = 1200

@@ -1,0 +1,29 @@
+# What the metal sphere shows with the environment: the room itself.
+size = [500, 400]
+
+[[samples]]
+name = "the background"
+at = [20, 20]
+color = "#0b1020"
+
+[[samples]]
+name = "the room's pale wall, reflected across the middle of the sphere"
+at = [250, 200]
+color = "#cbcac7"
+
+[[samples]]
+name = "the room's floor, dark, reflected at the top of the sphere"
+at = [250, 140]
+color = "#26262a"
+
+[[samples]]
+name = "a side wall, dimmer than the front one"
+at = [200, 200]
+color = "#a1a1a5"
+
+# Nothing on the sphere is unlit: its darkest part is the floor it reflects.
+[[counts]]
+name = "unlit metal"
+color = "#000000"
+at_least = 0
+at_most = 200

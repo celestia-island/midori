@@ -1,0 +1,59 @@
+# A chest display board, as a midori scene.
+#
+# Written by `tools/chest_scene.py` from the model list chest's holographic
+# panel already uses (`SceneModel` in `holographicBoard.ts`). Every node below
+# is one of those models: its position, rotation and scale are the board's
+# own numbers, and nothing here was invented.
+schema = 1
+id = "chest-board"
+
+[window]
+title = "chest \u2014 display board"
+width = 1280
+height = 720
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 2.4, 6.0]
+look_at = [0.0, 0.6, 0.0]
+
+[[nodes]]
+id = "enclosure"
+kind = "model.gltf"
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 0.0
+[nodes.config]
+asset = "tank.glb"
+scale = 1.0
+color = "#7fd4ff"
+
+[[nodes]]
+id = "pump-a"
+kind = "model.gltf"
+[nodes.transform]
+x = -0.8
+y = 0.2
+z = 0.1
+[nodes.config]
+asset = "pump.glb"
+scale = 0.5
+rotate = [0.0, 1.5707963, 0.0]
+native = true
+
+[[nodes]]
+id = "pump-b"
+kind = "model.gltf"
+[nodes.transform]
+x = 0.8
+y = 0.2
+z = 0.1
+[nodes.config]
+asset = "pump.glb"
+scale = 0.5
+rotate = [0.0, -1.5707963, 0.0]
+native = true
+

@@ -1,0 +1,38 @@
+# What the rendered `balls.toml` must contain — at one instant of a fall.
+#
+# The physics scene's models are children of the bodies, so "physics reached the
+# screen" is what these assertions check: at one second both cubes have fallen
+# and are near the floor, and the place the blue one started from is empty.
+# Until this file existed, nothing checked that `place_bodies` wrote anything —
+# an independent review deleted the write-back and every lane stayed green while
+# the cubes froze in mid-air.
+at = 1.1
+
+size = [640, 400]
+
+[[samples]]
+name = "background, well above the field"
+at = [40, 20]
+color = "#0b1020"
+
+# Where the blue cube is at 1.1 s (measured: its centre), and where it was at
+# 0 s — a cube that did not fall cannot pass both.
+[[samples]]
+name = "the blue cube, on the floor"
+at = [320, 250]
+color = "#58a6ff"
+
+[[samples]]
+name = "where the blue cube started, now empty"
+at = [320, 120]
+color = "#0b1020"
+
+[[samples]]
+name = "the green cube, on the floor too"
+at = [395, 255]
+color = "#3fb950"
+
+[[counts]]
+name = "both cubes, still on screen"
+color = "#58a6ff"
+at_least = 500

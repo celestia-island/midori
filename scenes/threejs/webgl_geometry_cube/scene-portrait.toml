@@ -1,0 +1,61 @@
+# The same cube at a portrait viewport — the resize case. three.js handles
+# `resize` by resetting camera.aspect to innerWidth/innerHeight and calling
+# renderer.setSize; in midori the window spec is the document's, and Bevy's
+# camera_system (bevy_render camera.rs) updates the projection's aspect when
+# the viewport size changes — on WindowResized, not unconditionally every
+# frame. This is scene.toml with width, height and id changed, nothing else,
+# so a board against three.js at 720x1280 proves the two engines agree on what
+# the scene looks like at that viewport. It does not exercise a runtime
+# window resize on the midori side: the headless lane renders at the size the
+# document declares.
+schema = 1
+id = "three-r185-webgl-geometry-cube-portrait"
+
+[window]
+title = "three.js r185 webgl_geometry_cube — midori"
+width = 720
+height = 1280
+resizable = true
+background = "#000000"
+frame_rate = 60.0
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 2.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "cube"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "crate.glb"
+native = true
+
+[[nodes]]
+id = "rotate-x"
+kind = "anim.track"
+
+[nodes.config]
+target = "cube"
+property = "rotation"
+clock = "frame"
+axis = "x"
+keys = [[0.0, 0.0], [120.0, 0.6]]
+mode = "once"
+
+[[nodes]]
+id = "rotate-y"
+kind = "anim.track"
+
+[nodes.config]
+target = "cube"
+property = "rotation"
+clock = "frame"
+axis = "y"
+keys = [[0.0, 0.0], [120.0, 1.2]]
+mode = "once"

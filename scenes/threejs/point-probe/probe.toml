@@ -1,0 +1,56 @@
+# A point light over a lit PBR crate: the probe for `light.point`.
+#
+# The crate is `lit-crate.glb` (a PBR mesh — `tools/make_lit_glb.py`'s output,
+# no `KHR_materials_unlit`), so Bevy's own lighting shades it and the point
+# light must reach the picture. The lamp sits 1.2 above the crate's top face at
+# (2, 2, 3); three.js's `PointLight` intensity is candela and its falloff is
+# `1 / d²` (`decay = 2`), and Bevy's physical point light is the same curve —
+# the document names candela and the plugin converts to lumens (`× 4π`).
+#
+# The scene also pins one contract the shader cannot show: the Lambert and
+# Phong modes read directional lights only, so a scene with a point light must
+# keep its PBR materials (`looks.placed_lights` refuses the modes, exactly as
+# `shadowed_lights` does for shadowed suns). A `lambert = true` beside this
+# lamp must validate-but-not-take-over — the `probe-lambert-refused` variant
+# checks the picture is identical to this one, which is only true if the mode
+# was refused.
+
+schema = 1
+id = "three-r185-point-probe"
+
+[window]
+width = 128
+height = 128
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 50.0
+position = [3.0, 3.5, 5.0]
+look_at = [2.0, 0.5, 3.0]
+tonemapping = "none"
+exposure = 1.0
+
+[[nodes]]
+id = "lamp"
+kind = "light.point"
+
+[nodes.transform]
+x = 2.0
+y = 1.2
+z = 3.0
+
+[nodes.config]
+intensity = 50.0
+
+[[nodes]]
+id = "crate"
+kind = "model.gltf"
+
+[nodes.transform]
+x = 2.0
+y = 0.5
+z = 3.0
+
+[nodes.config]
+asset = "lit-crate.glb"

@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "upstream": {
+    "name": "three",
+    "version": "0.185.1",
+    "commit": "2431a09f46f34c560bc8e44b33be0e567723d5b9"
+  },
+  "export": {
+    "generator": "THREE.GLTFExporter r185",
+    "geometry": "new THREE.BoxGeometry()",
+    "material": "new THREE.MeshBasicMaterial({ map: texture })",
+    "texture_color_space": "THREE.SRGBColorSpace",
+    "script": "reference/export-cube.html"
+  },
+  "capture": {
+    "adapter": "reference/adapter.html",
+    "viewport": [
+      1280,
+      720
+    ],
+    "device_pixel_ratio": 1,
+    "browser": "Chrome 155",
+    "renderer": "SwiftShader",
+    "frames": {
+      "0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "60": [
+        0.3,
+        0.6,
+        0.0
+      ]
+    },
+    "official_animate_increments_per_frame": [
+      0.005,
+      0.01,
+      0.0
+    ]
+  },
+  "files": {
+    "upstream_source": {
+      "path": "reference/upstream/examples/webgl_geometry_cube.html",
+      "sha256": "022a3727ba58f70020ab9a48ac27d510e4881426f75db6d5838f044e1ed18430"
+    },
+    "upstream_texture": {
+      "path": "reference/upstream/examples/textures/crate.gif",
+      "sha256": "a890f0a89eadc083cb39bfbe597c1395d7acf47a19f673b5643d4a9c174ea52f"
+    },
+    "exported_glb": {
+      "path": "crate.glb",
+      "sha256": "ff13da0bbb587678003b57fbf5f6a4e47c494973d575852bb7eb04025fc02dc9"
+    },
+    "reference_frame_0": {
+      "path": "reference/three-frame-000.png",
+      "sha256": "15b2be6d33bb6258ee5c4c700a95fae0aa48dfc1758477f82810e959cb5f2e3e"
+    },
+    "reference_frame_60": {
+      "path": "reference/three-frame-060.png",
+      "sha256": "3621ffbdc3d781cdaf11904a0eacf06227963288d4903f25f818ff7ecc6a761b"
+    },
+    "export_script": {
+      "path": "reference/export-cube.html",
+      "sha256": "7ccd7ba7358d6c8ddd873d06e92aee67897c07c7e6550e6f266bae0cca919150"
+    },
+    "capture_adapter": {
+      "path": "reference/adapter.html",
+      "sha256": "32ebe0d7ddbe41a6f8241a4ee70c0df6e11441b1e50b9a8ca4cc59ad664f085e"
+    },
+    "capture_state": {
+      "path": "reference/capture-state.json",
+      "sha256": "442f8de754ad9fa96bf59b791c9079d4eb7d03844e2093ea1e239b6a3cb9784d"
+    },
+    "upstream_license": {
+      "path": "reference/upstream/LICENSE",
+      "sha256": "8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc"
+    }
+  },
+  "note": "Local reproducibility fixtures only; no publication. Reference capture and midori software-raster performance are separate evidence lanes."
+}

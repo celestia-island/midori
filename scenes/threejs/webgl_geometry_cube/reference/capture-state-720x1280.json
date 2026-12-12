@@ -1,0 +1,41 @@
+{
+  "canvas": [
+    720,
+    1280
+  ],
+  "renderer": "ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.6 256 bits), OpenGL 4.5)",
+  "aspect": 0.5625,
+  "inner": [
+    720,
+    1280
+  ],
+  "resize": {
+    "loadedAt": [
+      1280,
+      720
+    ],
+    "before": [
+      1.7777777777777777,
+      1280,
+      720
+    ],
+    "after": [
+      0.5625,
+      720,
+      1280
+    ],
+    "eventsSeen": 1
+  },
+  "rotationFrames": {
+    "000": [
+      0,
+      0,
+      0
+    ],
+    "060": [
+      0.3,
+      0.6,
+      0
+    ]
+  }
+}

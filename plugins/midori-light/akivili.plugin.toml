@@ -1,0 +1,53 @@
+# midori scene plugin manifest: an akivili plugin manifest (schema 1) plus the
+# `[[scene.kinds]]` section that names the scene node kinds this plugin
+# interprets. Every field outside that section follows akivili's rules.
+schema = 1
+id = "midori-light"
+version = "0.1.0"
+provider = "official"
+description = "Lights placed by the scene: ambient fill, a sun, and a studio environment."
+form = "scene.native"
+
+[title_i18n]
+"en" = "Lights"
+"zh-Hans" = "灯光"
+"zh-Hant" = "燈光"
+"ja" = "ライト"
+"ko" = "조명"
+"de" = "Lichter"
+"fr" = "Lumières"
+"es" = "Luces"
+"ru" = "Свет"
+"ar" = "أضواء"
+
+[[scene.kinds]]
+kind = "light.ambient"
+summary = "A uniform fill light of a given colour and brightness."
+
+[[scene.kinds]]
+kind = "light.directional"
+summary = "A sun: parallel light from the node's place, shining at the point it names."
+
+[[scene.kinds]]
+kind = "light.headlight"
+summary = "A point light riding on the camera with no falloff — three.js's headlight — drawn exactly by the Lambert and Phong modes."
+
+[[scene.kinds]]
+kind = "light.hemisphere"
+summary = "A sky-and-ground fill, drawn by the Lambert and Phong modes exactly as three.js draws it."
+
+[[scene.kinds]]
+kind = "light.point"
+summary = "A lamp at the node's place, shedding light in every direction with a physical falloff."
+
+[[scene.kinds]]
+kind = "light.rect"
+summary = "A rectangular emitting face shining from the node's place toward the point it names."
+
+[[scene.kinds]]
+kind = "light.spot"
+summary = "A cone of light from the node's place toward the point it names, optionally casting shadows."
+
+[[scene.kinds]]
+kind = "light.environment"
+summary = "A studio environment reflected by every surface, generated from the preset's name."

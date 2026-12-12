@@ -1,0 +1,65 @@
+# cargo-deny 0.20 配置。写法以 `cargo deny init` 生成的模板为准——本版的 `[licenses]`
+# 只有 allow / exceptions / clarify / private：没有许可的 crate 恒错，未列入 allow 的许可恒拒
+# （旧的 unlicensed / copyleft / default / deny 四键已移除，写了会直接报错）。
+
+[graph]
+all-features = true
+
+[advisories]
+# 共享 advisory 库（与家族各仓同值）：任务级 CARGO_HOME 下 cargo-deny 默认会去联网拉取，
+# 指到这里可离线复跑。漏洞（vulnerability）默认即拒，无需声明。
+db-path = "~/.cargo/advisory-db"
+# unmaintained / unsound 取**作用域**（all / workspace / transitive / none），不是严重度。
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "warn"
+ignore = []
+
+[licenses]
+# Permissive only. midori must never absorb a copyleft runtime dependency;
+# 编码/解码核心同理（H.264/H.265/AAC 一律否决）——AGPL / GPL / LGPL 不在此列即为拒绝。
+allow = [
+    "MIT",
+    # MIT No Attribution（去掉署名条款的 MIT，OSI 认可，无 copyleft）：wgpu 的缓冲区编码库
+    # `encase` 一族（encase / encase_derive / encase_derive_impl）经 Bevy 无条件进入依赖树。
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    "LicenseRef-SySL-1.0",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+# 工作区自有 crate 不发布（publish = false），许可由 license-file 携带，见下方 clarify。
+ignore = true
+registries = []
+
+# 自有 crate 的 SySL 1.0 文本由文件哈希钉住：换掉 LICENSE 会让这条 clarify 失配并被报告。
+[[licenses.clarify]]
+crate = "midori"
+expression = "LicenseRef-SySL-1.0"
+license-files = [{ path = "LICENSE", hash = 0x4313eae3 }]
+
+[bans]
+# 同一 crate 的多个版本只报告不拒绝（Bevy 依赖树里常见）；通配版本声明一律拒绝（dep-spec）。
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

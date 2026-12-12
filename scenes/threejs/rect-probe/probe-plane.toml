@@ -1,0 +1,51 @@
+# The rectangular area light against three.js, same instrument as the other
+# light probes: the grey PBR plane under a `light.rect` shining straight down
+# its -Z at the plane from z = 1.2, white, 1 nit, 2x2.
+#
+# three.js `RectAreaLight(white, 1, 2, 2)` gives nits (cd/m2). Bevy's
+# `RectLight.intensity` is lumens; for a Lambertian emitter the flux is
+# pi x L x A, so the document's 1 nit over 4 m2 becomes 4 pi lumens. Measured
+# at three points: 1 nit reads three.js 134 / midori 133, 0.2 nit 61 / 62, and
+# 5 nits saturates both to 255 — the probe sits at the 1-nit point.
+# Whether that is right is what the centre pixel says — the plane reads the
+# same number on both engines or it does not.
+
+schema = 1
+id = "three-r185-rect-probe-plane"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "lamp"
+kind = "light.rect"
+
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 1.2
+
+[nodes.config]
+intensity = 1.0
+width = 2.0
+height = 2.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane.glb"
+native = true

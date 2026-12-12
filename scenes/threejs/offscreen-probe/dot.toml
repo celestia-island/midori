@@ -1,0 +1,40 @@
+schema = 1
+id = "screen-probe"
+[window]
+width = 320
+height = 240
+background = "#202020"
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 4.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+[[cameras]]
+id = "side"
+mode = "3d"
+fov = 45.0
+position = [3.0, 0.0, 0.0]
+look_at = [1.5, 0.0, 0.0]
+width = 240
+height = 160
+[[nodes]]
+id = "cubes"
+kind = "model.gltf"
+[nodes.config]
+asset = "cubes.glb"
+native = true
+# THE SCREEN: a textured quad in front of the cubes showing what `side` sees
+[[nodes]]
+id = "screen"
+kind = "model.gltf"
+[nodes.transform]
+z = 2.0
+[nodes.config]
+asset = "quad.glb"
+native = true
+image = "side"
+post = "dot_screen"
+post_params = { scale = 4.0, angle = 1.57 }

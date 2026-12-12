@@ -1,0 +1,32 @@
+# A hundred thousand particles asked for, and whatever this machine can draw.
+#
+# The document says what it would *like*; the plugin starts at 2,048 and climbs
+# while the frame is early, thins while it is late, and holds in between. On a
+# software rasteriser it settles low — which is the point: the number is a
+# measurement, not a constant, and the scene does not crash on the way there.
+schema = 1
+id = "swarm"
+
+[window]
+title = "midori — swarm"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 9.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "swarm"
+kind = "particles.field"
+[nodes.config]
+count = 100000
+spread = [6.0, 3.0, 6.0]
+size = 0.035
+color = "#9ecbff"
+speed = 0.6
+seed = 7
+budget_millis = 40.0

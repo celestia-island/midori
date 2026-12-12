@@ -1,0 +1,43 @@
+# A scene that has sound in it.
+#
+# Two tones and a rectangle. The first sounds from 0 for a second; the second
+# starts at 0.5 s, so the two **overlap** for half a second — which is what
+# makes "both sounds are in the mix" a question about bytes rather than about
+# intent (two sounds summed are louder than one). Both files are full-scale
+# 16-bit mono 48 kHz tones written by this repository, and the two gains add
+# up to 0.85 — under full scale, so what is measured is the mixing and not the
+# clipping. (A scene that overdrives the mix is a scene that clips; that is a
+# real thing to do and `allow_clipping` says so on purpose.) `midori play` mixes them,
+# writes the WAV, and paces video frames against the clock those samples
+# advance — `tools/av_sync.py` then checks the file and the report.
+schema = 1
+id = "timeline"
+
+[window]
+title = "midori — timeline"
+width = 640
+height = 400
+background = "#0b1020"
+
+[[nodes]]
+id = "first"
+kind = "sound.wav"
+[nodes.config]
+asset = "tone-a.wav"
+start = 0.0
+gain = 0.5
+
+[[nodes]]
+id = "second"
+kind = "sound.wav"
+[nodes.config]
+asset = "tone-b.wav"
+start = 0.5
+gain = 0.35
+
+[[nodes]]
+id = "plate"
+kind = "shape.rect"
+[nodes.config]
+size = [2.0, 1.0]
+color = "#58a6ff"

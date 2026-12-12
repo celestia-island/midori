@@ -1,0 +1,21 @@
+# Where the model's own node puts it, in a scene that does not position it.
+#
+# The crosshair is background on purpose: the cube stands two units to the
+# right because `offset-node.glb` says so, and a scene node that says nothing
+# about placement must not pull it back to the origin. See `offset.toml`.
+size = [480, 320]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+[[samples]]
+name = "the origin, where the model must not be"
+at = [240, 160]
+color = "#0b1020"
+
+[[counts]]
+name = "the model, where its file puts it"
+color = "#58a6ff"
+at_least = 6000

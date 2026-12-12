@@ -1,0 +1,38 @@
+# A hundred thousand particles, on a budget too small to keep them.
+#
+# M1's sentence is "a hundred thousand particles with automatic tiering, and no
+# crash". Both halves are checked by the lane that runs this scene: the binary
+# finishes (no crash), and the profiler's entity counts show the field **thinning
+# itself** — the world holds far fewer entities than the document asked for,
+# because the frames it was getting could not pay for a hundred thousand.
+#
+# The budget here is deliberately small: on this host's software rasteriser a
+# hundred thousand sprites cost far more than 12 ms, so the field must come down.
+# On a faster machine the same scene would come down less or not at all — that is
+# what "the number drawn is a measurement" means, and it is why the check is on
+# the *shape* of the counts (started high, came down, settled) rather than on one
+# number.
+schema = 1
+id = "hundred"
+
+[window]
+title = "midori — a hundred thousand, asked for"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 9.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "field"
+kind = "particles.field"
+[nodes.config]
+count = 100000
+spread = [6.0, 3.0, 6.0]
+size = 0.09
+color = "#9ecbff"
+budget_millis = 12.0

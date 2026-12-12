@@ -1,0 +1,36 @@
+# A model that carries its own place, in a scene that does not position it.
+#
+# `offset-node.glb` is the cube with `translation = [2, 0, 0]` on its only
+# glTF node. This scene deliberately says **nothing** about placement: no
+# `[nodes.transform]`. The cube must still stand where the model file puts it.
+#
+# The defect this scene exists for is silent. A world node with no
+# `[nodes.transform]` used to get no `Transform` component at all — which in
+# Bevy does not mean "at the origin", it means "outside the transform
+# hierarchy": propagation stops there, everything below keeps a zero global
+# transform, and the model is drawn at the world origin while its own
+# `Transform` still reads back `[2, 0, 0]`. Nothing errors, no colour changes,
+# and a scene that positions its nodes cannot see it. The still can: the cube
+# is asserted *away* from the centre, so a regression puts it back on the
+# crosshair and the background sample fails.
+schema = 1
+id = "offset"
+
+[window]
+title = "A model that carries its own place"
+width = 480
+height = 320
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [-2.6, 1.8, 3.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "unit"
+kind = "model.gltf"
+[nodes.config]
+asset = "offset-node.glb"
+color = "#58a6ff"

@@ -1,0 +1,55 @@
+# The Lambert mode drawing the spot itself at 4.5 cd (not clipped): centre lit,
+# and the cone edge falls where three.js's smoothstep(coneCos, penumbraCos, angleCos)
+# puts it.
+# The spotlight against three.js, same instrument as the Lambert, Phong and
+# point-light probes: a grey PBR plane (`plane.glb` — albedo 0.5, roughness 1)
+# under a `light.spot` on its normal axis at z = 1.2, shining at the origin.
+#
+# The arithmetic: three.js `SpotLight(white, 50, 0, 2, π/6, 0)` — intensity 50
+# candela, no cutoff, decay 2, angle π/6, penumbra 0 (hard edge). At the plane's
+# centre the spot points straight down its axis, so N·L = 1 and the distance
+# falloff is `50 / 1.2² = 34.72`; the diffuse is `0.5 · 34.72 / π = 5.53`
+# linear — clipped to white (255). The dark edge of the cone is what carries
+# the claim: the spot's angular falloff must match, or the lit disc's radius
+# differs. `penumbra = 0` is the sharp case — Bevy's inner_angle = outer_angle.
+
+schema = 1
+id = "three-r185-spot-probe-lambert"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "lamp"
+kind = "light.spot"
+
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 1.2
+
+[nodes.config]
+intensity = 4.5
+angle = 0.5235987755982988
+penumbra = 0.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane.glb"
+native = true
+lambert = true

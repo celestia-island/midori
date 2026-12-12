@@ -1,0 +1,101 @@
+# The matrix's VSM shadow example: `webgl_shadowmap_vsm` (r185). A grey Phong
+# torus knot over four grey Phong pillars on a grey Phong ground (shininess
+# 0; specular 0x222222 on the shapes, 0x111111 on the ground), under a
+# 0xff8888 spot of 400 cd at (8, 10, 5) (angle pi/5, penumbra 0.3, aimed at
+# the origin) and a 0x8888ff sun of 3 at (3, 12, 17), both casting shadows,
+# an ambient 0x444444, in a linear fog of 0x222244 from 50 to 100. The frame
+# is the initial state: the knot and the sun's group have not turned yet.
+#
+# The example's SUBJECT is variance shadow mapping: a blurred shadow map whose
+# radius and sample count the GUI tunes (4 and 8 here). midori reads the two
+# shadows through Bevy's own lookups, whose filter is Bevy's — the penumbra
+# differs. That is the recorded gap of this board, the class of R52's PCSS
+# board.
+#
+# The adapter replaces the GUI with a stub (the config stays at its initial
+# values), drops Stats, OrbitControls and the loop and the Timer, aims the
+# camera at the controls' target, and renders the scene as `init` left it —
+# `animate` is never called (its `time` would be undefined and the sun's z
+# NaN). Two Phong materials with different speculars: two exports, two nodes.
+
+schema = 1
+id = "three-r185-shadowmap-vsm"
+
+[window]
+width = 1280
+height = 720
+background = "#222244"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 10.0, 30.0]
+look_at = [0.0, 2.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[camera.fog]
+kind = "linear"
+color = "#222244"
+near = 50.0
+far = 100.0
+
+[[nodes]]
+id = "fill"
+kind = "light.ambient"
+
+[nodes.config]
+color = "#444444"
+intensity = 1.0
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 3.0
+y = 12.0
+z = 17.0
+
+[nodes.config]
+color = "#8888ff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+shadows = true
+shadow_distance = 60.0
+
+[[nodes]]
+id = "spot"
+kind = "light.spot"
+
+[nodes.transform]
+x = 8.0
+y = 10.0
+z = 5.0
+
+[nodes.config]
+color = "#ff8888"
+intensity = 400.0
+angle = 0.6283185307179586
+penumbra = 0.3
+look_at = [0.0, 0.0, 0.0]
+shadows = true
+
+[[nodes]]
+id = "shapes"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "shapes.glb"
+native = true
+phong = { specular = [0.01599, 0.01599, 0.01599], shininess = 0.0 }
+
+[[nodes]]
+id = "ground"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "ground.glb"
+native = true
+phong = { specular = [0.00518, 0.00518, 0.00518], shininess = 0.0 }

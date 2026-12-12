@@ -1,0 +1,39 @@
+# A three-dimensional bench: a glTF model in world space, seen by a
+# perspective camera, with the interface laid over it.
+#
+# The scene and the model it draws live in the same directory, so a scene and
+# its files travel together: `asset` is read relative to this file.
+schema = 1
+id = "bench"
+
+[window]
+title = "A model, drawn from the scene file"
+width = 960
+height = 540
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [-2.6, 1.8, 3.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "unit"
+kind = "model.gltf"
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 0.0
+[nodes.config]
+asset = "cube.glb"
+color = "#58a6ff"
+scale = 1.0
+
+[[nodes]]
+id = "label"
+kind = "ui.text"
+[nodes.config]
+text = "one glTF model, tinted by the scene"
+size = 20
+color = "#e6edf3"

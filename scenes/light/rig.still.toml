@@ -1,0 +1,78 @@
+# What the rendered `rig.toml` must contain.
+#
+# Two dielectric spheres, lit by one sun and one fill that the SCENE placed and
+# by nothing the engine placed (`lights = "scene"`). Checked at exact pixels,
+# because an exact pixel is what separates the cases:
+#
+#   - the top of each sphere faces the sun: #68686b and #676769. **This is what
+#     separates `lights = "scene"` from `"default"` as far as the sun goes**:
+#     under `"default"` the engine's own sun lands on the tops too and they are
+#     (119,119,122) and (137,137,140). (A previous spec only counted a shade
+#     within a range and passed both.)
+#   - the front of each sphere is turned away from the sun and is the fill's
+#     shade, #1c1c1d: reached by the scene's own `light.ambient` through the
+#     one global slot the shader reads. Take the plugin's write to that slot
+#     away and the front is #000000.
+#
+# What this still does NOT pin, measured: the engine turning Bevy's default
+# global fill (80) off when the scene lights itself. The scene's own fill node
+# writes the same slot a moment later, so with the engine's `NONE` deleted this
+# still is still 9/9 green. That half is pinned by `studio-none.still.toml` —
+# a sphere with nothing to reflect is black there, and lit grey when the
+# default is left standing.
+#   - the gap between the spheres is background: two spheres, not one.
+#
+# Measured with the real binary, each against this spec: `lights = "default"`
+# → the two top samples fail (#77777a, #89898c); the `fill` node removed →
+# "the dark front … 433 pixels, expected at least 40000"; the plugin's write
+# to the global slot removed → the two front samples fail (#000000); the `key`
+# node removed → the top samples and the band counts fail; the engine's
+# `GlobalAmbientLight::NONE` removed → nothing here fails (see above).
+# This still pins MOUNT only. A live `look_at` edit takes refresh instead;
+# `rig-refresh.session.toml` holds that path to the turned sun's actual pixels.
+at = 0.0
+size = [640, 400]
+
+[[samples]]
+name = "the background"
+at = [20, 20]
+color = "#0b1020"
+
+[[samples]]
+name = "the gap between the two spheres is background"
+at = [320, 215]
+color = "#0b1020"
+
+[[samples]]
+name = "the sunlit top of the left sphere: the scene's sun, and no other"
+at = [180, 120]
+color = "#68686b"
+
+[[samples]]
+name = "the sunlit top of the right sphere"
+at = [450, 120]
+color = "#676769"
+
+[[samples]]
+name = "the front of the left sphere: the scene's fill, and no other"
+at = [180, 270]
+color = "#1c1c1d"
+
+[[samples]]
+name = "the front of the right sphere"
+at = [450, 270]
+color = "#1c1c1d"
+
+# The brightest band across each top is a band, not the whole sphere: if the
+# sun were missing, no pixel would be this shade at all.
+[[counts]]
+name = "the sunlit band of both spheres"
+color = "#757578"
+at_least = 20
+at_most = 4000
+
+# The fronts are most of both spheres.
+[[counts]]
+name = "the dark front of both spheres, which only the scene's own fill reaches"
+color = "#1c1c1d"
+at_least = 40000

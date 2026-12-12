@@ -1,0 +1,17 @@
+# The JSON form of a model file, rendered by the real binary.
+#
+# The same cube `scenes/bench/cube.glb` draws, from `cube.gltf` + `cube.bin`.
+# A scene document should not have to know which of the two glTF shapes it was
+# handed, so the numbers here are the .glb scene's numbers: one flat-lit cube,
+# 11,543 pixels of it at this size and camera.
+size = [480, 320]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+[[counts]]
+name = "the model, read out of the JSON form"
+color = "#58a6ff"
+at_least = 10000

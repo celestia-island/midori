@@ -1,0 +1,278 @@
+# A client's session against `midori run --serve-mcp` on `stage.toml`.
+#
+# `tools/mcp_session.py` launches the real binary on the scene beside this
+# file, talks to it on its standard streams, and checks the frames the binary
+# recorded. The scene is two cubes and a line of text: the left cube is the one
+# every step changes, the right cube is the one that must not move.
+#
+# `settle` is how many *pictures* may pass before a change has to be on screen,
+# and it is zero everywhere: the first picture taken at or after the frame that
+# mounted a change already shows it — for a move, a repaint, an added model, a
+# removal and an undo alike — and nothing else in that picture blinks. (A model
+# used to be one frame behind, and drawn in the default material for that
+# frame: the meshes the glTF spawner creates were being tinted in `Update`,
+# which is after the frame they are created in has been extracted. Measured
+# both ways on this scene; the tint runs in `PostUpdate` now and the lag is
+# gone.) Pictures, not frames, because the window records a picture per
+# capture: the renderer takes one per frame and declines a second request for
+# the same window, so the recorded numbers have holes in them by construction.
+# The key is kept because a change that does lag is not a failure, and
+# pretending otherwise would make this spec about the renderer's timing rather
+# than about what the edits say.
+#
+# Note where a step's own keys are: above its `[step.…]` tables. In TOML a key
+# belongs to the table above it, so `settle = 0` written under
+# `[[step.still.counts]]` would be that count's key.
+scene = "stage.toml"
+era = "modern"
+
+[[step]]
+name = "the server says what it is"
+method = "server/discover"
+[step.expect]
+result_type = "complete"
+# The revision it speaks, the capability it offers, and how it may be cached:
+# a result of its own, not of a tool, so these are paths from the top.
+"supportedVersions.0" = "2026-07-28"
+"cacheScope" = "public"
+"_meta.io.modelcontextprotocol/serverInfo.name" = "midori"
+
+[[step]]
+name = "the ten verbs are listed"
+method = "tools/list"
+[step.expect]
+"tools" = 10
+
+[[step]]
+name = "the scene is at its first revision"
+method = "tools/call"
+[step.params]
+name = "scene.describe"
+[step.expect]
+"structuredContent.revision" = 1
+"structuredContent.objects" = 3
+
+[[step]]
+name = "the left cube moves and is repainted, and the right one does not blink"
+method = "tools/call"
+settle = 0
+[step.params]
+name = "object.update"
+[step.params.arguments]
+id = "left"
+expect_revision = 1
+[step.params.arguments.transform]
+x = 0.0
+[step.params.arguments.config]
+color = "#3fb950"
+[step.expect]
+is_error = false
+"structuredContent.revision" = 2
+[step.shows]
+[[step.shows.counts]]
+name = "the cube, moved and in its new colour"
+color = "#3fb950"
+at_least = 8000
+[step.still]
+[[step.still.counts]]
+name = "the cube nobody touched"
+color = "#f78166"
+at_least = 8000
+
+[[step]]
+name = "a key the object does not have is refused"
+method = "tools/call"
+no_change = true
+[step.params]
+name = "object.update"
+[step.params.arguments]
+id = "left"
+expect_revision = 2
+[step.params.arguments.config]
+nope = 1
+[step.expect]
+is_error = true
+text_contains = "not part of object `left`"
+
+[[step]]
+name = "a kind no plugin owns is refused before it is written"
+method = "tools/call"
+no_change = true
+[step.params]
+name = "object.spawn"
+[step.params.arguments]
+id = "nothing"
+kind = "nope"
+expect_revision = 2
+[step.expect]
+is_error = true
+text_contains = "refused"
+
+[[step]]
+name = "a model added to the scene appears in the frame it was mounted in"
+method = "tools/call"
+settle = 0
+[step.params]
+name = "object.spawn"
+[step.params.arguments]
+id = "extra"
+kind = "model.gltf"
+expect_revision = 2
+[step.params.arguments.transform]
+y = 1.5
+[step.params.arguments.config]
+asset = "cube.glb"
+color = "#db61a2"
+scale = 0.6
+[step.expect]
+is_error = false
+"structuredContent.revision" = 3
+[step.shows]
+[[step.shows.counts]]
+name = "the model that was added, in its own colour"
+color = "#db61a2"
+at_least = 2000
+[step.still]
+[[step.still.counts]]
+name = "the cube that was already there"
+color = "#3fb950"
+at_least = 8000
+[[step.still.counts]]
+name = "the cube nobody touched"
+color = "#f78166"
+at_least = 8000
+
+[[step]]
+name = "removing the model asks the user first"
+method = "tools/call"
+no_change = true
+[step.params]
+name = "object.destroy"
+[step.params.arguments]
+id = "extra"
+expect_revision = 3
+[step.expect]
+result_type = "input_required"
+[step.confirm]
+answer = "decline"
+[step.confirm.expect]
+is_error = true
+
+[[step]]
+name = "and removes it once the user agrees"
+method = "tools/call"
+settle = 0
+[step.params]
+name = "object.destroy"
+[step.params.arguments]
+id = "extra"
+expect_revision = 3
+[step.expect]
+result_type = "input_required"
+[step.confirm]
+answer = "accept"
+[step.confirm.expect]
+is_error = false
+"structuredContent.revision" = 4
+[step.shows]
+[[step.shows.counts]]
+name = "nothing of the removed model is left"
+color = "#db61a2"
+at_least = 0
+at_most = 0
+[step.still]
+[[step.still.counts]]
+name = "the cube that was already there"
+color = "#3fb950"
+at_least = 8000
+
+[[step]]
+name = "the history steps back, and the model comes back with it"
+method = "tools/call"
+settle = 0
+[step.params]
+name = "scene.history"
+[step.params.arguments]
+op = "undo"
+[step.expect]
+is_error = false
+"structuredContent.revision" = 3
+[step.shows]
+[[step.shows.counts]]
+name = "the model the undo brought back"
+color = "#db61a2"
+at_least = 2000
+
+[[step]]
+name = "the history steps forward again, and it goes again"
+method = "tools/call"
+settle = 0
+[step.params]
+name = "scene.history"
+[step.params.arguments]
+op = "redo"
+[step.expect]
+is_error = false
+"structuredContent.revision" = 4
+[step.shows]
+[[step.shows.counts]]
+name = "the model is gone again"
+color = "#db61a2"
+at_least = 0
+at_most = 0
+
+# ── M0's second acceptance line, over the wire ────────────────────────────
+#
+# "The same (spec, revision) replayed 100 times gives the same spec_digest, and
+# undo puts it back." The library has a test for the replay; this is the same
+# claim asked of the real binary over its own transport: read the document a
+# hundred times, write once, and undo — the digest has to come back to exactly
+# what a hundred reads agreed on.
+
+[[step]]
+name = "a hundred reads of the document, all the same"
+method = "tools/call"
+replay = 100
+[step.params]
+name = "scene.describe"
+[step.params.arguments]
+[step.expect]
+is_error = false
+
+[[step]]
+name = "a write moves the digest off what the hundred reads agreed on"
+method = "tools/call"
+settle = 0
+digest_changes = "a hundred reads of the document, all the same"
+[step.params]
+name = "object.update"
+[step.params.arguments]
+id = "left"
+expect_revision = 4
+[step.params.arguments.config]
+color = "#e3b341"
+[step.expect]
+is_error = false
+[step.shows]
+[[step.shows.counts]]
+name = "the cube in the colour this step wrote"
+color = "#e3b341"
+at_least = 6000
+
+[[step]]
+name = "undo puts the digest back where the hundred reads found it"
+method = "tools/call"
+settle = 0
+same_digest_as = "a hundred reads of the document, all the same"
+[step.params]
+name = "scene.history"
+[step.params.arguments]
+op = "undo"
+[step.expect]
+is_error = false
+[step.shows]
+[[step.shows.counts]]
+name = "and the colour it had before"
+color = "#e3b341"
+at_least = 0
+at_most = 0

@@ -1,0 +1,25 @@
+# midori scene plugin manifest: an akivili plugin manifest (schema 1) plus the
+# `[[scene.kinds]]` section that names the scene node kinds this plugin
+# interprets. Every field outside that section follows akivili's rules.
+schema = 1
+id = "midori-particles"
+version = "0.1.0"
+provider = "official"
+description = "A field of particles that thins itself out when the frame is late."
+form = "scene.native"
+
+[title_i18n]
+"en" = "Particles"
+"zh-Hans" = "粒子"
+"zh-Hant" = "粒子"
+"ja" = "パーティクル"
+"ko" = "파티클"
+"de" = "Partikel"
+"fr" = "Particules"
+"es" = "Partículas"
+"ru" = "Частицы"
+"ar" = "الجسيمات"
+
+[[scene.kinds]]
+kind = "particles.field"
+summary = "A number of particles asked for, and the number this machine can afford."

@@ -1,0 +1,82 @@
+{
+  "frames": {
+    "001": {
+      "theta": 0.1,
+      "hovered": "cube_342",
+      "camera": [
+        0.008726641829491543,
+        0.008726641829491543,
+        4.999992384566438
+      ],
+      "canvas": [
+        1280,
+        720
+      ],
+      "renderer": "ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.6 256 bits), OpenGL 4.5)",
+      "pointer": [
+        0,
+        0
+      ],
+      "seed": 185,
+      "frame": 1
+    },
+    "061": {
+      "theta": 6.099999999999994,
+      "hovered": null,
+      "camera": [
+        0.5313203566811655,
+        0.5313203566811655,
+        4.971689720666023
+      ],
+      "canvas": [
+        1280,
+        720
+      ],
+      "renderer": "ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.6 256 bits), OpenGL 4.5)",
+      "pointer": [
+        0,
+        0
+      ],
+      "seed": 185,
+      "frame": 60.99999999999994
+    }
+  },
+  "pointer": [
+    0.0,
+    0.0
+  ],
+  "seed": 185,
+  "note": "Both hover frames were captured with the pointer at the screen centre. Frame 001 (three-frame-001-1280x720.png): the centre ray hits cube_342 (t=0.215 from the camera, near and large), so its faces turned red by the example's hover \u2014 21,296 pure-red (255,0,0) pixels in one 4-connected region, bbox x 17..453 / y 620..719, centroid (296, 668): the lower left of the frame, not the centre. Frame 061 (three-frame-061-1280x720.png): the centre ray hits nothing (hovered=null), so it has no hover colour \u2014 0 pure-red pixels (max red channel 244). Only frame 001 is compared against midori (the camera has advanced 6 degrees by 061 and midori's scene pins the camera at theta 0.1). midori has no pointer hover yet, so a board against the hover frames fails on the hovered cube by design.",
+  "known_gaps": [
+    "hover (pointer raycast + emissive highlight) not implemented in midori",
+    "lit faces ~12% brighter in midori at intensity 3 than three.js at intensity 3: unit conversion, not yet derived"
+  ],
+  "reproducible_comparison": {
+    "files": [
+      "three-nohover-001-1280x720.png (three.js, hover undone, theta 0.1)",
+      "midori-no-hover-001-1280x720.png (midori render --at 0, intensity 3)"
+    ],
+    "outline_iou": 0.999079,
+    "whole_frame_mad": 0.6433,
+    "weakest_channel_correlation": 0.997418,
+    "three_pure_black_px": 147830,
+    "midori_black_at_those_px": 147510,
+    "note": "midori renders scene.toml as it stands, which asks for `lambert = true`; the ratio of 1.0 is the Lambert mode matching three.js MeshLambertMaterial. Before that mode existed the same comparison read 1.118/1.095/1.158 with MAD 7.1442.",
+    "method": "board.overlap(three, midori, threshold=3) \u2014 thresholds 1..7 give the same IoU to 6 digits, 0..2 give 0.999079; board.agreement(three, midori, window=None) over the whole frame, weakest of the three per-channel Pearson correlations",
+    "black_faces": {
+      "three_pure_black_px": 147830,
+      "midori_pure_black_at_those_px": 147510,
+      "midori_pure_black_total": 147903,
+      "three_pure_black_total": 147830
+    },
+    "lit_face_ratio_median": [
+      1.0,
+      1.0,
+      1.0
+    ]
+  },
+  "pure_red_px": {
+    "001": 21296,
+    "061": 0
+  }
+}

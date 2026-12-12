@@ -1,0 +1,44 @@
+schema = 1
+id = "anim-playback-probe"
+[window]
+width = 1280
+height = 720
+background = "#a0a0a0"
+[camera]
+mode = "3d"
+fov = 45.0
+position = [1.0, 2.0, -3.0]
+look_at = [0.0, 1.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+[[nodes]]
+id = "hemi"
+kind = "light.hemisphere"
+[nodes.config]
+sky = "#b1e1ff"
+ground = "#b97a20"
+intensity = 1.0
+
+[nodes.transform]
+y = 100.0
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 5.0
+y = 10.0
+z = 7.5
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+[[nodes]]
+id = "soldier"
+kind = "model.gltf"
+[nodes.transform]
+rotate = [0.0, 3.14159, 0.0]
+[nodes.config]
+asset = "Soldier.glb"
+native = true

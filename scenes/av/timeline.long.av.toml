@@ -1,0 +1,72 @@
+# What `midori play` must produce from `timeline.toml`, and what the frames
+# must say about the sound.
+#
+# `tools/av_sync.py` runs the real binary, reads the WAV it wrote, and checks
+# the windows below: the first tone alone (its pitch, its loudness), then both
+# tones together (louder, which is how "both are in the mix" is measured from
+# bytes rather than from intent). Then the per-frame report: every frame shown,
+# every frame within one frame of the sound, one row per frame period.
+#
+# The scene's two files were written by this repository (a 440 Hz tone and a
+# 1,320 Hz one, both 16-bit mono 48 kHz), so a failure here is about the
+# engine, not about the assets.
+#
+# The long version: ten minutes, which is what M0 asks of the clock. Both
+# tones are long over by 4 s, so the windows below are the same ones plus one
+# at the far end — a timeline that is silent at 590 s is a timeline that did
+# not start anything on its own.
+scene = "timeline.toml"
+seconds = 600
+fps = 30
+sample_rate = 48000
+channels = 1
+
+# The tone is a second long and starts at zero, so a window has to be inside
+# it: crossings counted over a window that includes silence are a lower number,
+# which is a fact about the window and not about the sound.
+[[window]]
+name = "only the first tone"
+from = 0.05
+to = 0.45
+hz = 440
+hz_tolerance = 20
+# Full scale at gain 0.5: 0.5/sqrt(2).
+rms = 0.354
+rms_tolerance = 0.02
+
+[[window]]
+name = "both tones"
+from = 0.6
+to = 0.95
+# Both sound here and nowhere else in this window: the first runs [0, 1) and
+# the second [0.5, 1.5), so from 1.0 s on it is the second alone — a window
+# that crossed that boundary would average two different things and its
+# loudness would say nothing about the mixing.
+# Two tones at once: the crossing count is a mixture and the loudness is the
+# clean claim — they add in power, sqrt((0.5² + 0.35²)/2), unclipped.
+rms = 0.432
+rms_tolerance = 0.02
+louder_than = "only the first tone"
+
+[[window]]
+name = "only the second tone"
+from = 1.1
+to = 1.4
+hz = 1320
+hz_tolerance = 40
+rms = 0.247
+rms_tolerance = 0.02
+
+[[window]]
+name = "after both have run out"
+from = 2.0
+to = 4.0
+rms = 0.0
+rms_tolerance = 0.005
+
+[[window]]
+name = "still silent at ten minutes"
+from = 590
+to = 595
+rms = 0.0
+rms_tolerance = 0.005

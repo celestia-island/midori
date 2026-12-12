@@ -1,0 +1,82 @@
+# The third example's board: `webgl_interactive_cubes_ortho` at r185.
+#
+# `reference/three-frame-{001,061}-1280x720.png` are real Chrome captures of
+# the seeded adapter at 1280x720, DPR 1, llvmpipe. `reference/cubes.json` is
+# the same page's 2000 cube parameters and `cubes.glb` its scene export;
+# `tools/capture_cubes.py --selftest` matches the two cube by cube (2000/2000,
+# position 5e-7, rotation 1e-4, colour 1e-6 in linear light). This example
+# names no cubes upstream, so those pairs are matched by order.
+#
+# What this example adds to the matrix is the **orthographic camera**, and the
+# board is here to say that camera is right: `[camera] projection = {
+# kind = "orthographic", frustum_height = 50.0, near = 0.1, far = 100.0 }`.
+#
+# Measured on this reference pair (tools/board.py, 2026-11-30):
+#   moment  reference                  outline IoU  whole-frame MAD  weakest corr
+#   0 s     three-frame-001-1280x720   0.990707     2.7636           0.986504
+#   1 s     three-frame-061-1280x720   0.992560     2.7817           0.985812
+# and the drawn coverage agrees closely: 292,852 non-background pixels in
+# midori against 292,836 in three.js at the first moment, 303,878 against
+# 304,104 at the second.
+#
+# The mean difference is larger than the perspective cubes example's (0.64) and
+# the reason is the picture, not the camera: `frustumSize` 50 puts these cubes
+# at roughly a fourteenth of the viewport height, so they are mostly edge, and
+# three.js runs MSAA 4x while the headless lane does not. The outline metric is
+# what carries the camera claim; the mean-difference bound here is deliberately
+# looser and says so.
+#
+# Bounds sit just outside those measurements. They are not a claim about other
+# GPUs, other examples, or performance.
+
+moments = [0.0, 1.0]
+
+[[moves]]
+name = "the camera orbits, so the whole cloud moves"
+from = 0.0
+to = 1.0
+within = [0, 0, 1280, 720]
+at_least = 200000
+
+[[silhouette]]
+name = "the cube cloud's outline at the first moment"
+reference = "reference/three-frame-001-1280x720.png"
+at = 0.0
+at_least = 0.988
+
+[[silhouette]]
+name = "the cube cloud's outline after a second of orbit"
+reference = "reference/three-frame-061-1280x720.png"
+at = 1.0
+at_least = 0.990
+
+[[agreement]]
+name = "every pixel at the first moment"
+reference = "reference/three-frame-001-1280x720.png"
+at = 0.0
+max_mean_difference = 3.20
+min_correlation = 0.984
+
+[[agreement]]
+name = "every pixel after a second of orbit"
+reference = "reference/three-frame-061-1280x720.png"
+at = 1.0
+max_mean_difference = 3.20
+min_correlation = 0.984
+
+# The raycast hover, pinned: the scene declares `hover = [0, 0, 1, 0, 0]`
+# (pointer at the centre), and three.js's own capture shows the cube under
+# that pointer painted RED by the example's hover colour. This patch sits in
+# the densest red area of the reference — if the raycast stopped finding a
+# cube (or the hover colour stopped applying) the patch would go back to the
+# cube's base colour and the tolerance would trip.
+#
+# Measured this round: three.js 697 pure-red pixels, midori 671 — the union
+# boxes are identical (x[361..903] y[83..554]) and the centroids one pixel
+# apart ((639, 360) and (639, 361)), which is the anti-aliasing edge.
+[[patches]]
+name = "the hovered cube's red, under the centre pointer"
+reference = "reference/three-frame-001-1280x720.png"
+at = 0.0
+patch = [593, 491, 633, 531]
+tolerance = 12

@@ -1,0 +1,54 @@
+# The loud twin. Born in round 26 to prove the Lambert mode DECLINED a scene
+# with a point lamp (the PBR path drew the lamp; the crate had to stay lit).
+# Since round 45 the lit modes draw placed lamps themselves, so this scene now
+# proves the opposite thing with the same instrument: `lights = "scene"` makes
+# the 1-candela point lamp the ONLY light, the crate asks for the Lambert mode,
+# and the crate must be lit — black would mean the lamp never reached the
+# material's baked list. The name is kept for its history.
+#
+# `tools/lambert_probe.py` renders this every run and reads the crate back.
+
+schema = 1
+id = "three-r185-point-probe-lambert-refused-dark"
+
+[window]
+width = 128
+height = 128
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 50.0
+position = [3.0, 3.5, 5.0]
+look_at = [2.0, 0.5, 3.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "lamp"
+kind = "light.point"
+
+[nodes.transform]
+x = 2.0
+y = 1.2
+z = 3.0
+
+[nodes.config]
+# 1 candela, not the twin's 50: at ~0.7 m the crate's near face reads mid-grey
+# instead of saturating, so "lit" and "black" are two distinct readings.
+intensity = 1.0
+
+[[nodes]]
+id = "crate"
+kind = "model.gltf"
+
+[nodes.transform]
+x = 2.0
+y = 0.5
+z = 3.0
+
+[nodes.config]
+asset = "lit-crate.glb"
+native = true
+lambert = true

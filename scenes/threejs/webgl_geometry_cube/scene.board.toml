@@ -1,0 +1,49 @@
+# `reference/three-frame-{000,060}.png` are two real Chrome captures of the
+# official r185 scene at 1280x720, DPR 1, SwiftShader. midori renders the same
+# TOML at seconds 0 and 1 on llvmpipe (`frame_rate = 60`, hence frames 0 and 60);
+# the images are never resized,
+# shifted, or recoloured to fit. The two midori frames are also byte-identical
+# to the isolated static-rotation experiment used to validate the glTF path.
+#
+# Measured on this exact reference pair:
+#   frame    outline IoU    whole-frame MAD    weakest-channel correlation
+#   0        0.997678       0.039652           0.999817
+#   60       0.995106       0.478609           0.993106
+# Both engines change 130,225–130,243 pixels, all inside the cube's union box
+# [459,188,847,597]. Bounds sit just outside those measurements. They are not a
+# claim about other GPUs, other three.js examples, or performance.
+
+moments = [0.0, 1.0]
+
+[[moves]]
+name = "the cube rotates and the black background stays still"
+from = 0.0
+to = 1.0
+within = [459, 188, 847, 597]
+at_least = 120000
+
+[[silhouette]]
+name = "the cube outline at frame 0"
+reference = "reference/three-frame-000.png"
+at = 0.0
+at_least = 0.995
+
+[[silhouette]]
+name = "the cube outline at second 1 / frame 60"
+reference = "reference/three-frame-060.png"
+at = 1.0
+at_least = 0.994
+
+[[agreement]]
+name = "every pixel of the cube at frame 0"
+reference = "reference/three-frame-000.png"
+at = 0.0
+max_mean_difference = 0.10
+min_correlation = 0.9995
+
+[[agreement]]
+name = "every pixel of the cube at second 1 / frame 60"
+reference = "reference/three-frame-060.png"
+at = 1.0
+max_mean_difference = 0.60
+min_correlation = 0.992

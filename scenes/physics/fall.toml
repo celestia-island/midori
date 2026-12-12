@@ -1,0 +1,44 @@
+# Balls falling onto a floor, which is the smallest scene that both moves and
+# stops. `midori physics scenes/physics/fall.toml --steps 10000` writes a trace
+# two runs must agree on, byte for byte.
+schema = 1
+id = "fall"
+
+[[nodes]]
+id = "world"
+kind = "physics.world"
+[nodes.config]
+gravity = [0.0, -9.81, 0.0]
+
+[[nodes]]
+id = "floor"
+kind = "physics.body"
+[nodes.transform]
+y = -0.5
+[nodes.config]
+shape = "cuboid"
+half_extents = [200.0, 0.5, 200.0]
+mass = 0.0
+friction = 0.9
+
+[[nodes]]
+id = "ball-a"
+kind = "physics.body"
+[nodes.transform]
+x = -1.0
+y = 6.0
+[nodes.config]
+shape = "ball"
+radius = 0.5
+restitution = 0.8
+
+[[nodes]]
+id = "ball-b"
+kind = "physics.body"
+[nodes.transform]
+x = 1.5
+y = 9.0
+[nodes.config]
+shape = "ball"
+radius = 0.4
+restitution = 0.9

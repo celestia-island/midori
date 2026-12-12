@@ -1,0 +1,46 @@
+schema = 1
+id = "three-r185-geometry-convex-parity"
+
+[window]
+width = 1280
+height = 720
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 40.0
+position = [15.0, 20.0, 30.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "ambient"
+kind = "light.ambient"
+
+[nodes.config]
+color = "#666666"
+intensity = 1.0
+
+[[nodes]]
+id = "point"
+kind = "light.point"
+
+[nodes.transform]
+x = 20.0
+y = 0.0
+z = 20.0
+
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+range = 0.0
+
+[[nodes]]
+id = "hull"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "scene.glb"
+native = true

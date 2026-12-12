@@ -1,0 +1,66 @@
+# The third example in the matrix: `webgl_interactive_cubes_ortho` (r185).
+#
+# It is the second example's family — 2000 cubes, `MeshLambertMaterial`, a
+# pointer that turns the cube under it red — with one thing the first two do
+# not have: an **orthographic** camera.
+#
+# Upstream, from the example's own source:
+#   camera = new THREE.OrthographicCamera( frustumSize*aspect/-2, frustumSize*aspect/2,
+#                                          frustumSize/2, frustumSize/-2, 0.1, 100 );
+#   frustumSize = 50;  radius = 25;  theta += 0.1 per frame at 60 fps
+#   background 0xf0f0f0;  DirectionalLight(0xffffff, 3) at (1,1,1).normalize()
+#   camera.position = (radius sinθ, radius sinθ, radius cosθ), lookAt(origin)
+#
+# Note the near/far: 0.1 and 100 are *tight* for an orthographic camera whose
+# subject sits 25 units away, and they are part of what the example draws.
+#
+# `cubes.glb` is this example's own export: `tools/export_cubes_glb.py
+# --harness webgl_interactive_cubes_ortho` from the seeded adapter, and
+# `reference/cubes.json` is the same page's 2000 cube parameters, checked
+# against the GLB by `tools/capture_cubes.py --selftest`'s matcher.
+
+schema = 1
+id = "three-r185-webgl-interactive-cubes-ortho"
+
+[window]
+width = 1280
+height = 720
+background = "#f0f0f0"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0436, 0.0436, 25.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+projection = { kind = "orthographic", frustum_height = 50.0, near = 0.1, far = 100.0 }
+
+[camera.orbit]
+radius = 25.0
+degrees_per_second = 6.0
+phase_degrees = 0.1
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 1.0
+y = 1.0
+z = 1.0
+
+[nodes.config]
+look_at = [0.0, 0.0, 0.0]
+intensity = 3.0
+
+[[nodes]]
+id = "cubes"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "cubes.glb"
+native = true
+lambert = true
+hover = [0.0, 0.0, 1.0, 0.0, 0.0]

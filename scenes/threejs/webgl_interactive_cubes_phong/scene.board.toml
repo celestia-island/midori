@@ -1,0 +1,72 @@
+# The second example with one dial turned: the cubes are `MeshPhongMaterial`
+# (specular 0.15 linear, shininess 24) instead of `MeshLambertMaterial`, so
+# this board is about the **Phong mode** in a real scene — 2000 cubes, an
+# orbiting camera, a pointer.
+#
+# The reference frames come from `harness/webgl_interactive_cubes_phong.html`,
+# the perspective adapter with exactly one deviation: the cubes' material. Same
+# seed 185, same placement loop, so the cloud is the same cloud and the hovered
+# cube is cube_342 again. `reference/cubes.json` and `cubes.glb` match cube for
+# cube (tools/capture_cubes.py --selftest's matcher).
+#
+# Measured on this reference pair (tools/board.py, 2026-11-30):
+#   moment  reference                  outline IoU  MAD      weakest corr   hover red
+#   0 s     three-frame-001-1280x720   0.999149     0.6959   0.997373       21,331
+#   1 s     three-frame-061-1280x720   0.998810     0.9570   0.996941       0
+# The outline IoUs are identical to the Lambert board's to six decimals — same
+# geometry, same camera path, and the specular changes shading, not coverage.
+#
+# Bounds sit just outside those measurements. They are not a claim about other
+# GPUs, other examples, or performance.
+
+moments = [0.0, 1.0]
+
+[[moves]]
+name = "the camera orbits, so the whole cloud moves"
+from = 0.0
+to = 1.0
+within = [0, 0, 1280, 720]
+at_least = 400000
+
+[[silhouette]]
+name = "the cube cloud's outline at the first moment"
+reference = "reference/three-frame-001-1280x720.png"
+at = 0.0
+at_least = 0.998
+
+[[silhouette]]
+name = "the cube cloud's outline after a second of orbit"
+reference = "reference/three-frame-061-1280x720.png"
+at = 1.0
+at_least = 0.997
+
+[[agreement]]
+name = "every pixel, including the hovered cube's red, at the first moment"
+reference = "reference/three-frame-001-1280x720.png"
+at = 0.0
+max_mean_difference = 0.80
+min_correlation = 0.996
+
+[[agreement]]
+name = "every pixel after a second of orbit"
+reference = "reference/three-frame-061-1280x720.png"
+at = 1.0
+max_mean_difference = 1.00
+min_correlation = 0.996
+
+# The raycast hover, pinned on its own rather than only inside the whole-frame
+# comparison: the scene declares `hover = [0, 0, 1, 0, 0]`, and the
+# reference's densest red is a fully saturated 40x40 block (1600 of 1600
+# pixels pure red). If the raycast stopped finding a cube — or the hover
+# colour stopped applying — this patch would fall back to the cube's Phong
+# colour and the tolerance would trip.
+#
+# Measured this round: three.js 21,652 pure-red hover pixels, midori 21,507;
+# both centroids are exactly (295, 668); the union boxes differ by three
+# pixels on the left edge and one on the top, which is the anti-aliasing edge.
+[[patches]]
+name = "the hovered cube's red, under the centre pointer"
+reference = "reference/three-frame-001-1280x720.png"
+at = 0.0
+patch = [197, 635, 237, 675]
+tolerance = 12

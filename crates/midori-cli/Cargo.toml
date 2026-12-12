@@ -1,0 +1,40 @@
+[package]
+name = "midori-cli"
+description = "The midori command line: run, validate and inspect scenes and plugins."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "midori"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { workspace = true }
+bevy_egui = { workspace = true }
+clap = { workspace = true }
+midori = { workspace = true }
+midori-audio = { workspace = true }
+midori-engine = { workspace = true }
+midori-mcp = { workspace = true }
+midori-plugin = { workspace = true }
+midori-plugin-anim = { workspace = true }
+midori-plugin-sound = { workspace = true }
+midori-plugin-physics = { workspace = true }
+midori-plugin-particles = { workspace = true }
+midori-scene = { workspace = true }
+serde_json = "1"
+toml = { workspace = true }
+
+[dev-dependencies]
+# The serving tests read what a plugin put on a node it changed in place.
+midori-plugin-model = { workspace = true }

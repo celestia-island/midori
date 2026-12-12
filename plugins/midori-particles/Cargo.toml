@@ -1,0 +1,20 @@
+[package]
+name = "midori-plugin-particles"
+description = "Official plugin: a field of particles that thins itself out when the frame is late."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy = { workspace = true }
+midori-plugin = { workspace = true }
+serde = { workspace = true }

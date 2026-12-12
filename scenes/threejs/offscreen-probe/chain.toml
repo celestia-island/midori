@@ -1,0 +1,62 @@
+schema = 1
+id = "chain-probe"
+[window]
+width = 320
+height = 240
+background = "#000000"
+# The "main view" is supplied by an offscreen camera at the main camera's own stance
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 6.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+[[cameras]]
+id = "source"
+mode = "3d"
+fov = 45.0
+position = [-1.5, 2.5, 3.0]
+look_at = [-1.5, 2.5, 0.0]
+width = 240
+height = 160
+# camera B: looks at screen A
+[[cameras]]
+id = "stage"
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 4.0]
+look_at = [0.0, 0.0, 0.0]
+width = 240
+height = 160
+[[nodes]]
+id = "cubes"
+kind = "model.gltf"
+[nodes.config]
+asset = "cubes.glb"
+native = true
+# SCREEN A at z=0: source view under DotScreen
+[[nodes]]
+id = "screen-a"
+kind = "model.gltf"
+[nodes.transform]
+z = 0.0
+[nodes.config]
+asset = "quad.glb"
+native = true
+image = "source"
+post = "dot_screen"
+post_params = { scale = 4.0, angle = 1.57 }
+# SCREEN B at z=2 (in front of A): stage view (which sees A) under RGBShift
+[[nodes]]
+id = "screen-b"
+kind = "model.gltf"
+[nodes.transform]
+z = 2.0
+[nodes.config]
+asset = "quad.glb"
+native = true
+image = "stage"
+post = "rgb_shift"
+post_params = { scale = 0.03, angle = 0.0 }

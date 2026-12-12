@@ -1,0 +1,46 @@
+# The transparency probe: the 4x4 plane under the intensity-3 sun from +z,
+# `transparent: true, opacity: 0.5`. glTF carries it as alphaMode BLEND with
+# baseColorFactor.a = 0.5; the lit mode must write that alpha and let the
+# pipeline blend. Over the black background three.js reads the lit value
+# halved in LINEAR light: 0.5 x 0.5 = 0.25 -> sRGB 137 (Lambert), and the
+# Phong highlight halves the same way (213 -> 0.5 x 0.662 linear -> ~160).
+# A mode writing alpha 1.0 would read 184 / 213: opaque.
+
+schema = 1
+id = "three-r185-phong-probe-half"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 1.0
+
+[nodes.config]
+look_at = [0.0, 0.0, 0.0]
+intensity = 3.0
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane4-half.glb"
+native = true
+phong = { specular = [0.05, 0.05, 0.05], shininess = 30 }

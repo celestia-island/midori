@@ -1,0 +1,45 @@
+# The headlight probe against three.js: the Lambert plane tilted 60 degrees
+# under nothing but `camera.add(new PointLight(0xffffff, 3, 0, 0))` — a lamp at
+# the eye with decay 0. Its irradiance is colour x intensity with no falloff,
+# and its direction is per-pixel: from the fragment toward the camera. At the
+# centre pixel that direction is +z and the reading equals a directional
+# light's (134), which is why the probe reads OFF-centre: 20 pixels below and
+# above the centre the direction differs, and so does N·L. A shader that drew
+# this as a directional light would read 134 everywhere; three.js does not.
+
+schema = 1
+id = "three-r185-lambert-probe-headlight"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "lamp"
+kind = "light.headlight"
+
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.transform]
+rotate = [1.0471975511965976, 0.0, 0.0]
+
+[nodes.config]
+asset = "plane4.glb"
+native = true
+lambert = true

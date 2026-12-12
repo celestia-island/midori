@@ -1,0 +1,55 @@
+# What the rendered `hello.toml` must contain. Everything here is laid out by
+# flexbox, so positions are not known in advance; the expectations are about
+# what is on screen at all — each swatch's color, the card's fill and border,
+# and the title's glyphs — which is exactly what breaks when a node fails to
+# mount or a plugin is missing.
+#
+# Each threshold separates "rendered" from "absent" with a wide margin: for
+# every color below, an absent element gives 0 pixels, because nothing else on
+# this screen has that color. The thresholds sit well under what a correct
+# render measures (given in each comment), and well above zero.
+
+# The still is the window's own framebuffer, exactly `size` pixels: where the
+# window sits on the X screen does not move anything in it.
+size = [1280, 720]
+
+[[samples]]
+name = "window background"
+at = [4, 4]
+color = "#0b1020"
+
+# A swatch is 56x56 with a corner radius of 10: 3136 px less the four rounded
+# corners. A correct render measures 3020 px.
+[[counts]]
+name = "swatch-coral"
+color = "#f78166"
+at_least = 2500
+
+[[counts]]
+name = "swatch-mint"
+color = "#56d364"
+at_least = 2500
+
+[[counts]]
+name = "swatch-sky"
+color = "#58a6ff"
+at_least = 2500
+
+# The card is the large rounded box in the middle; a correct render measures
+# about 181,000 px of fill and about 3,000 px of its 1px border.
+[[counts]]
+name = "card fill"
+color = "#161b22"
+at_least = 150000
+
+[[counts]]
+name = "card border"
+color = "#30363d"
+at_least = 2000
+
+# The title alone is this near-white: 48px bold over 24 characters, about
+# 4,270 px in a correct render.
+[[counts]]
+name = "title glyphs"
+color = "#e6edf3"
+at_least = 2500

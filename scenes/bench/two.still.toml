@@ -1,0 +1,23 @@
+# What the rendered `two.toml` must contain.
+#
+# Both models, in their own colours, at their own places. If a model loses the
+# translation the scene gave it, the two cubes stand on top of each other and
+# one of these two counts is zero — which is exactly the defect this file is
+# here to catch, on every run.
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+[[counts]]
+name = "the model the scene puts on the left"
+color = "#58a6ff"
+at_least = 3000
+
+[[counts]]
+name = "the model the scene puts on the right"
+color = "#f78166"
+at_least = 3000

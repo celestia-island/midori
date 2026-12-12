@@ -1,0 +1,12 @@
+{
+  "upstream_commit": "2431a09f46f34c560bc8e44b33be0e567723d5b9",
+  "source": "reference/upstream/examples/webgl_geometry_cube.html",
+  "source_sha256": "022a3727ba58f70020ab9a48ac27d510e4881426f75db6d5838f044e1ed18430",
+  "adapter_sha256": "32ebe0d7ddbe41a6f8241a4ee70c0df6e11441b1e50b9a8ca4cc59ad664f085e",
+  "base_added": "<base href=\"/examples/webgl_geometry_cube.html\">",
+  "scheduling_replacement": {
+    "from": "renderer.setAnimationLoop( animate );",
+    "to": "\t\twindow.__official = { THREE, renderer, scene, camera, mesh, animate };\n\t\trenderer.render( scene, camera );\n\t\tperformance.mark( 'midori-official-first-render' );"
+  },
+  "unchanged": "camera, texture, material, geometry, and the animate() source; capture frames are assigned explicitly, not a recorded rotation series"
+}

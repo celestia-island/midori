@@ -1,0 +1,38 @@
+# Do line strips and point lists survive into midori at all? A three.js `Line`
+# (a triangle outline, mode 3 LINE_STRIP) and `Points` (three dots, mode 0
+# POINTS), exported by GLTFExporter and loaded as one `model.gltf native`.
+# Whatever draws here is what Bevy 0.20's pipelines make of those topologies;
+# nothing drawn is the honest answer too.
+
+schema = 1
+id = "three-r185-probe-lines"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "fill"
+kind = "light.ambient"
+
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+
+[[nodes]]
+id = "marks"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "lines-points.glb"
+native = true

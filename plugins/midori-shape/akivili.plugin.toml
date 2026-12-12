@@ -1,0 +1,25 @@
+# midori scene plugin manifest: an akivili plugin manifest (schema 1) plus the
+# `[[scene.kinds]]` section that names the scene node kinds this plugin
+# interprets. Every field outside that section follows akivili's rules.
+schema = 1
+id = "midori-shape"
+version = "0.1.0"
+provider = "official"
+description = "World-space filled shapes, rendered as Bevy sprites."
+form = "scene.native"
+
+[title_i18n]
+"en" = "Shapes"
+"zh-Hans" = "形状"
+"zh-Hant" = "形狀"
+"ja" = "シェイプ"
+"ko" = "도형"
+"de" = "Formen"
+"fr" = "Formes"
+"es" = "Formas"
+"ru" = "Фигуры"
+"ar" = "أشكال"
+
+[[scene.kinds]]
+kind = "shape.rect"
+summary = "A filled axis-aligned rectangle of a given size and color, placed by its node transform."

@@ -1,0 +1,36 @@
+# The board for `webgl_materials_envmaps` (r185): a chrome sphere in front
+# of the cube it mirrors.
+#
+# What this example is: `MeshBasicMaterial({ envMap: cube })` — a raw
+# reflection, no PMREM — over the same six Bridge2 photos as the background,
+# a 70-degree camera at (0, 0, 2.5). Its GUI switches the environment between
+# a cube and an equirect and adds refraction; the initial state is the cube,
+# and that is the frame.
+#
+# Two midori capabilities meet here. The background is `[camera.skybox]` with
+# the six files, through `faces_to_equirect` — which this board caught with
+# its two Z faces mirrored in s: the first measurement read MAD 12.9 with the
+# background's seams visible and the church on the wrong side, where the
+# solid-colour probe of round 53 could not see a face turned within itself.
+# An asymmetric cube (six faces of four distinct quadrants, read on a 3x3 grid
+# from six views) settled the per-face layout; the skybox probe now carries it.
+# The sphere is `envmap = true` (round 60): the reflection mode over the
+# environment's equirectangular image, three.js's `envMap` on a Basic
+# material, which glTF has no spelling for and the exporter drops.
+#
+# Measured on this pair (tools/board.py, 2026-12-01, after the Z faces):
+#   whole-frame MAD 1.2063        weakest correlation 0.997646
+#   the sphere's centre (27, 34, 20) against (26, 33, 20); the sky's corner
+#   (71, 122, 165) against (70, 122, 164); the left sky (85, 136, 178) against
+#   (85, 136, 179)
+# What is left is the reflection's sharpness: three.js samples the 1024-wide
+# cube faces directly, midori reflects the equirectangular stitch of them.
+
+moments = [0.0]
+
+[[agreement]]
+name = "every pixel: the bridge behind, the bridge reflected"
+reference = "reference/three-000-1280x720.png"
+at = 0.0
+max_mean_difference = 2.50
+min_correlation = 0.990

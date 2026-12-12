@@ -1,0 +1,55 @@
+# The three.js cube's geometry and texture with the one property the basic
+# shortcut needs removed: `KHR_materials_unlit`. Derived from
+# scenes/threejs/webgl_geometry_cube/crate.glb by `tools/make_lit_glb.py`,
+# never edited by hand.
+#
+# `native = true` and no `color`: the mesh reaches
+# `BasicMaterial::from_standard` (nothing intercepts it with a tint) and is
+# turned away there, because the material is lit. Everything else the
+# shortcut accepts is present — a base-colour texture, UV0, OPAQUE, no bias —
+# so this is the refusal the `basic path refused` lane exists to prove.
+# A lit textured cube needs light to be visible, so one is placed.
+
+schema = 1
+id = "lit-crate"
+
+[window]
+title = "lit crate — the basic path must refuse this"
+width = 1280
+height = 720
+resizable = true
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 2.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 3.0
+y = 5.0
+z = 4.0
+
+[nodes.config]
+look_at = [0.0, 0.0, 0.0]
+# This scene exists for its log line, not its pixels: it is lit so that the
+# crate is drawn at all (a lit material in an unlit world is a silhouette).
+# At any intensity tried (80–1500 lux) the crate's near-white albedo clips
+# under the scene's fixed exposure — fine here, since no still asserts on it.
+intensity = 150.0
+
+[[nodes]]
+id = "crate"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "lit-crate.glb"
+native = true

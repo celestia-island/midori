@@ -1,0 +1,11 @@
+[site]
+title = "Midori"
+description = "A scene engine where a scene is a configuration document, a plugin interprets it, and Bevy renders it."
+logo = "https://raw.githubusercontent.com/celestia-island/celestia-island.github.io/main/res/logos/midori.webp"
+favicon = "https://raw.githubusercontent.com/celestia-island/celestia-island.github.io/main/res/logos/midori.webp"
+
+cname = "midori.docs.celestia.world"
+
+[languages]
+default = "en"
+order = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "es", "ru", "ar"]

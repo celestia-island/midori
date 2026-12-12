@@ -1,0 +1,35 @@
+# The board for `webgl_shadowmap_vsm` (r185): two shadows, a spot's pool and
+# a fog, through the Phong mode.
+#
+# What this example is: a grey Phong torus knot over four pillars on a grey
+# ground (shininess 0), under a 0xff8888 spot of 400 cd and a 0x8888ff sun of
+# 3, both casting shadows, an ambient 0x444444, a linear fog of 0x222244 from
+# 50 to 100; the frame is the initial state (nothing has rotated). Midori
+# draws it in the Phong mode with both shadows read through Bevy's own
+# lookups (the sun's since round 51, the spot's since round 56).
+#
+# Measured on this pair (tools/board.py, 2026-12-01):
+#   whole-frame MAD 0.4204        weakest correlation 0.995948
+#   the torus knot's centre (18, 18, 18) on both; the fog colour at the top
+#   (34, 34, 68) on both
+# The sun's shadow on the ground, the four pillars' shadows and the spot's
+# red pool sit where three.js puts them. What differs is the edge of every
+# shadow: the example's subject is variance shadow mapping, a blurred map
+# (radius 4, 8 samples here), and Bevy's filter blurs differently — the same
+# recorded gap as the PCSS board (R52), and the reason these bounds sit a
+# little outside the measured numbers rather than on them.
+
+moments = [0.0]
+
+[[silhouette]]
+name = "the knot and the four pillars"
+reference = "reference/three-000-1280x720.png"
+at = 0.0
+at_least = 0.98
+
+[[agreement]]
+name = "every pixel: two shadows, a spot's pool, a fog"
+reference = "reference/three-000-1280x720.png"
+at = 0.0
+max_mean_difference = 1.00
+min_correlation = 0.990

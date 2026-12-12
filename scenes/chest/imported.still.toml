@@ -1,0 +1,31 @@
+# What the freshly IMPORTED sample board must contain at 0.4 s.
+#
+# The evidence runner copies this to `REPORT/chest/board.still.toml`, beside the
+# board.toml it has just generated. It intentionally differs from the legacy
+# `scenes/chest/board.still.toml`: that scene uses a flat #7fd4ff enclosure,
+# while the current importer emits `material="holographic"`, accent #4091ff.
+# A run that renders the legacy scene therefore fails the dark-blue enclosure
+# count; removing native material handling turns the pumps white and fails the
+# grey-pump count.
+at = 0.4
+size = [1280, 720]
+
+[[samples]]
+name = "the generated scene's background"
+at = [40, 20]
+color = "#0b1020"
+
+[[samples]]
+name = "a faint holographic face, not the legacy flat cyan"
+at = [640, 400]
+color = "#1c2431"
+
+[[counts]]
+name = "the imported holographic enclosure's dark-blue face"
+color = "#0f1523"
+at_least = 10000
+
+[[counts]]
+name = "the two imported native pumps keep their lit grey material"
+color = "#828282"
+at_least = 2000

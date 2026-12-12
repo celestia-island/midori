@@ -1,0 +1,45 @@
+# A live `object.update` takes `light.directional.refresh`, not `mount`.
+# The sun starts straight above the two matte spheres, then is aimed diagonally
+# at x = 8. The first picture after that edit must show the darker right top;
+# the directly lit left sample and both fill-lit fronts must not change. A
+# refresh branch that keeps the old direction
+# (or turns to an arbitrary one) fails these samples even though every static
+# still and every mount-only unit test is green.
+scene = "rig.toml"
+era = "modern"
+
+[[step]]
+name = "a live edit turns the scene's sun to its new target"
+method = "tools/call"
+settle = 0
+[step.params]
+name = "object.update"
+[step.params.arguments]
+id = "key"
+expect_revision = 1
+[step.params.arguments.transform]
+x = 0.0
+y = 8.0
+z = 0.0
+[step.params.arguments.config]
+look_at = [8.0, 0.0, 0.0]
+[step.expect]
+is_error = false
+"structuredContent.revision" = 2
+[step.shows]
+[[step.shows.samples]]
+name = "the left top keeps its directly lit sample"
+at = [180, 120]
+color = "#68686b"
+[[step.shows.samples]]
+name = "the right top is lit by the turned sun"
+at = [450, 120]
+color = "#434345"
+[[step.shows.samples]]
+name = "the left front is still lit by the unchanged fill"
+at = [180, 270]
+color = "#1c1c1d"
+[[step.shows.samples]]
+name = "the right front is still lit by the unchanged fill"
+at = [450, 270]
+color = "#1c1c1d"

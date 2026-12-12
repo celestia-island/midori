@@ -1,0 +1,45 @@
+# What the rendered `dense.toml` must contain — and it can, because that scene
+# asks for a `fixed` field.
+#
+# An adapting field is machine-dependent by design: two runs of `swarm.toml` at
+# the same instant are not the same picture, because the number of particles it
+# drew came from the frames it happened to have. A scene that asks for `fixed`
+# instead draws exactly that many, and with the clock pinned by `at` the picture
+# is the same every time — measured byte for byte across two renders.
+at = 2.0
+
+size = [640, 400]
+
+[[samples]]
+name = "background, above the field"
+at = [320, 30]
+color = "#0b1020"
+
+[[samples]]
+name = "background, below the field"
+at = [320, 370]
+color = "#0b1020"
+
+# The middle of the band, where particles overlap: a partially covered pixel is
+# the particle's colour blended with the background by the multisampling, which
+# is why these are mid-tones rather than the field's own `#9ecbff`.
+[[samples]]
+name = "particles, in the middle of the field"
+at = [320, 200]
+color = "#7395bd"
+
+[[samples]]
+name = "particles, to the left of centre"
+at = [300, 190]
+color = "#546d8c"
+
+[[samples]]
+name = "particles, above the middle"
+at = [280, 185]
+color = "#546d8c"
+
+# A field, not a handful of specks: the whole band is covered.
+[[counts]]
+name = "the field, at its mid-tone"
+color = "#546d8c"
+at_least = 6000

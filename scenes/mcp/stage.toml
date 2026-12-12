@@ -1,0 +1,53 @@
+# A scene to be edited through the tool surface while it is being shown.
+#
+# `tools/mcp_session.py` launches the real binary on this scene with
+# `--serve-mcp --capture-dir`, drives a client's requests through its standard
+# streams (see `stage.session.toml`), and checks the frames it recorded
+# against what the edits say. Two models in two colours, so that "it moved"
+# and "it was repainted" are both a question about pixels; a line of interface
+# text, so that a change of the other space is on screen too.
+schema = 1
+id = "stage"
+
+[window]
+title = "midori — stage"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "left"
+kind = "model.gltf"
+[nodes.transform]
+x = -1.5
+[nodes.config]
+asset = "cube.glb"
+color = "#58a6ff"
+scale = 1.0
+
+[[nodes]]
+id = "right"
+kind = "model.gltf"
+[nodes.transform]
+x = 1.5
+[nodes.config]
+asset = "cube.glb"
+color = "#f78166"
+scale = 1.0
+
+[[nodes]]
+id = "caption"
+kind = "ui.text"
+[nodes.config]
+# The scene cannot read the document's revision — a `ui.text` is a string the
+# document holds — so a literal "revision 1" would still say 1 after an edit and
+# read like a stale readout. It names the scene instead.
+text = "a stage for edits"
+size = 20
+color = "#e6edf3"

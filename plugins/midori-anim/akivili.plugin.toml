@@ -1,0 +1,29 @@
+# midori scene plugin manifest: an akivili plugin manifest (schema 1) plus the
+# `[[scene.kinds]]` section that names the scene node kinds this plugin
+# interprets. Every field outside that section follows akivili's rules.
+schema = 1
+id = "midori-anim"
+version = "0.1.0"
+provider = "official"
+description = "Keyframed position, rotation, and scale, driven by scene seconds or frame numbers."
+form = "scene.native"
+
+[title_i18n]
+"en" = "Motion"
+"zh-Hans" = "动效"
+"zh-Hant" = "動效"
+"ja" = "モーション"
+"ko" = "모션"
+"de" = "Bewegung"
+"fr" = "Mouvement"
+"es" = "Movimiento"
+"ru" = "Движение"
+"ar" = "الحركة"
+
+[[scene.kinds]]
+kind = "anim.track"
+summary = "Keyframes on one transform axis, using scene seconds or rendered frame numbers."
+
+[[scene.kinds]]
+kind = "anim.fsm"
+summary = "A timeline of named states with a cross-fade, which tracks can play in."

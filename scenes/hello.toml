@@ -1,0 +1,102 @@
+# A scene is one TOML document. The envelope keys of a node are exactly
+# `id`, `kind`, `transform`, `config` and `children`; everything under a
+# `[...config]` table belongs to the plugin that owns the node's kind.
+
+schema = 1
+id = "hello"
+
+[window]
+title = "midori — hello"
+width = 1280
+height = 720
+background = "#0b1020"
+
+[[nodes]]
+id = "root"
+kind = "ui.node"
+[nodes.config]
+width = "100%"
+height = "100%"
+direction = "column"
+align = "center"
+justify = "center"
+gap = 24
+
+  [[nodes.children]]
+  id = "title"
+  kind = "ui.text"
+  [nodes.children.config]
+  text = "Hello from a scene file"
+  size = 48
+  weight = "bold"
+  color = "#e6edf3"
+
+  [[nodes.children]]
+  id = "subtitle"
+  kind = "ui.text"
+  [nodes.children.config]
+  text = "Nothing on this screen was laid out in Rust: this TOML is the whole interface."
+  size = 20
+  color = "#8b949e"
+
+  [[nodes.children]]
+  id = "card"
+  kind = "ui.node"
+  [nodes.children.config]
+  direction = "column"
+  gap = 12
+  padding = [24, 32]
+  background = "#161b22"
+  border_width = 1
+  border_color = "#30363d"
+  corner_radius = 12
+
+    [[nodes.children.children]]
+    id = "card-title"
+    kind = "ui.text"
+    [nodes.children.children.config]
+    text = "Nodes are interpreted by plugins"
+    size = 18
+    weight = "bold"
+    color = "#c9d1d9"
+
+    [[nodes.children.children]]
+    id = "card-body"
+    kind = "ui.text"
+    [nodes.children.children.config]
+    text = "ui.node and ui.text come from the midori-ui plugin. A plugin you add brings its own kinds, and scenes can use them at once."
+    size = 15
+    color = "#8b949e"
+
+    [[nodes.children.children]]
+    id = "swatches"
+    kind = "ui.node"
+    [nodes.children.children.config]
+    gap = 10
+
+      [[nodes.children.children.children]]
+      id = "swatch-coral"
+      kind = "ui.node"
+      [nodes.children.children.children.config]
+      width = 56
+      height = 56
+      corner_radius = 10
+      background = "#f78166"
+
+      [[nodes.children.children.children]]
+      id = "swatch-mint"
+      kind = "ui.node"
+      [nodes.children.children.children.config]
+      width = 56
+      height = 56
+      corner_radius = 10
+      background = "#56d364"
+
+      [[nodes.children.children.children]]
+      id = "swatch-sky"
+      kind = "ui.node"
+      [nodes.children.children.children.config]
+      width = 56
+      height = 56
+      corner_radius = 10
+      background = "#58a6ff"

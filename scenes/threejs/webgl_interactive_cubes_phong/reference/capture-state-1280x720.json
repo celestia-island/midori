@@ -1,0 +1,49 @@
+{
+  "frames": {
+    "001": {
+      "theta": 0.1,
+      "hovered": "cube_342",
+      "camera": [
+        0.008726641829491543,
+        0.008726641829491543,
+        4.999992384566438
+      ],
+      "canvas": [
+        1280,
+        720
+      ],
+      "renderer": "ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.6 256 bits), OpenGL 4.5)",
+      "pointer": [
+        0,
+        0
+      ],
+      "seed": 185,
+      "frame": 1
+    },
+    "061": {
+      "theta": 6.099999999999994,
+      "hovered": null,
+      "camera": [
+        0.5313203566811655,
+        0.5313203566811655,
+        4.971689720666023
+      ],
+      "canvas": [
+        1280,
+        720
+      ],
+      "renderer": "ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.6 256 bits), OpenGL 4.5)",
+      "pointer": [
+        0,
+        0
+      ],
+      "seed": 185,
+      "frame": 60.99999999999994
+    }
+  },
+  "pointer": [
+    0.0,
+    0.0
+  ],
+  "seed": 185
+}

@@ -1,0 +1,50 @@
+# The hemisphere probe against three.js: the grey Lambert plane under nothing
+# but a hemisphere light — white sky, black ground, intensity π — the sky in
+# the +y direction, as three.js `HemisphereLight(0xffffff, 0x000000, Math.PI)`
+# at its default place. Irradiance = mix(ground, sky, 0.5·N·dir + 0.5), so the
+# centre reads 0.25 linear (sRGB ~137) where the normal is level with the
+# horizon, and 0.5 (~188) where it faces the sky. The Lambert mode's own
+# hemisphere term is what is being read; the PBR path cannot draw this light.
+
+schema = 1
+id = "three-r185-lambert-probe-hemisphere-tilt"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0, 0, 5]
+look_at = [0, 0, 0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sky"
+kind = "light.hemisphere"
+
+[nodes.transform]
+x = 0.0
+y = 1.0
+z = 0.0
+
+[nodes.config]
+sky_color = "#ffffff"
+ground_color = "#000000"
+intensity = 3.141592653589793
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.transform]
+rotate = [-1.0471975511965976, 0.0, 0.0]
+
+[nodes.config]
+asset = "plane.glb"
+native = true
+lambert = true

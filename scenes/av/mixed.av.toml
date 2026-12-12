@@ -1,0 +1,51 @@
+# The bus and spatialisation scene, measured — every time the lane runs.
+#
+# The commit that added these numbers took the measurement once and attached no
+# instrument to it: an independent review reproduced the numbers exactly and then
+# pointed out that nothing kept them true. This file is the instrument.
+#
+# Two tones four units either side of a listener with a falloff of four, on the
+# `sfx` bus: each is heard at half volume, and each on its own side. A third tone
+# sits on the `muffled` bus behind an 800 Hz one-pole low-pass.
+scene = "mixed.toml"
+seconds = 2.0
+fps = 30
+sample_rate = 48000
+channels = 2
+allow_clipping = false
+
+# The left tone alone: 440 Hz in the left channel, half amplitude, and the right
+# channel silent — the pan and the distance gain in one window.
+[[window]]
+name = "the left tone, panned and at distance"
+from = 0.15
+to = 0.85
+channel = "left"
+hz = 440
+hz_tolerance = 20
+rms = 0.3535
+rms_tolerance = 0.02
+
+# The same window on the right: the *other* tone, so the two channels are not
+# each other's copy.
+[[window]]
+name = "the right tone, panned and at distance"
+from = 0.15
+to = 0.85
+channel = "right"
+hz = 1320
+hz_tolerance = 40
+rms = 0.3535
+rms_tolerance = 0.02
+
+# The filtered tone: 800 Hz corner on a 1,320 Hz source leaves
+# 1/sqrt(1+(1320/800)^2) = 0.518 of the amplitude, and the *same* pitch — which
+# is the whole claim about a filter.
+[[window]]
+name = "the same high tone, behind an 800 Hz bus filter"
+from = 1.3
+to = 1.95
+hz = 1320
+hz_tolerance = 40
+rms = 0.2591
+rms_tolerance = 0.02

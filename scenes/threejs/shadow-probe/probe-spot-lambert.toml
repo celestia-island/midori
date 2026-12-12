@@ -1,0 +1,50 @@
+# A SPOT lamp's shadow through the Lambert mode (round 56): the shadow
+# probe's floor and cube under a spot of 50 cd at (2, 4, 1), angle 0.6,
+# penumbra 0.1, aimed at the origin, casting shadows — a projection map
+# in both engines.
+# The lit level is each engine's own Lambert (three.js candela against the
+# light plugin's conversion, R45); the shadow's silhouette is what must
+# agree, and the lit/shadow levels are compared in tools/lambert_probe.py.
+
+schema = 1
+id = "three-r185-shadow-probe-spot-lambert"
+
+[window]
+width = 128
+height = 128
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 40.0
+position = [0.0, 3.0, 4.0]
+look_at = [0.0, 0.3, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "lamp"
+kind = "light.spot"
+
+[nodes.transform]
+x = 2.0
+y = 4.0
+z = 1.0
+
+[nodes.config]
+color = "#ffffff"
+intensity = 50.0
+angle = 0.6
+penumbra = 0.1
+look_at = [0.0, 0.0, 0.0]
+shadows = true
+
+[[nodes]]
+id = "shapes"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane-box.glb"
+native = true
+lambert = true

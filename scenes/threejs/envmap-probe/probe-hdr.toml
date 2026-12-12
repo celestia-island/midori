@@ -1,0 +1,38 @@
+# The environment probe (hdr): two metal spheres (roughness 0 and 0.5) under an
+# equirectangular sky, three.js's `scene.environment` against midori's
+# `light.environment { image }`. three.js prefilters the cube with PMREM;
+# midori's mip chain stands in for it — the chrome sphere's reflection must
+# land the same way (orientation), the rough sphere's blur will differ.
+
+schema = 1
+id = "three-r185-envmap-probe-hdr"
+
+[window]
+width = 512
+height = 256
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 40.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sky"
+kind = "light.environment"
+
+[nodes.config]
+image = "752-hdri-skies-com_1k.hdr"
+intensity = 1.0
+
+[[nodes]]
+id = "spheres"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "spheres.glb"
+native = true

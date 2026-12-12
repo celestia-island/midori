@@ -1,0 +1,47 @@
+# The board for `webgl_geometries` (r185): sixteen primitives, one claim.
+#
+# What this example is: sphere, icosahedron, octahedron, tetrahedron, plane,
+# box, circle, ring, cylinder, lathe, torus, torus knot, capsule and three
+# parametric surfaces, on a grid, all one Phong material with the UV-grid
+# texture, double-sided, under a 0xcccccc x 1.5 ambient and a point light
+# riding on the camera at 2.5 with decay 0. Upstream also spins every shape
+# off the wall-clock time.
+#
+# The adapter pins the camera where its orbit sits at t = 0 — (800, 500, 0)
+# looking at the origin — and pins that spin at 0. The spin is the part that
+# bit: the first capture and the first GLB came from two page loads with two
+# different wall-clock rotations, and the torus, knot and lathe disagreed by
+# whole shapes (silhouette IoU 0.56). Same load, same spin: 0.997.
+#
+# Measured on this pair (tools/board.py, 2026-11-30, Phong mode + headlight
+# + double-sided, round 49):
+#   outline IoU 0.997395     drawn pixels 101,586 (midori) vs 101,567 (three.js)
+#   whole-frame MAD 0.801     weakest correlation 0.980736
+#
+# Until round 49 this board carried two approximations — a directional light
+# standing in for the camera's decay-0 point light, and the PBR path shading
+# what the Phong mode refused (double-sided material, back faces culled) —
+# and read MAD 2.25 / correlation 0.930 with no agreement lane. The headlight
+# (round 43) and double-sidedness (round 49) retired both: the Phong mode now
+# does three.js's arithmetic with the example's own defaults.
+#
+# What remains is one recorded gap: the example sets `texture.anisotropy = 16`,
+# which glTF does not express, so midori samples at anisotropy 1 (three.js's
+# default) and the UV grid on the receding shapes blurs differently — the
+# brightest pixel reads 230 against three.js's 245. The bounds sit just
+# outside the measured numbers for that reason.
+
+moments = [0.0]
+
+[[silhouette]]
+name = "sixteen primitives, each where three.js draws it"
+reference = "reference/three-000-1280x720.png"
+at = 0.0
+at_least = 0.995
+
+[[agreement]]
+name = "every pixel of the Phong-shaded catalogue under its headlight"
+reference = "reference/three-000-1280x720.png"
+at = 0.0
+max_mean_difference = 1.20
+min_correlation = 0.970

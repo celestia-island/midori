@@ -1,0 +1,54 @@
+# The shadow probe against three.js: the same instrument as the Lambert,
+# Phong, point and spot probes, aimed at shadows.
+#
+# A grey PBR floor (4×4, albedo 0.5, roughness 1) with a grey PBR cube (1³)
+# standing on it, under one sun — white, 3 lux, from (2, 4, 1) toward the
+# origin, shadows on. The camera looks down from (0, 3, 4) at (0, 0.3, 0).
+#
+# What carries the claim is the shadow's **shape and place**: the dark region
+# on the floor where the cube occludes the sun. three.js draws it with
+# PCFShadowMap at 512², near 0.5 far 20; Bevy draws it with its own cascade.
+# Both shade through PBR here — `basic.wesl` refuses a shadowed scene — so the
+# diffuse term is each engine's own; the silhouette of the shadow is what must
+# agree, and the lit/shadow levels are recorded rather than bounded.
+
+schema = 1
+id = "three-r185-shadow-probe-lambert"
+
+[window]
+width = 128
+height = 128
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 40.0
+position = [0.0, 3.0, 4.0]
+look_at = [0.0, 0.3, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+
+[nodes.transform]
+x = 2.0
+y = 4.0
+z = 1.0
+
+[nodes.config]
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+shadows = true
+shadow_distance = 10.0
+
+[[nodes]]
+id = "shapes"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane-box.glb"
+native = true
+lambert = true

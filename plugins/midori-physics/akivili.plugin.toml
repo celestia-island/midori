@@ -1,0 +1,29 @@
+# midori scene plugin manifest: an akivili plugin manifest (schema 1) plus the
+# `[[scene.kinds]]` section that names the scene node kinds this plugin
+# interprets. Every field outside that section follows akivili's rules.
+schema = 1
+id = "midori-physics"
+version = "0.1.0"
+provider = "official"
+description = "Rigid bodies, stepped on a fixed clock so a run can be reproduced."
+form = "scene.native"
+
+[title_i18n]
+"en" = "Physics"
+"zh-Hans" = "物理"
+"zh-Hant" = "物理"
+"ja" = "物理"
+"ko" = "물리"
+"de" = "Physik"
+"fr" = "Physique"
+"es" = "Física"
+"ru" = "Физика"
+"ar" = "الفيزياء"
+
+[[scene.kinds]]
+kind = "physics.world"
+summary = "The world a scene's bodies fall in: gravity and how long a step is."
+
+[[scene.kinds]]
+kind = "physics.body"
+summary = "A shape with a mass, stepped by the world above it."

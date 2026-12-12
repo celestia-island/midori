@@ -1,0 +1,42 @@
+# `two.toml`, with the views spec beside it. The tool looks for
+# `<stem>.still.toml`, so this scene exists to hold a name that ends in `.views`.
+# Two models in one scene, side by side: the picture that says whether a model
+# keeps the place the scene gives it.
+#
+# The bug this scene exists for is not a wrong colour or a missing mesh — it is
+# a plugin that builds a `Transform` from the scale alone and so replaces the
+# translation the dispatcher set. Every model then stands at the origin, they
+# overlap, and only one of them is visible. A single-model scene cannot see
+# that; two models in two colours can.
+schema = 1
+id = "two"
+
+[window]
+title = "Two models, in the places the scene gives them"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "left"
+kind = "model.gltf"
+[nodes.transform]
+x = -1.5
+[nodes.config]
+asset = "cube.glb"
+color = "#58a6ff"
+
+[[nodes]]
+id = "right"
+kind = "model.gltf"
+[nodes.transform]
+x = 1.5
+[nodes.config]
+asset = "cube.glb"
+color = "#f78166"

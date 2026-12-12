@@ -1,0 +1,59 @@
+# three.js r185 `webgl_geometry_cube`, expressed as a midori scene.
+#
+# crate.glb is THREE.GLTFExporter r185's export of the official example's own
+# BoxGeometry, MeshBasicMaterial and crate.gif (see reference/export-cube.html).
+# The official animate() adds 0.005 / 0.01 radians per rendered frame, not per
+# second. These two tracks use the frame clock explicitly: at frame 60 their
+# rotation is [0.3, 0.6, 0], exactly as reference/adapter.html sets it.
+
+schema = 1
+id = "three-r185-webgl-geometry-cube"
+
+[window]
+title = "three.js r185 webgl_geometry_cube — midori"
+width = 1280
+height = 720
+resizable = true
+background = "#000000"
+frame_rate = 60.0
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 2.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "cube"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "crate.glb"
+native = true
+
+[[nodes]]
+id = "rotate-x"
+kind = "anim.track"
+
+[nodes.config]
+target = "cube"
+property = "rotation"
+clock = "frame"
+axis = "x"
+keys = [[0.0, 0.0], [120.0, 0.6]]
+mode = "once"
+
+[[nodes]]
+id = "rotate-y"
+kind = "anim.track"
+
+[nodes.config]
+target = "cube"
+property = "rotation"
+clock = "frame"
+axis = "y"
+keys = [[0.0, 0.0], [120.0, 1.2]]
+mode = "once"

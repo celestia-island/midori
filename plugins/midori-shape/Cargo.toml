@@ -1,0 +1,20 @@
+[package]
+name = "midori-plugin-shape"
+description = "Official plugin: world-space filled shapes rendered as Bevy sprites."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy = { workspace = true }
+midori-plugin = { workspace = true }
+serde = { workspace = true }

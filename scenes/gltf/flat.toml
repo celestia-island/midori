@@ -1,0 +1,27 @@
+# The JSON form of a model file, in a scene of its own.
+#
+# `cube.gltf` is the same cube as `scenes/bench/cube.glb`, written as the JSON
+# document plus its external `cube.bin` — the other shape a glTF may arrive in.
+# A scene document should not have to care which one it was given, so this scene
+# proves the plugin reads both.
+schema = 1
+id = "flat"
+
+[window]
+title = "A model given as glTF JSON"
+width = 480
+height = 320
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [-2.6, 1.8, 3.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "unit"
+kind = "model.gltf"
+[nodes.config]
+asset = "cube.gltf"
+color = "#58a6ff"

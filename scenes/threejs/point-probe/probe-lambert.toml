@@ -1,0 +1,55 @@
+# The Lambert mode drawing the point lamp itself (three.js units, Frostbite window
+# over decay 2, no cutoff) — must match three.js MeshLambertMaterial + PointLight.
+# The point light against three.js, same instrument as the Lambert and Phong
+# probes: a grey PBR plane (`plane.glb` — albedo 0.5, roughness 1, no unlit
+# extension, so Bevy's own PBR shades it) with a `light.point` on its normal
+# axis at z = 1.2.
+#
+# The arithmetic both engines should agree on: three.js `PointLight` intensity
+# is candela and its `decay = 2` falloff is `1 / d²` (`getDistanceAttenuation`,
+# no cutoff when `distance = 0`), so at the plane's centre the irradiance is
+# `4.5 / 1.2² = 3.125` and the diffuse is `0.5 · 3.125 / π = 0.497` linear —
+# sRGB ≈ 185, right next to the directional probe's 184.
+#
+# `lambert`/`phong` are deliberately absent: the modes read directional lights
+# only, and `looks.placed_lights` refuses them beside a point lamp, so this
+# plane is shaded by Bevy's PBR — which is what a `MeshStandardMaterial` scene
+# gets in three.js too.
+
+schema = 1
+id = "three-r185-point-probe-lambert"
+
+[window]
+width = 64
+height = 64
+background = "#000000"
+
+[camera]
+mode = "3d"
+fov = 70.0
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+tonemapping = "none"
+exposure = 1.0
+lights = "scene"
+
+[[nodes]]
+id = "lamp"
+kind = "light.point"
+
+[nodes.transform]
+x = 0.0
+y = 0.0
+z = 1.2
+
+[nodes.config]
+intensity = 4.5
+
+[[nodes]]
+id = "plane"
+kind = "model.gltf"
+
+[nodes.config]
+asset = "plane.glb"
+native = true
+lambert = true

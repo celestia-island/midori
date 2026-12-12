@@ -1,0 +1,39 @@
+# Ten minutes of the same scene: M0's third acceptance line, second half.
+#
+# "30 s of frames within one frame of the sound" was a lane; "ten minutes and it
+# still has not drifted" was a measurement taken once by hand and written down.
+# This is the lane. The mix is offline, so ten minutes of sound costs seconds —
+# the point is not speed, it is that the frame schedule and the samples are still
+# one timeline an hour into the arithmetic rather than a second into it.
+#
+# The scene is `sway.toml`, whose tone repeats: a scene whose sound stops after
+# two seconds would make nine minutes and fifty-eight seconds of this file a
+# statement about silence.
+scene = "../anim/sway.toml"
+seconds = 600
+fps = 30
+sample_rate = 48000
+channels = 2
+
+# The tone is a 440 Hz sine at 0.6 gain, centred: the equal-power pan puts
+# 0.707 of it on each side, so the rms *of one channel* is 0.6/√2 × 0.707 =
+# 0.300. (Measured 0.300; the first version of this file said 0.424, which is the
+# mono sum's number and this mix is stereo.) The point is that it is the same in
+# the first minute as in the tenth.
+[[window]]
+name = "the first minute"
+from = 5.0
+to = 9.0
+hz = 440
+hz_tolerance = 20
+rms = 0.300
+rms_tolerance = 0.02
+
+[[window]]
+name = "the tenth minute"
+from = 590.0
+to = 594.0
+hz = 440
+hz_tolerance = 20
+rms = 0.300
+rms_tolerance = 0.02

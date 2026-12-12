@@ -1,0 +1,44 @@
+# A studio: a metal sphere under an environment, next to the same sphere
+# with the environment taken away (`studio-none.toml`).
+#
+# The two files differ in one node only — the `light.environment` — so the
+# pair says what the environment does. With it, the sphere is a mirror of the
+# generated room: the room's floor, which is dark, at the top of the sphere;
+# its pale walls across the middle, the front wall brighter than the side
+# ones; no part of the sphere unlit. Without it, and with `lights = "scene"`
+# placing no other light, the sphere is black.
+#
+# The environment is declared on the node and put on the camera by the plugin
+# (see `plugins/midori-light/src/lib.rs`, `project_environments`). Its
+# `intensity` is in cd/m² and scales with the camera's exposure, which this
+# scene sets to 1.0. A tone curve is named because the board's own picture has
+# one; it is not what makes the exposure count (measured: under
+# `tonemapping = "none"` the exposure still takes effect — an earlier comment
+# here said otherwise). Both files were rendered with the real binary and
+# measured; the numbers are in the `*.still.toml` files.
+schema = 1
+id = "light-studio-none"
+
+[window]
+title = "A metal sphere under a tone curve"
+width = 500
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.6, 3.0]
+look_at = [0.0, 0.0, 0.0]
+# The scene places every light there is; the environment is one of them.
+lights = "scene"
+tonemapping = "aces"
+exposure = 1.0
+
+[[nodes]]
+id = "ball"
+kind = "model.gltf"
+[nodes.config]
+asset = "metal.glb"
+native = true
+scale = 1.6

@@ -1,0 +1,55 @@
+# World-space and interface kinds in one scene. The shapes live in world
+# space and are placed by their `[transform]`; the label is an interface node
+# and is laid out at the top-left of the window.
+
+schema = 1
+id = "shapes"
+
+[window]
+title = "midori — shapes"
+width = 960
+height = 540
+background = "#0b1020"
+
+[[nodes]]
+id = "plate"
+kind = "shape.rect"
+[nodes.transform]
+x = -380.0
+y = 190.0
+z = 0.0
+[nodes.config]
+size = [520.0, 300.0]
+color = "#334155"
+anchor = "top-left"
+
+[[nodes]]
+id = "marker"
+kind = "shape.rect"
+[nodes.transform]
+x = -120.0
+y = 40.0
+z = 1.0
+[nodes.config]
+size = [140.0, 140.0]
+color = "#f78166"
+
+[[nodes]]
+id = "stripe"
+kind = "shape.rect"
+[nodes.transform]
+x = 160.0
+y = -100.0
+z = 1.0
+[nodes.config]
+size = [180.0, 48.0]
+color = "#58a6ff"
+anchor = "top-right"
+
+[[nodes]]
+id = "label"
+kind = "ui.text"
+[nodes.config]
+text = "world-space shapes from shape.rect"
+size = 24
+color = "#e6edf3"

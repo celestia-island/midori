@@ -1,0 +1,31 @@
+{
+  "revision": "185",
+  "canvas": [
+    1280,
+    720
+  ],
+  "renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+  "camera": {
+    "fov": 70,
+    "aspect": 1.7777777777777777,
+    "near": 0.1,
+    "far": 100,
+    "position": [
+      0,
+      0,
+      2
+    ]
+  },
+  "rotation": [
+    0,
+    0,
+    0
+  ],
+  "firstRenderMs": 1436.4000000059605,
+  "timerExtension": true,
+  "frame60Rotation": [
+    0.3,
+    0.6,
+    0
+  ]
+}

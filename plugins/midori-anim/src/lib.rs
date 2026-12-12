@@ -1,0 +1,1710 @@
+//! Official plugin: keyframed motion, driven by the scene's own clock.
+//!
+//! The plugin owns the scene node kind `anim.track`, declared in its
+//! `akivili.plugin.toml` and interpreted straight from the scene document:
+//!
+//! ```toml
+//! [[nodes]]
+//! id = "left"
+//! kind = "model.gltf"
+//! [nodes.config]
+//! asset = "cube.glb"
+//!
+//! [[nodes]]
+//! id = "sway"
+//! kind = "anim.track"
+//! [nodes.config]
+//! target = "left"          # the node whose position moves
+//! axis = "x"               # which axis of it
+//! keys = [[0.0, -1.5], [2.0, 1.5], [4.0, -1.5]]
+//! mode = "loop"            # or "once" / "ping-pong"
+//! ```
+//!
+//! # What a track is
+//!
+//! A track moves **one axis of one node's position, rotation, or scale**, along
+//! a piecewise-linear curve through the keyframes `(time, value)`. The document
+//! chooses scene seconds or frame numbers as that time. That is the smallest
+//! thing that is honestly "animation": it has a curve, a clock and a loop, and
+//! each of those can be measured.
+//!
+//! On top of that curve sit the other two halves of M1's "curves + blending +
+//! fsm": a track may name a **`weight`** and a **`state`**, several tracks may
+//! stack on one node by weight ([`blend`] is the weighting), and a [`Machine`]
+//! names the states and the order they are entered in — [`Machine::weights_at`]
+//! is the cross-fade between two of them. `scenes/anim/gait.toml` is a scene that
+//! uses all three.
+//!
+//! (This paragraph used to say blending and the state machine were *not* here and
+//! that M1 was one third done. That was true when it was written and stopped
+//! being true when they landed; a delta review found the crate still describing
+//! the earlier version.)
+//!
+//! # The clock
+//!
+//! The time a track is evaluated at is [`SceneClock`], a resource the
+//! *application* owns: the windowed lane advances it by the frame's time, and a
+//! still lane sets it to one instant, so that a picture of second three is the
+//! picture of second three however long the renderer took to get there. It is
+//! deliberately not `Time`: wall-clock time is the one thing a still cannot
+//! reproduce.
+//!
+//! # Where the target comes from, and why the track goes below it
+//!
+//! The dispatcher mounts nodes in document order and gives every mounted entity
+//! a [`SceneNodeRef`] carrying the document's id. A track looks its target up by
+//! that id **when it is mounted**, so a track written *above* the node it moves
+//! is refused by name ("write the track after the node it moves") rather than
+//! silently doing nothing — a scene is a document, and the order in it is
+//! readable.
+//!
+//! # Why the transform is written every frame
+//!
+//! The document says where a node stands; a track says where it stands at a
+//! moment. The dispatcher sets the transform at mount and at every reconcile,
+//! and this plugin's system sets it again each frame while the clock runs, so a
+//! re-mounted scene, an edit through the tool surface and a moving node do not
+//! fight: the mount is the position at rest, the track is the position in
+//! motion, and the track wins for as long as it is running.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use bevy::app::App;
+use bevy::ecs::prelude::{Commands, Component, Entity, Query, Res, Without};
+use bevy::transform::prelude::Transform;
+use midori_plugin::{
+    MaterialWish, MountCtx, MountError, PluginManifest, RefreshCtx, Refreshed, SceneNode,
+    SceneNodeRef, ScenePlugin, bundled_manifest, parse_config,
+};
+use serde::Deserialize;
+
+/// The manifest compiled into the plugin.
+pub const MANIFEST: &str = include_str!("../akivili.plugin.toml");
+
+/// The scene's clock, re-exported: the contract owns it, because more than one
+/// plugin needs the same time.
+pub use midori_plugin::{SceneClock, SceneFrame};
+
+/// Which axis of a node's transform a track moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Axis {
+    /// Rightwards.
+    #[default]
+    X,
+    /// Upwards.
+    Y,
+    /// Towards the viewer.
+    Z,
+}
+
+/// Which part of the target's transform a track changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Property {
+    /// Translation in world units.
+    #[default]
+    Position,
+    /// Intrinsic x-y-z Euler rotation in radians.
+    Rotation,
+    /// Size along each local axis.
+    Scale,
+    /// The material's colour — three.js's `.material.color` track, written as
+    /// a linear channel value (the axis names r/g/b).
+    Tint,
+    /// The material's opacity, 0..1 — three.js's `.material.opacity` track.
+    /// Only the x axis is read; the value is the alpha itself.
+    Opacity,
+}
+
+/// Which clock a track's keyframe times refer to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrackClock {
+    /// Elapsed scene seconds, the normal choice for time-based motion.
+    #[default]
+    Scene,
+    /// Rendered frame numbers, for frame-dependent reference animations.
+    Frame,
+}
+
+/// What a track does when the clock passes its last key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// Keeps its last value.
+    #[default]
+    Once,
+    /// Starts again from the first key.
+    Loop,
+    /// Runs back to the first key and then forward again.
+    PingPong,
+}
+
+/// The configuration of an `anim.track`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackConfig {
+    /// The node whose transform moves.
+    pub target: String,
+    /// Which part of its transform moves.
+    #[serde(default)]
+    pub property: Property,
+    /// Which clock the keyframe times use.
+    #[serde(default)]
+    pub clock: TrackClock,
+    /// Which axis of it.
+    #[serde(default)]
+    pub axis: Axis,
+    /// The keyframes, as `[seconds, value]` pairs, in time order.
+    pub keys: Vec<[f64; 2]>,
+    /// What happens after the last key.
+    #[serde(default)]
+    pub mode: Mode,
+    /// How much this track counts when another track moves the same axis.
+    ///
+    /// Two tracks on one axis of one node are **blended**: the value is the
+    /// weighted mean of what each says, so a node can be half walking and half
+    /// running. A track with no weight is a track that always plays at full
+    /// strength unless a state cross-fade says otherwise.
+    #[serde(default = "unity")]
+    pub weight: f64,
+    /// The state of a machine this track only plays in.
+    ///
+    /// Without a state, a track plays whatever the machine is doing. With one,
+    /// it plays while the machine is in that state — and during a cross-fade,
+    /// partly, which is what makes the switch a blend rather than a snap.
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// The default weight: full strength.
+fn unity() -> f64 {
+    1.0
+}
+
+impl TrackConfig {
+    /// Checks what the document can be wrong about, without looking at the
+    /// world: keyframes, order, and a target that is not the track itself.
+    pub fn check(&self, node: &SceneNode) -> Result<(), MountError> {
+        if self.keys.is_empty() {
+            return Err(MountError::config(
+                node,
+                "`keys` needs at least one keyframe",
+            ));
+        }
+        if self.keys.len() > 4_096 {
+            return Err(MountError::config(
+                node,
+                format!(
+                    "`keys` holds {} keyframes; a track carries at most 4096",
+                    self.keys.len()
+                ),
+            ));
+        }
+        let mut previous = f64::NEG_INFINITY;
+        for key in &self.keys {
+            if !key[0].is_finite() || !key[1].is_finite() {
+                return Err(MountError::config(
+                    node,
+                    "every keyframe has to be two finite numbers, `[seconds, value]`",
+                ));
+            }
+            if key[0] < previous {
+                return Err(MountError::config(
+                    node,
+                    format!(
+                        "`keys` are out of order: {} s comes after {previous} s",
+                        key[0]
+                    ),
+                ));
+            }
+            previous = key[0];
+        }
+        if self.target.trim().is_empty() {
+            return Err(MountError::config(
+                node,
+                "`target` names the node whose transform moves",
+            ));
+        }
+        if !self.weight.is_finite() || self.weight < 0.0 {
+            return Err(MountError::config(
+                node,
+                format!("`weight` is {0}, and a weight is zero or more", self.weight),
+            ));
+        }
+        if let Some(state) = &self.state
+            && state.trim().is_empty()
+        {
+            return Err(MountError::config(
+                node,
+                "`state` names a state of the machine, and a state has a name",
+            ));
+        }
+        if self.target == node.id {
+            return Err(MountError::config(
+                node,
+                "a track cannot move itself: `target` names the node whose transform moves, not the track",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The value a track holds at `t`.
+///
+/// Linear between keys, flat before the first and after the last (in [`Mode::Once`]),
+/// and wrapping ([`Mode::Loop`]) or folding ([`Mode::PingPong`]) for a track that
+/// says so.
+pub fn at_time(keys: &[[f64; 2]], mode: Mode, t: f64) -> f64 {
+    match keys {
+        [] => 0.0,
+        [only] => only[1],
+        _ => {
+            let first = keys[0][0];
+            let last = keys[keys.len() - 1][0];
+            let span = last - first;
+            // A clock before the first key holds the first value.
+            if t < first {
+                return keys[0][1];
+            }
+            let when = if t >= last {
+                match mode {
+                    Mode::Once => return keys[keys.len() - 1][1],
+                    Mode::Loop if span > 0.0 => {
+                        // The seam belongs to the end of the cycle that just
+                        // finished: at exactly one span the pose is the last
+                        // key's, which is what `Once` shows there too, and
+                        // what makes a loop whose ends match look continuous.
+                        let into = (t - first) % span;
+                        if into == 0.0 { last } else { first + into }
+                    }
+                    Mode::PingPong if span > 0.0 => {
+                        // Fold the time into the span: forward on the way out,
+                        // backward on the way home.
+                        let folded = (t - first) % (2.0 * span);
+                        first
+                            + if folded > span {
+                                2.0 * span - folded
+                            } else {
+                                folded
+                            }
+                    }
+                    _ => return keys[keys.len() - 1][1],
+                }
+            } else {
+                t
+            };
+            let when = when.clamp(first, last);
+            // The segment this time falls in, by binary search: a track may
+            // carry thousands of keys and this runs every frame.
+            let mut low = 0usize;
+            let mut high = keys.len() - 1;
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                if keys[middle][0] <= when {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            let (from, to) = (keys[low], keys[high]);
+            let length = to[0] - from[0];
+            if length <= 0.0 {
+                // Two keys at the same instant: the later one wins, which is
+                // the only reading that does not divide by zero.
+                return to[1];
+            }
+            let along = (when - from[0]) / length;
+            from[1] + (to[1] - from[1]) * along
+        }
+    }
+}
+
+/// The configuration of an `anim.fsm`: a timeline of states, and how long the
+/// switch between two of them takes.
+///
+/// ```toml
+/// [[nodes]]
+/// id = "gait"
+/// kind = "anim.fsm"
+/// [nodes.config]
+/// fade = 0.5
+/// keys = [["walk", 0.0], ["run", 2.0], ["walk", 4.0]]
+/// ```
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineConfig {
+    /// The states, as `[name, seconds]` pairs, in time order.
+    pub keys: Vec<(String, f64)>,
+    /// Seconds a switch takes. Zero means it snaps.
+    #[serde(default)]
+    pub fade: f64,
+}
+
+impl MachineConfig {
+    /// Checks what the document can be wrong about.
+    pub fn check(&self, node: &SceneNode) -> Result<(), MountError> {
+        if self.keys.is_empty() {
+            return Err(MountError::config(node, "`keys` needs at least one state"));
+        }
+        if self.keys.len() > 1_024 {
+            return Err(MountError::config(
+                node,
+                format!(
+                    "`keys` holds {} states; a machine carries at most 1024",
+                    self.keys.len()
+                ),
+            ));
+        }
+        if !self.fade.is_finite() || self.fade < 0.0 {
+            return Err(MountError::config(
+                node,
+                format!(
+                    "`fade` is {0}, and a fade is zero or more seconds",
+                    self.fade
+                ),
+            ));
+        }
+        let mut previous = f64::NEG_INFINITY;
+        for (name, when) in &self.keys {
+            if name.trim().is_empty() {
+                return Err(MountError::config(node, "every state needs a name"));
+            }
+            if !when.is_finite() || *when < previous {
+                return Err(MountError::config(
+                    node,
+                    format!("`keys` are out of order at `{name}` ({when} s)"),
+                ));
+            }
+            previous = *when;
+        }
+        Ok(())
+    }
+}
+
+/// What a mounted machine knows: its states, when each begins, and how long a
+/// switch takes.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct Machine {
+    /// The states, `(name, when it begins)`.
+    pub keys: Vec<(String, f64)>,
+    /// Seconds a switch takes.
+    pub fade: f64,
+}
+
+impl Machine {
+    /// The weight of every state at `t`: one state at full strength, two of
+    /// them part-way through a fade, and the sum always one.
+    ///
+    /// A fade is a straight line from the state that was playing to the one
+    /// that is starting; before the first key the first state is playing, and
+    /// a machine with no fade is a machine that snaps.
+    pub fn weights_at(&self, t: f64) -> std::collections::BTreeMap<String, f32> {
+        let mut weights = std::collections::BTreeMap::new();
+        let Some(first) = self.keys.first() else {
+            return weights;
+        };
+        // Which key is playing: the last one that has begun.
+        let mut playing = 0usize;
+        for (index, (_, when)) in self.keys.iter().enumerate() {
+            if *when <= t {
+                playing = index;
+            }
+        }
+        let (name, began) = &self.keys[playing];
+        // A fade may not outlast the state it fades into: if `fade` is longer than
+        // the gap to the next key, the transition is cut in half when that key
+        // begins and the weight jumps from about a half to one — measured by a
+        // delta review as a 144-pixel jump in one frame of the real binary
+        // (`fade = 2.0` over keys at 0/1/2 s: 0.495 -> 1.000 at t = 2.0).
+        let span = self
+            .keys
+            .get(playing + 1)
+            .map(|(_, next)| (next - began).max(0.0))
+            .unwrap_or(f64::INFINITY);
+        let fade = self.fade.min(span);
+        let fading = playing > 0 && fade > 0.0 && t < began + fade;
+        if fading {
+            let along = ((t - began) / fade).clamp(0.0, 1.0) as f32;
+            let previous = &self.keys[playing - 1].0;
+            // Consecutive keys MAY share a name (check enforces only order
+            // and non-empty names). `insert` would overwrite the first entry,
+            // losing half the cross-fade weight for the entire fade window
+            // (measured: weights_at(2.5) = {"walk": 0.5}, sum 0.5). Accumulate
+            // instead: the doc comment promises "the sum always one".
+            *weights.entry(previous.clone()).or_insert(0.0) += 1.0 - along;
+            *weights.entry(name.clone()).or_insert(0.0) += along;
+        } else {
+            weights.insert(name.clone(), 1.0);
+        }
+        let _ = first;
+        weights
+    }
+
+    /// The state playing at `t`, which is the one at full strength.
+    pub fn state_at(&self, t: f64) -> Option<&str> {
+        self.weights_at(t)
+            .into_iter()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(name, _)| {
+                self.keys
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(n, _)| n.as_str())
+                    .unwrap_or("")
+            })
+            .filter(|name| !name.is_empty())
+    }
+}
+
+type AxisContributions = [Vec<(f64, f64)>; 3];
+
+/// The blend a frame's tracks make of one axis of one node.
+///
+/// Two tracks on one axis are a weighted mean, not a fight for the last write:
+/// the value is `sum(weight * value) / sum(weight)`, so a node can be part-way
+/// between two poses — which is the whole of what "blending" means here. A
+/// track whose state is not playing contributes nothing; a total weight of zero
+/// is not a value at zero, it is no answer at all, and the axis is left where it
+/// was rather than snapped to the origin.
+pub fn blend(contributions: &[(f64, f64)]) -> Option<f64> {
+    let total: f64 = contributions.iter().map(|(_, weight)| *weight).sum();
+    if contributions.is_empty() || !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    // Weights are **normalized before multiplying**: `value * weight` overflows
+    // to `inf` when both are huge, even though the answer is ordinary — the
+    // m23 harness measured `blend([(3, 8.9e307), (5, 8.9e307)])` as `Some(inf)`
+    // (right answer: 4). Dividing first keeps every product in range, and the
+    // result is the same weighted mean by construction.
+    let blended: f64 = contributions
+        .iter()
+        .map(|(value, weight)| value * (weight / total))
+        .sum::<f64>();
+    if !blended.is_finite() {
+        return None;
+    }
+    Some(blended)
+}
+
+/// What a mounted track knows: which entity it moves, on which axis, and its
+/// keys.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct Track {
+    /// The node whose transform moves, named by the document.
+    pub target: String,
+    /// Which part of its transform moves.
+    pub property: Property,
+    /// Which clock its keyframe times use.
+    pub clock: TrackClock,
+    /// Which axis.
+    pub axis: Axis,
+    /// The keyframes.
+    pub keys: Vec<[f64; 2]>,
+    /// What happens after the last one.
+    pub mode: Mode,
+    /// How much this track counts when another moves the same axis.
+    pub weight: f64,
+    /// The state it only plays in, when it has one.
+    pub state: Option<String>,
+}
+
+/// The plugin: `anim.track`.
+pub struct AnimPlugin {
+    manifest: PluginManifest,
+}
+
+impl Default for AnimPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnimPlugin {
+    /// The plugin, with its compiled-in manifest.
+    pub fn new() -> Self {
+        Self {
+            manifest: bundled_manifest(MANIFEST),
+        }
+    }
+}
+
+impl ScenePlugin for AnimPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+
+    fn mount(&self, node: &SceneNode, ctx: &mut MountCtx<'_, '_>) -> Result<(), MountError> {
+        match node.kind.as_str() {
+            "anim.fsm" => {
+                let config = parse_config::<MachineConfig>(node)?;
+                config.check(node)?;
+                // One machine per scene. The blend system reads the first one it
+                // finds, so a second would make "which state are we in" depend
+                // on document order — measured: two scenes differing only in the
+                // order of two machines put the cube in different places, and
+                // `validate` said nothing.
+                if ctx.world_scope(|world| {
+                    #[allow(unused_mut)]
+                    let mut query = world.query::<&Machine>();
+                    !query.iter(world).next().is_none()
+                }) {
+                    return Err(MountError::config(
+                        node,
+                        "a scene has one `anim.fsm`; this one is the second",
+                    ));
+                }
+                ctx.insert(Machine {
+                    keys: config.keys,
+                    fade: config.fade,
+                });
+                Ok(())
+            }
+            "anim.track" => {
+                let config = parse_config::<TrackConfig>(node)?;
+                config.check(node)?;
+                if let Some(state) = &config.state {
+                    // The machine is a sibling that has to be mounted first,
+                    // for the same reason a track goes below the node it moves:
+                    // a scene is a document whose order is readable, and a
+                    // track waiting for a machine to appear is a track that
+                    // does nothing with no way to say so.
+                    let known = ctx.world_scope(|world| {
+                        world
+                            .query::<&Machine>()
+                            .iter(world)
+                            .any(|machine| machine.keys.iter().any(|(name, _)| name == state))
+                    });
+                    if !known {
+                        return Err(MountError::config(
+                            node,
+                            format!(
+                                "`state` names `{state}`, which no machine in the scene has yet: \
+                                 write the `anim.fsm` above the tracks that use it"
+                            ),
+                        ));
+                    }
+                }
+                // The dispatcher gives every mounted node a `SceneNodeRef`
+                // carrying its document id, so the target is found by the name
+                // the document uses — and a track written above its target is
+                // refused here, by name, rather than doing nothing for ever.
+                let found = ctx.world_scope(|world| {
+                    world
+                        .query::<&SceneNodeRef>()
+                        .iter(world)
+                        .any(|reference| reference.id == config.target)
+                });
+                if !found {
+                    return Err(MountError::config(
+                        node,
+                        format!(
+                            "`target` names `{}`, which is not mounted yet: write the track after the node it moves",
+                            config.target
+                        ),
+                    ));
+                }
+                ctx.insert(Track {
+                    target: config.target,
+                    property: config.property,
+                    clock: config.clock,
+                    axis: config.axis,
+                    keys: config.keys,
+                    mode: config.mode,
+                    weight: config.weight,
+                    state: config.state,
+                });
+                Ok(())
+            }
+            other => Err(MountError::config(
+                node,
+                format!("kind `{other}` is declared by this plugin but not implemented"),
+            )),
+        }
+    }
+
+    fn refresh(
+        &self,
+        _was: &SceneNode,
+        now: &SceneNode,
+        ctx: &mut RefreshCtx<'_, '_>,
+    ) -> Result<Refreshed, MountError> {
+        match now.kind.as_str() {
+            // A track is a component that names an entity; re-reading its keys
+            // where it stands would be a redraw, but a changed `target` is a
+            // different node entirely. Mounting it again is always right and
+            // cheap — a track owns nothing.
+            "anim.track" => {
+                let config = parse_config::<TrackConfig>(now)?;
+                config.check(now)?;
+                let _ = ctx;
+                Ok(Refreshed::NeedsMount)
+            }
+            "anim.fsm" => {
+                let config = parse_config::<MachineConfig>(now)?;
+                config.check(now)?;
+                Ok(Refreshed::NeedsMount)
+            }
+            other => Err(MountError::config(
+                now,
+                format!("kind `{other}` is declared by this plugin but not implemented"),
+            )),
+        }
+    }
+
+    fn build(&self, app: &mut App) {
+        app.init_resource::<SceneClock>()
+            .init_resource::<SceneFrame>()
+            .add_systems(bevy::app::Update, move_along_the_clock);
+    }
+}
+
+/// Moves every track's target to where the clock says it stands.
+///
+/// The clock is the scene's own, not the wall's: a still of second three is the
+/// picture of second three however long the renderer took to get there.
+fn move_along_the_clock(
+    clock: Res<SceneClock>,
+    frames: Res<SceneFrame>,
+    tracks: Query<&Track>,
+    machines: Query<&Machine>,
+    nodes: Query<(&SceneNodeRef, Entity)>,
+    mut transforms: Query<&mut Transform, Without<Track>>,
+    mut commands: Commands,
+) {
+    if tracks.is_empty() {
+        return;
+    }
+    // One machine per scene: a second one would make "which state are we in" a
+    // question with two answers. The mount refuses that, so this reads the
+    // first and does not care that there is only one.
+    let states: std::collections::BTreeMap<String, f32> = machines
+        .iter()
+        .next()
+        .map(|machine| machine.weights_at(clock.seconds))
+        .unwrap_or_default();
+    // The document's own names, once a frame: a scene is a few dozen nodes and
+    // this is a map of them.
+    let by_id: BTreeMap<&str, Entity> = nodes
+        .iter()
+        .map(|(reference, entity)| (reference.id.as_str(), entity))
+        .collect();
+    // One node may be moved on several axes by several tracks: the axes are
+    // gathered first, so the writes do not depend on the order the query
+    // happened to visit them in.
+    // Every contribution to every axis, gathered before anything is written:
+    // two tracks on one axis are a weighted mean, and a mean cannot be taken
+    // one write at a time.
+    let mut wanted: BTreeMap<(Entity, Property), AxisContributions> = BTreeMap::new();
+    // Material wishes, gathered the same way and written after the loop.
+    let mut material_wishes: Vec<(Entity, MaterialWish)> = Vec::new();
+    for track in tracks.iter() {
+        let Some(&target) = by_id.get(track.target.as_str()) else {
+            // A target that unmounted (an edit removed it) leaves its track
+            // with nothing to move; the write gate refuses such an edit, so
+            // this is the frame between two states rather than a state.
+            continue;
+        };
+        // A track that names a state plays only while that state is playing,
+        // and partly while it is fading in or out.
+        let by_state = match &track.state {
+            None => 1.0,
+            Some(name) => f64::from(states.get(name).copied().unwrap_or(0.0)),
+        };
+        let weight = track.weight * by_state;
+        if weight <= 0.0 {
+            continue;
+        }
+        let at = match track.clock {
+            TrackClock::Scene => clock.seconds,
+            TrackClock::Frame => frames.number,
+        };
+        let value = at_time(&track.keys, track.mode, at);
+        let slot = wanted.entry((target, track.property)).or_default();
+        match track.axis {
+            Axis::X => slot[0].push((value, weight)),
+            Axis::Y => slot[1].push((value, weight)),
+            Axis::Z => slot[2].push((value, weight)),
+        }
+    }
+    // Material wishes go to a separate component per node; the transform
+    // loop below must not see them.
+    for ((target, property), axes) in wanted.iter() {
+        match property {
+            Property::Tint => {
+                let r = blend(&axes[0]);
+                let g = blend(&axes[1]);
+                let b = blend(&axes[2]);
+                if r.is_some() || g.is_some() || b.is_some() {
+                    material_wishes.push((
+                        *target,
+                        MaterialWish {
+                            color: Some(bevy::color::LinearRgba::new(
+                                r.unwrap_or(1.0) as f32,
+                                g.unwrap_or(1.0) as f32,
+                                b.unwrap_or(1.0) as f32,
+                                1.0,
+                            )),
+                            opacity: None,
+                        },
+                    ));
+                }
+            }
+            Property::Opacity => {
+                if let Some(value) = blend(&axes[0]) {
+                    material_wishes.push((
+                        *target,
+                        MaterialWish {
+                            color: None,
+                            opacity: Some(value as f32),
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    let is_material = |property: &Property| matches!(property, Property::Tint | Property::Opacity);
+    let transform_wanted: Vec<_> = wanted
+        .into_iter()
+        .filter(|((_, property), _)| !is_material(property))
+        .collect();
+    for ((target, property), axes) in transform_wanted {
+        let Ok(mut transform) = transforms.get_mut(target) else {
+            continue;
+        };
+        // An axis nobody had a weight for is left alone: zero weight is not a
+        // value of zero.
+        match property {
+            Property::Position => {
+                if let Some(value) = blend(&axes[0]) {
+                    transform.translation.x = value as f32;
+                }
+                if let Some(value) = blend(&axes[1]) {
+                    transform.translation.y = value as f32;
+                }
+                if let Some(value) = blend(&axes[2]) {
+                    transform.translation.z = value as f32;
+                }
+            }
+            Property::Rotation => {
+                let (mut x, mut y, mut z) = transform.rotation.to_euler(bevy::math::EulerRot::XYZ);
+                if let Some(value) = blend(&axes[0]) {
+                    x = value as f32;
+                }
+                if let Some(value) = blend(&axes[1]) {
+                    y = value as f32;
+                }
+                if let Some(value) = blend(&axes[2]) {
+                    z = value as f32;
+                }
+                transform.rotation =
+                    bevy::math::Quat::from_euler(bevy::math::EulerRot::XYZ, x, y, z);
+            }
+            Property::Scale => {
+                if let Some(value) = blend(&axes[0]) {
+                    transform.scale.x = value as f32;
+                }
+                if let Some(value) = blend(&axes[1]) {
+                    transform.scale.y = value as f32;
+                }
+                if let Some(value) = blend(&axes[2]) {
+                    transform.scale.z = value as f32;
+                }
+            }
+            Property::Tint | Property::Opacity => {}
+        }
+    }
+    // Two tracks on one node (a tint and an opacity) are two wishes; fold them
+    // into one component per node so the reader sees one coherent wish.
+    let mut folded: BTreeMap<Entity, MaterialWish> = BTreeMap::new();
+    for (entity, wish) in material_wishes {
+        let entry = folded.entry(entity).or_insert(MaterialWish {
+            color: None,
+            opacity: None,
+        });
+        if wish.color.is_some() {
+            entry.color = wish.color;
+        }
+        if wish.opacity.is_some() {
+            entry.opacity = wish.opacity;
+        }
+    }
+    for (entity, wish) in folded {
+        commands.entity(entity).insert(wish);
+    }
+}
+
+/// The value each `(target, axis)` pair blends to at `seconds`, without running
+/// a system: two tracks on one axis are a **weighted mean**, not a race.
+///
+/// What this models, and what it does not: it models the **gathering and the
+/// mean**. Every track it is given counts at weight one — the `weight` a track
+/// declares and the `state` its machine gates it by are not part of its
+/// signature, so a test written against this helper exercises the gather and the
+/// blend but says nothing about weighting or about the FSM. (The earlier doc
+/// said "exactly as the system does it", which was more than it does — a delta
+/// review caught the claim.)
+pub fn wanted_at(
+    tracks: &[(String, Axis, Vec<[f64; 2]>, Mode)],
+    seconds: f64,
+) -> BTreeMap<String, f64> {
+    // Gathered per (target, axis) and blended, because two tracks on one axis
+    // are a mean and not a race. A helper that answered "the last one wins"
+    // would be a second model of the system, and a wrong one.
+    let mut gathered: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
+    for (target, axis, keys, mode) in tracks {
+        gathered
+            .entry(format!("{target}:{axis:?}"))
+            .or_default()
+            .push((at_time(keys, *mode, seconds), 1.0));
+    }
+    gathered
+        .into_iter()
+        .filter_map(|(key, values)| blend(&values).map(|value| (key, value)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use bevy::ecs::hierarchy::ChildSpawner;
+    use midori_plugin::{
+        MountCtx, PluginRegistry, SceneDocument, SceneMount, ScenePlugin, bundled_manifest,
+        mount_nodes,
+    };
+
+    use super::*;
+
+    /// A plugin of this test's own that owns a kind to move: the animation
+    /// plugin has to be testable without another official plugin (plugins do
+    /// not depend on each other).
+    struct Blocks {
+        manifest: PluginManifest,
+    }
+
+    impl ScenePlugin for Blocks {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+
+        fn mount(&self, _node: &SceneNode, _ctx: &mut MountCtx<'_, '_>) -> Result<(), MountError> {
+            Ok(())
+        }
+    }
+
+    const BLOCKS: &str = "id = \"blocks\"\nversion = \"0.1.0\"\nprovider = \"test\"\nform = \"scene.native\"\n\
+[[scene.kinds]]\nkind = \"block.thing\"\nsummary = \"A thing.\"\n";
+
+    fn registry() -> PluginRegistry {
+        let mut registry = PluginRegistry::empty();
+        registry.register(AnimPlugin::new()).unwrap();
+        registry
+            .register(Blocks {
+                manifest: bundled_manifest(BLOCKS),
+            })
+            .unwrap();
+        registry
+    }
+
+    fn scene(text: &str) -> SceneDocument {
+        SceneDocument::parse(text).unwrap()
+    }
+
+    fn one_node(config: &str) -> SceneDocument {
+        scene(&format!(
+            "schema = 1\nid = \"t\"\n[[nodes]]\nid = \"track\"\nkind = \"anim.track\"\n[nodes.config]\n{config}\n"
+        ))
+    }
+
+    /// Mounts a document and returns the world, the mount, and the entity the
+    /// animation system would move.
+    fn mounted(text: &SceneDocument) -> (bevy::ecs::world::World, SceneMount) {
+        let registry = registry();
+        let mut world = bevy::ecs::world::World::new();
+        let top = world.spawn_empty().id();
+        let mount = {
+            let mut spawner = ChildSpawner::new(&mut world, top);
+            mount_nodes(&mut spawner, &text.nodes, &registry)
+        };
+        (world, mount)
+    }
+
+    #[test]
+    fn a_fade_longer_than_the_gap_is_cut_to_the_gap_rather_than_jumping() {
+        // `fade = 2.0` over keys at 0/1/2 s: without the clamp the transition into
+        // "walk" is cut in half when the second key begins, and the weight jumps
+        // from 0.495 to 1.000 in one step — a 144-pixel jump in one frame of the
+        // real binary (measured by a delta review).
+        let machine = Machine {
+            keys: vec![
+                ("idle".to_owned(), 0.0),
+                ("walk".to_owned(), 1.0),
+                ("run".to_owned(), 2.0),
+            ],
+            fade: 2.0,
+        };
+        // Sweep the whole timeline in small steps: no weight may move by more
+        // than a step's worth between neighbours.
+        let step = 0.001;
+        let mut previous = machine.weights_at(0.0);
+        let mut worst: f32 = 0.0;
+        let mut at_worst = 0.0;
+        let mut t = step;
+        while t <= 3.0 {
+            let now = machine.weights_at(t);
+            for (name, weight) in &now {
+                let before = previous.get(name).copied().unwrap_or(0.0);
+                let jump = (weight - before).abs();
+                if jump > worst {
+                    worst = jump;
+                    at_worst = t;
+                }
+            }
+            // A state that vanished is a jump to zero.
+            for (name, before) in &previous {
+                if !now.contains_key(name) && *before > worst {
+                    worst = *before;
+                    at_worst = t;
+                }
+            }
+            previous = now;
+            t += step;
+        }
+        // One step of a fade that lasts a second moves a thousandth; a cut in
+        // half moves a half. A tenth is far above the former and far below the
+        // latter.
+        assert!(
+            worst < 0.1,
+            "the weight jumped by {worst} at {at_worst} s: a fade must be cut to the gap, \
+             not snapped when the next key begins"
+        );
+        // And the fade still happens: at the middle of the first gap the state is
+        // shared between the two names.
+        // And the fade still happens — it finishes exactly when the next key
+        // begins, which is why there is no jump: the state has all the weight
+        // just before the hand-over.
+        let shared = machine.weights_at(1.5);
+        assert_eq!(
+            shared.len(),
+            2,
+            "mid-fade the two states share it: {shared:?}"
+        );
+        let nearly = machine.weights_at(1.999);
+        assert!(
+            nearly.get("walk").copied().unwrap_or(0.0) > 0.99,
+            "just before the next key the state holds the weight: {nearly:?}"
+        );
+    }
+
+    #[test]
+    fn two_keys_naming_the_same_state_keep_the_whole_cross_fade() {
+        // `weights_at` cross-fades by adding `previous -> 1-along` and
+        // `current -> along` to a map. When consecutive keys share a name the
+        // two entries are the same entry, and writing it twice **replaces**
+        // rather than adds: the field plays at half strength for the whole fade.
+        // That was a real bug, fixed by accumulating — and a delta review found
+        // the fix had no test of its own (reverting it to `insert` survived every
+        // mutation), so it could regress silently.
+        let machine = Machine {
+            keys: vec![("walk".to_owned(), 0.0), ("walk".to_owned(), 2.0)],
+            fade: 1.0,
+        };
+        for at in [1.5, 2.0, 2.5, 2.9] {
+            let weights = machine.weights_at(at);
+            let total: f32 = weights.values().sum();
+            assert!(
+                (total - 1.0).abs() < 1e-6,
+                "at {at} s the weights are {weights:?}, and they must sum to one"
+            );
+            assert_eq!(weights.len(), 1, "the same state is one entry: {weights:?}");
+            assert!(
+                (weights["walk"] - 1.0).abs() < 1e-6,
+                "at {at} s the state holds all of it: {weights:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tracks_move_along_the_scene_clock_and_no_other() {
+        // The same shape as the audio and physics mechanism tests: a system that
+        // read the wall would agree with itself on an idle machine and disagree
+        // on a busy one, and every still would come out at a different moment.
+        // The function is found by matching its braces, and its comments are
+        // stripped — a raw string or a prose comment must not decide this.
+        let source = include_str!("lib.rs");
+        let system = strip_comments(function_text(source, "fn move_along_the_clock("));
+        for forbidden in ["Instant::", "SystemTime", "elapsed()", "Res<Time>", "Time>"] {
+            assert!(
+                !system.contains(forbidden),
+                "the animation system named `{forbidden}`: the scene's clock is the only time"
+            );
+        }
+        assert!(
+            system.contains("clock.seconds"),
+            "the tracks are evaluated at the scene's own clock"
+        );
+    }
+
+    /// A function's text with its line comments removed.
+    fn strip_comments(text: &str) -> String {
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// One function's own text: from its signature to the brace that closes its
+    /// body, counted rather than searched for.
+    fn function_text<'a>(source: &'a str, signature: &str) -> &'a str {
+        let Some(start) = source.find(signature) else {
+            panic!("`{signature}` is not in the file");
+        };
+        let Some(open) = source[start..].find('{').map(|at| start + at) else {
+            panic!("`{signature}` has no body");
+        };
+        let mut depth = 0usize;
+        for (at, character) in source[open..].char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[start..=open + at];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("`{signature}`'s body is not closed");
+    }
+
+    #[test]
+    fn a_curve_is_linear_between_its_keys_and_flat_past_its_ends() {
+        let keys = [[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]];
+        assert_eq!(
+            at_time(&keys, Mode::Once, -5.0),
+            0.0,
+            "before the first key"
+        );
+        assert_eq!(at_time(&keys, Mode::Once, 0.0), 0.0);
+        assert_eq!(at_time(&keys, Mode::Once, 0.5), 5.0);
+        assert_eq!(at_time(&keys, Mode::Once, 1.0), 10.0);
+        assert_eq!(at_time(&keys, Mode::Once, 2.0), 15.0);
+        assert_eq!(at_time(&keys, Mode::Once, 3.0), 20.0);
+        assert_eq!(
+            at_time(&keys, Mode::Once, 99.0),
+            20.0,
+            "and holds after the last"
+        );
+        assert_eq!(
+            at_time(&[[2.0, 7.0]], Mode::Once, 0.0),
+            7.0,
+            "one key is a constant"
+        );
+        assert_eq!(at_time(&[], Mode::Once, 5.0), 0.0, "no keys is nothing");
+        assert_eq!(
+            at_time(&[[1.0, 1.0], [1.0, 2.0]], Mode::Once, 1.0),
+            2.0,
+            "two keys at one instant: the later wins rather than dividing by zero"
+        );
+    }
+
+    #[test]
+    fn a_looping_curve_starts_again_and_a_ping_pong_one_runs_back() {
+        let keys = [[0.0, 0.0], [2.0, 10.0]];
+        assert_eq!(at_time(&keys, Mode::Loop, 2.0), 10.0);
+        assert_eq!(at_time(&keys, Mode::Loop, 3.0), 5.0);
+        assert_eq!(
+            at_time(&keys, Mode::Loop, 4.0),
+            10.0,
+            "the seam belongs to the end of the cycle"
+        );
+        assert_eq!(at_time(&keys, Mode::Loop, 5.0), 5.0);
+        assert_eq!(at_time(&keys, Mode::PingPong, 3.0), 5.0);
+        assert_eq!(at_time(&keys, Mode::PingPong, 4.0), 0.0, "home again");
+        assert_eq!(at_time(&keys, Mode::PingPong, 5.0), 5.0);
+        // A track with no length does not divide by zero in either mode.
+        let still = [[1.0, 4.0], [1.0, 5.0]];
+        assert_eq!(at_time(&still, Mode::Loop, 9.0), 5.0);
+        assert_eq!(at_time(&still, Mode::PingPong, 9.0), 5.0);
+        // A clock at exactly a key is the key's value, not one side of it.
+        for (t, expected) in [(0.0, 0.0), (1.0, 5.0), (2.0, 10.0)] {
+            assert_eq!(
+                at_time(&[[0.0, 0.0], [1.0, 5.0], [2.0, 10.0]], Mode::Once, t),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn two_tracks_on_one_axis_are_a_weighted_mean_not_a_race() {
+        // The point of a blend: half walking, half running is a pose in
+        // between, not whichever system ran last.
+        assert_eq!(blend(&[(0.0, 1.0), (10.0, 1.0)]), Some(5.0));
+        assert_eq!(blend(&[(0.0, 3.0), (10.0, 1.0)]), Some(2.5));
+        assert_eq!(blend(&[(10.0, 1.0)]), Some(10.0));
+        // A track at weight zero contributes nothing, and a set of tracks that
+        // all weigh nothing is not a value of zero: it is no answer, and the
+        // axis keeps what it had.
+        assert_eq!(blend(&[(10.0, 0.0)]), None);
+        assert_eq!(blend(&[]), None);
+        // Negative values blend like any other.
+        assert_eq!(blend(&[(-4.0, 1.0), (4.0, 1.0)]), Some(0.0));
+    }
+
+    #[test]
+    fn a_machine_fades_between_its_states_and_snaps_when_it_has_no_fade() {
+        let machine = Machine {
+            keys: vec![("walk".to_owned(), 0.0), ("run".to_owned(), 2.0)],
+            fade: 0.5,
+        };
+        // Before the first key the first state plays — there is nothing to
+        // fade from.
+        assert_eq!(machine.weights_at(-1.0)["walk"], 1.0);
+        assert_eq!(machine.state_at(1.0), Some("walk"));
+        // The switch: half and half, summing to one.
+        let half = machine.weights_at(2.25);
+        assert!((half["walk"] - 0.5).abs() < 1e-6, "{half:?}");
+        assert!((half["run"] - 0.5).abs() < 1e-6, "{half:?}");
+        let sum: f32 = half.values().sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-6,
+            "a cross-fade loses nothing: {half:?}"
+        );
+        // And after it, the new state alone.
+        assert_eq!(machine.weights_at(2.5)["run"], 1.0);
+        assert_eq!(machine.weights_at(9.0)["run"], 1.0);
+        assert_eq!(machine.state_at(9.0), Some("run"));
+        // No fade is a snap, at the key exactly.
+        let snappy = Machine {
+            keys: machine.keys.clone(),
+            fade: 0.0,
+        };
+        assert_eq!(snappy.weights_at(1.999)["walk"], 1.0);
+        assert_eq!(snappy.weights_at(2.0)["run"], 1.0);
+        // A machine with no states says nothing rather than panicking.
+        let empty = Machine {
+            keys: vec![],
+            fade: 0.5,
+        };
+        assert!(empty.weights_at(1.0).is_empty());
+        assert_eq!(empty.state_at(1.0), None);
+    }
+
+    #[test]
+    fn a_blend_of_huge_weights_is_the_weighted_mean_not_infinity() {
+        // Two finite weights can overflow while multiplying: the answer is an
+        // ordinary mean, not infinity. (Measured by the m23 harness before the
+        // normalization: `blend([(3, 8.9e307), (5, 8.9e307)])` was `Some(inf)`.)
+        let blended = blend(&[(3.0, 8.9e307), (5.0, 8.9e307)]).unwrap();
+        assert!(
+            (blended - 4.0).abs() < 1e-9,
+            "the weighted mean of equal huge weights is 4, not {blended}"
+        );
+        // And two weights whose *sum* overflows are still refused: there is no
+        // finite mean to give.
+        assert!(blend(&[(0.0, f64::MAX), (0.0, f64::MAX)]).is_none());
+    }
+
+    #[test]
+    fn a_track_with_a_state_plays_only_in_it_and_blends_across_the_switch() {
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n[nodes.transform]\nx = 0.0\n\n[[nodes]]\nid = \"gait\"\nkind = \"anim.fsm\"\n[nodes.config]\nfade = 1.0\nkeys = [[\"walk\", 0.0], [\"run\", 2.0]]\n\n[[nodes]]\nid = \"w\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\nstate = \"walk\"\n\n[[nodes]]\nid = \"r\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\naxis = \"x\"\nkeys = [[0.0, 10.0]]\nstate = \"run\"\n",
+        );
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        assert_eq!(mount.nodes.len(), 4, "a cube, a machine and two tracks");
+        let machine = world.get::<Machine>(mount.nodes["gait"]).unwrap().clone();
+        // The blend the system would write, at three moments of the fade.
+        let at = |t: f64| {
+            let states = machine.weights_at(t);
+            let walk = states.get("walk").copied().unwrap_or(0.0) as f64;
+            let run = states.get("run").copied().unwrap_or(0.0) as f64;
+            blend(&[(0.0, walk), (10.0, run)])
+        };
+        assert_eq!(at(1.0), Some(0.0), "walking");
+        assert_eq!(at(2.0), Some(0.0), "at the key the fade has just begun");
+        assert!(
+            (at(2.5).unwrap() - 5.0).abs() < 1e-6,
+            "half way: {:?}",
+            at(2.5)
+        );
+        assert!(
+            (at(3.0).unwrap() - 10.0).abs() < 1e-6,
+            "running: {:?}",
+            at(3.0)
+        );
+        // And a track with no state plays whatever the machine does.
+        assert_eq!(
+            blend(&[(4.0, 1.0), (0.0, machine.weights_at(1.0)["walk"] as f64)]),
+            Some(2.0),
+            "a stateless track at full weight and a walking one blend to the mean"
+        );
+    }
+
+    #[test]
+    fn a_track_naming_a_state_no_machine_has_is_refused_and_says_why() {
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n[[nodes]]\nid = \"w\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\nkeys = [[0.0, 0.0]]\nstate = \"walk\"\n",
+        );
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("write the `anim.fsm` above the tracks"),
+            "{message}"
+        );
+        // A state the machine does have is fine, and so is a bad weight.
+        for (config, expected) in [
+            (
+                "target = \"cube\"\nkeys = [[0.0, 0.0]]\nweight = -1.0",
+                "a weight is zero or more",
+            ),
+            (
+                "target = \"cube\"\nkeys = [[0.0, 0.0]]\nweight = nan",
+                "a weight is zero or more",
+            ),
+            (
+                "target = \"cube\"\nkeys = [[0.0, 0.0]]\nstate = \"\"",
+                "a state has a name",
+            ),
+        ] {
+            let parsed = one_node(config);
+            let (_, mount) = mounted(&parsed);
+            assert_eq!(mount.issues.len(), 1, "{config}: {:?}", mount.issues);
+            assert!(
+                mount.issues[0].to_string().contains(expected),
+                "{config}: {}",
+                mount.issues[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_machine_is_refused_because_two_answers_are_not_an_answer() {
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n[[nodes]]\nid = \"one\"\nkind = \"anim.fsm\"\n[nodes.config]\nkeys = [[\"walk\", 0.0]]\n\n[[nodes]]\nid = \"two\"\nkind = \"anim.fsm\"\n[nodes.config]\nkeys = [[\"run\", 0.0]]\n",
+        );
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(message.contains("this one is the second"), "{message}");
+        assert_eq!(
+            mount.issues[0].node_id(),
+            "two",
+            "the refusal names the node"
+        );
+        // And a scene with one machine still mounts, so the refusal is a line
+        // and not a wall.
+        let one = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n[[nodes]]\nid = \"one\"\nkind = \"anim.fsm\"\n[nodes.config]\nkeys = [[\"walk\", 0.0]]\n",
+        );
+        let (_, mount) = mounted(&one);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+    }
+
+    #[test]
+    fn what_a_machine_document_can_be_wrong_about_is_refused_by_name() {
+        for (config, expected) in [
+            ("keys = []", "at least one state"),
+            ("keys = [[\"walk\", 2.0], [\"run\", 1.0]]", "out of order"),
+            ("keys = [[\"\", 0.0]]", "every state needs a name"),
+            (
+                "keys = [[\"walk\", 0.0]]\nfade = -1.0",
+                "a fade is zero or more",
+            ),
+            (
+                "keys = [[\"walk\", 0.0]]\nfade = nan",
+                "a fade is zero or more",
+            ),
+            ("fade = 0.5", "missing field `keys`"),
+        ] {
+            let text = scene(&format!(
+                "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"gait\"\nkind = \"anim.fsm\"\n[nodes.config]\n{config}\n"
+            ));
+            let (_, mount) = mounted(&text);
+            assert_eq!(mount.issues.len(), 1, "{config}: {:?}", mount.issues);
+            assert!(
+                mount.issues[0].to_string().contains(expected),
+                "{config}: {}",
+                mount.issues[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_track_moves_the_node_it_names_and_leaves_the_others_alone() {
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n[nodes.transform]\nx = -1.5\n\n[[nodes]]\nid = \"still\"\nkind = \"block.thing\"\n[nodes.transform]\nx = 4.0\n\n[[nodes]]\nid = \"track\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\naxis = \"x\"\nkeys = [[0.0, -1.5], [2.0, 1.5]]\n",
+        );
+        let (mut world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        assert_eq!(mount.nodes.len(), 3, "two things and one track");
+        let cube = mount.nodes["cube"];
+        let still = mount.nodes["still"];
+
+        // The track knows the name; the clock decides the value.
+        let track = world.get::<Track>(mount.nodes["track"]).unwrap().clone();
+        assert_eq!(track.target, "cube");
+        world.insert_resource(SceneClock::at(1.0));
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(1.0))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        // The app is a world of its own, so the entities are rebuilt in it the
+        // way the dispatcher would: a target with a transform, a node to leave
+        // alone, and the track.
+        let cube_in_app = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(-1.5, 0.0, 0.0),
+                SceneNodeRef {
+                    id: "cube".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        let still_in_app = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(4.0, 0.0, 0.0),
+                SceneNodeRef {
+                    id: "still".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        app.world_mut().spawn(Track {
+            target: "cube".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::X,
+            keys: vec![[0.0, -1.5], [2.0, 1.5]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let world = app.world();
+        // Halfway between the keys: the cube is at zero, and the other node has
+        // not been touched.
+        assert_eq!(
+            world.get::<Transform>(cube_in_app).unwrap().translation.x,
+            0.0
+        );
+        assert_eq!(
+            world.get::<Transform>(still_in_app).unwrap().translation.x,
+            4.0
+        );
+        // And the clock moves it on.
+        app.world_mut().insert_resource(SceneClock::at(2.0));
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<Transform>(cube_in_app)
+                .unwrap()
+                .translation
+                .x,
+            1.5
+        );
+        let _ = (cube, still);
+    }
+
+    #[test]
+    fn the_document_selects_transform_property_and_frame_clock() {
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n[[nodes]]\nid = \"turn\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\nproperty = \"rotation\"\nclock = \"frame\"\naxis = \"y\"\nkeys = [[0.0, 0.0], [120.0, 1.2]]\n\n[[nodes]]\nid = \"move\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\nkeys = [[0.0, 0.0]]\n",
+        );
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        let turn = world.get::<Track>(mount.nodes["turn"]).unwrap();
+        assert_eq!(turn.property, Property::Rotation);
+        assert_eq!(turn.clock, TrackClock::Frame);
+        assert_eq!(turn.axis, Axis::Y);
+        let default = world.get::<Track>(mount.nodes["move"]).unwrap();
+        assert_eq!(default.property, Property::Position);
+        assert_eq!(default.clock, TrackClock::Scene);
+        assert_eq!(SceneFrame::at_seconds(2.0, 60.0).number, 120.0);
+        assert_eq!(SceneFrame::at_seconds(2.0, 30.0).number, 60.0);
+    }
+
+    #[test]
+    fn rotation_and_scale_tracks_can_read_frames_instead_of_seconds() {
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(999.0))
+            .insert_resource(SceneFrame::at(60.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let target = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(1.0, 2.0, 3.0).with_scale(bevy::math::Vec3::splat(2.0)),
+                SceneNodeRef {
+                    id: "cube".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        for (axis, finish) in [(Axis::X, 0.6), (Axis::Y, 1.2)] {
+            app.world_mut().spawn(Track {
+                target: "cube".into(),
+                property: Property::Rotation,
+                clock: TrackClock::Frame,
+                axis,
+                keys: vec![[0.0, 0.0], [120.0, finish]],
+                mode: Mode::Once,
+                weight: 1.0,
+                state: None,
+            });
+        }
+        app.world_mut().spawn(Track {
+            target: "cube".into(),
+            property: Property::Scale,
+            clock: TrackClock::Frame,
+            axis: Axis::Z,
+            keys: vec![[0.0, 2.0], [120.0, 4.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let transform = app.world().get::<Transform>(target).unwrap();
+        let (rx, ry, rz) = transform.rotation.to_euler(bevy::math::EulerRot::XYZ);
+        assert!((rx - 0.3).abs() < 1e-6, "frame 60, not second 999: {rx}");
+        assert!((ry - 0.6).abs() < 1e-6, "frame 60, not second 999: {ry}");
+        assert!(rz.abs() < 1e-6, "an unkeyed axis is preserved: {rz}");
+        assert_eq!(transform.translation, bevy::math::Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(transform.scale, bevy::math::Vec3::new(2.0, 2.0, 3.0));
+
+        app.world_mut().insert_resource(SceneFrame::at(30.0));
+        app.update();
+        let transform = app.world().get::<Transform>(target).unwrap();
+        let (rx, ry, _) = transform.rotation.to_euler(bevy::math::EulerRot::XYZ);
+        assert!(
+            (rx - 0.15).abs() < 1e-6,
+            "the frame advanced backwards: {rx}"
+        );
+        assert!(
+            (ry - 0.3).abs() < 1e-6,
+            "the frame advanced backwards: {ry}"
+        );
+        assert_eq!(transform.scale.z, 2.5);
+    }
+
+    #[test]
+    fn a_track_follows_its_target_when_the_target_is_mounted_again() {
+        // A track names its target by the document's id, not by an entity: an
+        // edit that remounts the node (a new asset, a changed kind) gives it a
+        // new entity, and a track that had kept the old one would move
+        // something nobody can see.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(1.0))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let reference = |id: &str| SceneNodeRef {
+            id: id.to_owned(),
+            kind: "block.thing".into(),
+            plugin: "blocks".into(),
+        };
+        let first = app
+            .world_mut()
+            .spawn((Transform::from_xyz(-1.5, 0.0, 0.0), reference("cube")))
+            .id();
+        app.world_mut().spawn(Track {
+            target: "cube".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::X,
+            keys: vec![[0.0, 0.0], [2.0, 4.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(first).unwrap().translation.x,
+            2.0
+        );
+        // The node is mounted again: a new entity, the same id.
+        app.world_mut().entity_mut(first).despawn();
+        let second = app
+            .world_mut()
+            .spawn((Transform::from_xyz(-1.5, 0.0, 0.0), reference("cube")))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(second).unwrap().translation.x,
+            2.0,
+            "the track moved the node that is there now"
+        );
+    }
+
+    #[test]
+    fn a_track_written_above_its_target_is_refused_and_says_why() {
+        // The dispatcher mounts in document order, so a track that names a node
+        // below it has nothing to move yet — and a scene is a document whose
+        // order is readable, so it is refused by name instead of doing nothing.
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"track\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\nkeys = [[0.0, 0.0]]\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n",
+        );
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("write the track after the node it moves"),
+            "{message}"
+        );
+        // And a target the document never names is the same refusal.
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"track\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"nobody\"\nkeys = [[0.0, 0.0]]\n",
+        );
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        assert!(mount.issues[0].to_string().contains("not mounted yet"));
+    }
+
+    #[test]
+    fn what_a_document_can_be_wrong_about_is_refused_by_name() {
+        for (config, expected) in [
+            ("target = \"cube\"\nkeys = []", "at least one keyframe"),
+            (
+                "target = \"cube\"\nkeys = [[1.0, 0.0], [0.0, 1.0]]",
+                "out of order",
+            ),
+            ("target = \"cube\"\nkeys = [[0.0, nan]]", "finite"),
+            (
+                "target = \"\"\nkeys = [[0.0, 0.0]]",
+                "whose transform moves",
+            ),
+            (
+                "target = \"track\"\nkeys = [[0.0, 0.0]]",
+                "cannot move itself",
+            ),
+            ("keys = [[0.0, 0.0]]", "missing field `target`"),
+        ] {
+            let parsed = one_node(config);
+            let (_, mount) = mounted(&parsed);
+            assert_eq!(mount.issues.len(), 1, "{config}: {:?}", mount.issues);
+            let message = mount.issues[0].to_string();
+            assert!(message.contains(expected), "{config}: {message}");
+        }
+    }
+
+    #[test]
+    fn two_tracks_on_two_axes_of_one_node_both_apply() {
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n[nodes.transform]\nx = 0.0\n\n[[nodes]]\nid = \"along-x\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\naxis = \"x\"\nkeys = [[0.0, 0.0], [1.0, 10.0]]\n\n[[nodes]]\nid = \"along-y\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\naxis = \"y\"\nkeys = [[0.0, 0.0], [1.0, 20.0]]\n",
+        );
+        let (_, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        // The axes are gathered before they are written, so neither track's
+        // write depends on the order the query visited them in.
+        let wanted = wanted_at(
+            &[
+                (
+                    "cube".to_owned(),
+                    Axis::X,
+                    vec![[0.0, 0.0], [1.0, 10.0]],
+                    Mode::Once,
+                ),
+                (
+                    "cube".to_owned(),
+                    Axis::Y,
+                    vec![[0.0, 0.0], [1.0, 20.0]],
+                    Mode::Once,
+                ),
+            ],
+            0.5,
+        );
+        assert_eq!(wanted["cube:X"], 5.0);
+        assert_eq!(wanted["cube:Y"], 10.0);
+    }
+
+    /// A material track writes a `MaterialWish` on its target, not a transform:
+    /// `property = "tint"` fills the colour from the three axes, `property =
+    /// "opacity"` fills the alpha, and two such tracks on one node fold into
+    /// ONE wish. Round 231: three.js's `.material.color` / `.material.opacity`
+    /// tracks had no midori counterpart until this.
+    #[test]
+    fn a_material_track_wishes_the_material_and_leaves_the_transform_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let before = Transform::from_xyz(3.0, 0.0, 0.0);
+        let cube = app
+            .world_mut()
+            .spawn((
+                before,
+                SceneNodeRef {
+                    id: "cube".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        for (property, axis, keys) in [
+            (Property::Tint, Axis::X, vec![[0.0, 1.0], [1.0, 0.0]]),
+            (Property::Tint, Axis::Y, vec![[0.0, 0.0], [1.0, 1.0]]),
+            (Property::Tint, Axis::Z, vec![[0.0, 0.0], [1.0, 0.0]]),
+            (Property::Opacity, Axis::X, vec![[0.0, 1.0], [1.0, 0.0]]),
+        ] {
+            app.world_mut().spawn(Track {
+                target: "cube".into(),
+                property,
+                clock: TrackClock::Scene,
+                axis,
+                keys,
+                mode: Mode::Once,
+                weight: 1.0,
+                state: None,
+            });
+        }
+        app.update();
+        let world = app.world();
+        let wish = world
+            .get::<MaterialWish>(cube)
+            .ok_or("no MaterialWish on the target")?;
+        let color = wish.color.ok_or("no colour in the wish")?;
+        assert!(
+            (color.red - 0.5).abs() < 1e-6,
+            "red half way: {}",
+            color.red
+        );
+        assert!(
+            (color.green - 0.5).abs() < 1e-6,
+            "green half way: {}",
+            color.green
+        );
+        assert!(color.blue.abs() < 1e-6, "blue stays 0: {}", color.blue);
+        let opacity = wish.opacity.ok_or("no opacity in the wish")?;
+        assert!((opacity - 0.5).abs() < 1e-6, "opacity half way: {opacity}");
+        let after = world.get::<Transform>(cube).ok_or("no Transform")?;
+        assert_eq!(*after, before, "a material track must not move the node");
+        Ok(())
+    }
+
+    #[test]
+    fn the_manifest_is_valid_and_the_code_implements_what_it_declares() {
+        let plugin = AnimPlugin::new();
+        plugin.manifest().validate().unwrap();
+        assert_eq!(plugin.manifest().id, "midori-anim");
+        let kinds: Vec<&str> = plugin
+            .manifest()
+            .kinds()
+            .iter()
+            .map(|k| k.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["anim.track", "anim.fsm"]);
+        assert!(plugin.owns("anim.track"));
+        assert!(plugin.owns("anim.fsm"));
+    }
+}

@@ -1,0 +1,58 @@
+# `reference/three-frame-{000,060}-720x1280.png` are real Chrome captures of
+# the official r185 adapter at 720x1280, DPR 1, llvmpipe (capture-state-720x1280.json
+# records canvas, renderer, aspect 0.5625, and the resize: loaded at
+# 1280x720, then the viewport overridden to 720x1280, one resize event seen,
+# camera.aspect 1.7778 -> 0.5625 — so the frames are the output of the
+# upstream `onWindowResize`, not of an initial 720x1280 load). midori renders
+# scene-portrait.toml — scene.toml with width, height and id changed — at
+# seconds 0 and 1 (frames 0 and 60) on llvmpipe. This proves the two engines
+# draw the same picture at this viewport; the midori side is a document that
+# declares 720x1280, not a runtime resize (the headless lane has no window).
+#
+# Measured on this exact reference pair (tools/board.py, first run 2026-11-29):
+#   frame    outline IoU    whole-frame MAD    weakest-channel correlation
+#   0        0.999976       0.038699           0.999975
+#   60       0.998317       0.558335           0.996701
+# Both engines change 409,818–409,861 pixels, all inside the two frames'
+# union box [38, 335, 720, 1061]. At frame 0 the unrotated cube is a 610x610
+# square in both, centred (bbox [55,335,664,944]); at frame 60, rotated
+# 0.3/0.6 rad, its bounding box is 682x669 in both — not a square, as a
+# rotated cube's bbox cannot be. An aspect that did not follow the viewport
+# would show the frame-0 square stretched. Bounds sit just outside those
+# measurements. They are not a claim about other GPUs, other three.js
+# examples, or performance.
+
+moments = [0.0, 1.0]
+
+[[moves]]
+name = "the cube rotates and the black background stays still"
+from = 0.0
+to = 1.0
+within = [38, 335, 720, 1061]
+at_least = 400000
+
+[[silhouette]]
+name = "the cube outline at frame 0"
+reference = "reference/three-frame-000-720x1280.png"
+at = 0.0
+at_least = 0.9995
+
+[[silhouette]]
+name = "the cube outline at second 1 / frame 60"
+reference = "reference/three-frame-060-720x1280.png"
+at = 1.0
+at_least = 0.997
+
+[[agreement]]
+name = "every pixel of the cube at frame 0"
+reference = "reference/three-frame-000-720x1280.png"
+at = 0.0
+max_mean_difference = 0.10
+min_correlation = 0.9995
+
+[[agreement]]
+name = "every pixel of the cube at second 1 / frame 60"
+reference = "reference/three-frame-060-720x1280.png"
+at = 1.0
+max_mean_difference = 0.70
+min_correlation = 0.994

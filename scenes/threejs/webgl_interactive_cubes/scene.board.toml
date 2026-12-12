@@ -1,0 +1,71 @@
+# `reference/three-frame-001-1280x720.png` is a real Chrome capture of the
+# official r185 adapter at 1280x720, DPR 1, llvmpipe, with the pointer at the
+# screen centre and the loop's first frame drawn (theta 0.1°) — so the cube
+# under the pointer is the one three.js's own hover turned red
+# (`INTERSECTED.material.emissive.setHex( 0xff0000 )`). `capture-state` records
+# `hovered: cube_342`.
+#
+# midori draws `scene.toml`, which says the same thing as data:
+# `hover = [0.0, 0.0, 1.0, 0.0, 0.0]` — pointer at the centre, hover colour
+# red. `plugins/midori-model` casts the same ray Bevy's mesh picking uses
+# (triangle exact, `RayCastVisibility::Any` because three.js's `intersect()`
+# tests only `layers` and never `visible`), takes the nearest mesh, and
+# redresses only that mesh with `emissive` set. `basic.wesl` adds emissive
+# after shading, where three.js Lambert adds it.
+#
+# Measured on this reference pair (tools/board.py, 2026-11-30):
+#   moment   reference                    outline IoU  MAD     weakest corr   hover
+#   0 s      three-frame-001-1280x720     0.999149     0.6385  0.997417       21,331 red px
+#   1 s      three-frame-061-1280x720     0.998793     0.9209  0.997038       0
+#
+# Both engines paint the hovered cube red in the same place at the first
+# moment: 21,296 pure-red pixels in three.js, 21,331 in midori, union box
+# [16, 620, 453, 719], centroids (295, 668) and (296, 668) — one pixel apart,
+# which is the anti-aliasing edge (three.js runs MSAA 4x and the headless lane
+# does not). Lit-face ratio is 1.000 per channel, so the Lambert mode and the
+# hover colour both agree; the remaining differences are edges.
+#
+# At the second moment there is **no** red in either engine, and that is the
+# whole point of comparing it: the camera has orbited to theta 6.1°, where the
+# ray through the screen centre hits nothing (`capture-state` records
+# `hovered: null` for frame 061). midori's cast finds nothing there either, so
+# the camera path agrees closely enough for the pointer to miss in both. The
+# two midori moments differ in 758,521 pixels — the orbit moves the picture.
+#
+# Bounds sit just outside those measurements. They are not a claim about other
+# GPUs, other three.js examples, or performance.
+
+moments = [0.0, 1.0]
+
+[[moves]]
+name = "the camera orbits, so the whole cloud moves"
+from = 0.0
+to = 1.0
+within = [0, 0, 1280, 720]
+at_least = 400000
+
+[[silhouette]]
+name = "the cube cloud's outline at the first moment"
+reference = "reference/three-frame-001-1280x720.png"
+at = 0.0
+at_least = 0.998
+
+[[silhouette]]
+name = "the cube cloud's outline after a second of orbit"
+reference = "reference/three-frame-061-1280x720.png"
+at = 1.0
+at_least = 0.997
+
+[[agreement]]
+name = "every pixel, including the hovered cube's red, at the first moment"
+reference = "reference/three-frame-001-1280x720.png"
+at = 0.0
+max_mean_difference = 0.70
+min_correlation = 0.996
+
+[[agreement]]
+name = "every pixel after a second of orbit, with no hover in either engine"
+reference = "reference/three-frame-061-1280x720.png"
+at = 1.0
+max_mean_difference = 1.00
+min_correlation = 0.996
