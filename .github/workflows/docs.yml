@@ -59,6 +59,15 @@ jobs:
       # lane into a build failure -- the engine-side belt behind the assert
       # below. The toml carries the cname, so lagrange emits _site/CNAME and no
       # manual echo step is needed.
+      # lagrange v0.3.48 ships no Cargo.lock, so a fresh resolve takes the newest
+      # 0.6.x of hikari-components. 0.6.5 is unusable from the registry: its
+      # published .scss files cannot resolve their own imports (the build stops
+      # at @use variables), so the webui lane dies before lagrange runs. Pin the
+      # last version that resolves until hikari ships a fixed crate; this step
+      # disappears with that release.
+      - name: Pin hikari-components to the last version whose SCSS resolves
+        run: cargo update --manifest-path lagrange/Cargo.toml -p hikari-components --precise 0.6.4
+
       - name: Build docs through the webui lane
         env:
           LAGRANGE_SKIP_LIVE: "1"
