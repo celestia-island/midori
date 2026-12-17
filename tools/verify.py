@@ -213,6 +213,10 @@ def lanes() -> list[Lane]:
         # span (one eighth of the way; pixel centroid 110.95), which is not
         # where the straight line is (centroid 150.25).
         "scenes/anim/ease.toml",
+        # The arc: an `anim.vector` moving the cube on two axes from one
+        # clock. Its own still pins where a two-axis eased curve puts it
+        # (x 175..278), which is not where the linear reading does (x 201..299).
+        "scenes/anim/arc.toml",
         "scenes/particles/dense.toml",
         "scenes/physics/balls.toml",
         # The chest board's spec: it exists to guard `native`, and a spec nothing
@@ -1170,7 +1174,7 @@ CHECKS_HOLD = re.compile(r"(\d+)\s*of\s*(\d+)\s*checks hold")
 # names. A new plugin or kind updates both, and the lane goes red until it does.
 PLUGIN_COUNT = "8 plugin(s)"
 PLUGIN_KINDS = (
-    "anim.fsm", "anim.track",
+    "anim.fsm", "anim.track", "anim.vector",
     "light.ambient", "light.directional", "light.environment", "light.headlight", "light.hemisphere", "light.point", "light.rect", "light.spot",
     "model.gltf", "particles.field",
     "physics.body", "physics.world", "shape.rect",
@@ -1179,7 +1183,7 @@ PLUGIN_KINDS = (
 # Which plugin owns each kind: a kind listed under another plugin's name is
 # not the listing it claims to be.
 PLUGIN_OF = {
-    "anim.fsm": "midori-anim", "anim.track": "midori-anim",
+    "anim.fsm": "midori-anim", "anim.track": "midori-anim", "anim.vector": "midori-anim",
     "light.ambient": "midori-light", "light.directional": "midori-light",
     "light.environment": "midori-light",
     "light.headlight": "midori-light",
@@ -1696,7 +1700,7 @@ def selftest() -> int:
         "(the cool re-run decides)" in production,
         "the re-run's verdict is marked as the deciding one",
     )
-    expect(len(lanes()) == 155, f"the registry has 155 real lanes, not {len(lanes())}")
+    expect(len(lanes()) == 156, f"the registry has 156 real lanes, not {len(lanes())}")
     expect(any(lane.name == "profile gpu sync" for lane in lanes()), "GPU sync has a real lane")
 
     # Every lane-tool's complaints must reach a FAILURE RETURN, and the check

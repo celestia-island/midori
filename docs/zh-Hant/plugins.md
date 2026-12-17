@@ -112,7 +112,7 @@ slug；`summary` 是給列表用的一句話，不得為空；`space` 是 `world
 | `midori-shape` | `shape.rect` | 一個填滿的軸對齊矩形，以 Bevy sprite 呈現。 |
 | `midori-model` | `model.gltf` | 世界空間裡的一項 glTF 資產，可以染色，或照原樣畫。 |
 | `midori-light` | 八種 `light.*` 類別 | 場景自己擺放的燈。 |
-| `midori-anim` | `anim.track`, `anim.fsm` | 單一軸上的關鍵影格 —— 線性、平滑（three.js 的三次樣條）或離散；一條具名狀態的時間軸。 |
+| `midori-anim` | `anim.track`, `anim.vector`, `anim.fsm` | 單一軸或三軸同時的關鍵影格 —— 線性、平滑（three.js 的三次樣條）或離散；一條具名狀態的時間軸。 |
 | `midori-sound` | `sound.bus`, `sound.wav` | 一組具名的聲音；從某一刻開始的一段 WAV。 |
 | `midori-physics` | `physics.world`, `physics.body` | 重力與步長；一個帶有質量的形狀。 |
 | `midori-particles` | `particles.field` | 影格遲到時會變稀疏的粒子場。 |

@@ -133,7 +133,7 @@ Huit greffons possèdent dix-neuf genres.
 | `midori-shape` | `shape.rect` | Un rectangle rempli aligné sur les axes, en sprite Bevy. |
 | `midori-model` | `model.gltf` | Une ressource glTF dans l'espace monde, teintée ou dessinée telle qu'elle a été conçue. |
 | `midori-light` | huit genres `light.*` | Les lampes que la scène place elle-même. |
-| `midori-anim` | `anim.track`, `anim.fsm` | Des images clés sur un axe — linéaires, lissées (la spline cubique de three.js) ou discrètes ; une chronologie d'états nommés. |
+| `midori-anim` | `anim.track`, `anim.vector`, `anim.fsm` | Des images clés sur un axe ou sur les trois à la fois — linéaires, lissées (la spline cubique de three.js) ou discrètes ; une chronologie d'états nommés. |
 | `midori-sound` | `sound.bus`, `sound.wav` | Un groupe nommé de sons ; un WAV à partir d'un instant. |
 | `midori-physics` | `physics.world`, `physics.body` | La gravité et la longueur de pas ; une forme avec une masse. |
 | `midori-particles` | `particles.field` | Un champ de particules qui se raréfie quand les images sont en retard. |

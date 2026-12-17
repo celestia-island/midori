@@ -964,6 +964,7 @@ mod tests {
             [
                 ("anim.fsm", "midori-anim"),
                 ("anim.track", "midori-anim"),
+                ("anim.vector", "midori-anim"),
                 ("light.ambient", "midori-light"),
                 ("light.directional", "midori-light"),
                 ("light.environment", "midori-light"),
