@@ -379,6 +379,12 @@ pub fn at_time_with(keys: &[[f64; 2]], mode: Mode, interpolation: Interpolation,
             // every later one wraps at both ends. Derived from the clock alone —
             // no state — because a still at `--at N` has to give the same
             // picture however many frames the renderer took to get there.
+            //
+            // The boundary belongs to the first round (t < last), but which way
+            // it is written cannot be seen: at exactly last the wrap below pins
+            // the sample time to the last key, where the interval's p is 1 and
+            // the ending weights multiply to nothing. Kept strict so it reads
+            // the way the sentence above does.
             let first_round = match mode {
                 Mode::Loop => t < last,
                 _ => true,
@@ -2105,6 +2111,43 @@ mod tests {
             let message = mount.issues[0].to_string();
             assert!(message.contains(expected), "{config}: {message}");
         }
+    }
+
+    #[test]
+    fn the_wanted_helper_can_ask_about_the_curve_the_document_asks_for() {
+        // `wanted_at` reads every track linearly, which was the only curve when
+        // it was written. A caller asking about a smooth track has to use the
+        // sibling, or it is measuring a different track from the one the
+        // document describes — and nothing in the suite could tell the
+        // difference: the mutation lane put `Interpolation::Linear` back into
+        // the sibling and every test stayed green, because only `wanted_at`
+        // was ever called.
+        let tracks = vec![(
+            "cube".to_owned(),
+            Axis::X,
+            vec![[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]],
+            Mode::Once,
+        )];
+        // three.js's own numbers for these keys: 1.2109375 eased, 2.5 straight.
+        let eased = wanted_with_interpolation(&tracks, 0.25, Interpolation::Smooth);
+        let straight = wanted_with_interpolation(&tracks, 0.25, Interpolation::Linear);
+        assert!(
+            (eased["cube:X"] - 1.210_937_5).abs() < 1e-6,
+            "the helper read {} where the spline says 1.2109375",
+            eased["cube:X"]
+        );
+        assert!(
+            (straight["cube:X"] - 2.5).abs() < 1e-6,
+            "the linear reading is 2.5, not {}",
+            straight["cube:X"]
+        );
+        assert!(
+            (eased["cube:X"] - straight["cube:X"]).abs() > 1.0,
+            "the two curves have to disagree here, or the helper cannot tell them apart"
+        );
+        // And the plain helper stays linear, which is what its callers expect.
+        let plain = wanted_at(&tracks, 0.25);
+        assert_eq!(plain["cube:X"], straight["cube:X"]);
     }
 
     #[test]

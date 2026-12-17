@@ -6,8 +6,8 @@
 # round — three.js's `_setEndings(true, false, …)`).
 #
 # At 0.25 s — one eighth of the 2 s span — the straight line from -2.5 to 2.5
-# stands at -1.875; the spline is still near -1.371, because its first-round
-# start tangent is flat. Measured on this scene: the cube spans x 45..175 (pixel
+# stands at -1.875; the spline is still near -2.319 (three@0.185.1: -2.3193359),
+# because its first-round start tangent is flat. Measured on this scene: the cube spans x 45..175 (pixel
 # centroid 110.95), where the same keys read linearly span x 88..210 (centroid
 # 150.25) — 39 px apart either way the centre is taken, which is what makes the
 # two assertions below discriminate: the first fails for a linear reading, the
