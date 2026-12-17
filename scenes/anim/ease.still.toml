@@ -1,16 +1,16 @@
 # What the rendered `ease.toml` must contain — where a SMOOTH curve puts the cube.
 #
-# The keys are the same three as `sway.toml` next door, over the same span, and
-# `sway.toml` draws them as straight lines. This scene asks for
+# The track repeats the two keys `[[0, -2.5], [2, 2.5]]` and asks for
 # `interpolation = "smooth"`, which is three.js's `InterpolateSmooth`: a cubic
-# spline whose end tangents are flat because the track loops.
+# spline that leaves its first key with a **flat** tangent (a repeat's first
+# round — three.js's `_setEndings(true, false, …)`).
 #
-# At a quarter of the way along the first segment the straight line is at a
-# quarter of the way; the spline is NOT — it leaves the first key more slowly.
-# Measured on this scene: the cube spans x 171..277 at 0.25 s (centre 225),
-# where the same keys read linearly span x 198..299 (centre 250). The two
-# assertions below are therefore about the curve and not about the scene: each
-# one of them fails for the linear reading of the same document.
+# At a quarter of a second the straight line from -2.5 to 2.5 is exactly a
+# quarter of the way along; the spline is not. Measured on this scene: the cube
+# spans x 45..175 (centre 111), where the same keys read linearly span
+# x 88..210 (centre 150) — 39 px apart, which is what makes the two assertions
+# below discriminate: the first fails for a linear reading, the second fails for
+# an eased one.
 at = 0.25
 
 size = [640, 400]
@@ -20,22 +20,23 @@ name = "background"
 at = [4, 4]
 color = "#0b1020"
 
-# Left of where the straight line would already have taken it: only the
-# eased curve is still here at a quarter of the way.
+# Left of where the straight line would already have taken it (its left edge is
+# at 88): only the eased curve is still here at a quarter of a second.
 [[samples]]
 name = "the cube, held back by the spline"
-at = [185, 200]
+at = [64, 200]
 color = "#3fb950"
 
-# And where the straight line WOULD be by now: the eased cube has not got
-# that far. This is the assertion a `linear` track cannot pass.
+# Right of where the eased cube stops (its right edge is at 175), and inside
+# where the straight line reaches: an eased track leaves this empty, a linear
+# one paints it.
 [[samples]]
 name = "where a straight line would already be, now empty"
-at = [290, 200]
+at = [195, 200]
 color = "#0b1020"
 
 [[counts]]
 name = "the cube, on the eased curve"
 color = "#3fb950"
 at_least = 6000
-at_most = 13000
+at_most = 16000

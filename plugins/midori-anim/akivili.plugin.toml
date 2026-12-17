@@ -5,7 +5,7 @@ schema = 1
 id = "midori-anim"
 version = "0.1.0"
 provider = "official"
-description = "Keyframed position, rotation, and scale, driven by scene seconds or frame numbers."
+description = "Keyframed position, rotation, and scale — linear, smooth or discrete — driven by scene seconds or frame numbers."
 form = "scene.native"
 
 [title_i18n]
@@ -22,7 +22,7 @@ form = "scene.native"
 
 [[scene.kinds]]
 kind = "anim.track"
-summary = "Keyframes on one transform axis, using scene seconds or rendered frame numbers."
+summary = "Keyframes on one transform axis, linear, smooth or discrete, using scene seconds or rendered frame numbers."
 
 [[scene.kinds]]
 kind = "anim.fsm"

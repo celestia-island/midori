@@ -207,10 +207,11 @@ def lanes() -> list[Lane]:
         "scenes/gltf/second.toml",
         "scenes/anim/sway.toml",
         "scenes/anim/gait.toml",
-        # The eased cube: the same three keys as sway, read with
-        # `interpolation = "smooth"` — three.js's cubic spline. Its own still
-        # pins where the curve is at a quarter of the way, which is not where
-        # the straight line is.
+        # The eased cube: a two-key repeat read with `interpolation = "smooth"`
+        # — three.js's cubic spline, which leaves its first key with a flat
+        # tangent. Its own still pins where the curve is at a quarter of the
+        # way (centre 111), which is not where the straight line is (centre
+        # 150).
         "scenes/anim/ease.toml",
         "scenes/particles/dense.toml",
         "scenes/physics/balls.toml",

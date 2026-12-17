@@ -1,11 +1,13 @@
-# A scene that eases, and the scene that proves it eases.
+# A scene that eases, beside the scene that proves the difference is visible.
 #
-# `sway.toml` next door moves a cube between two places along a straight line.
-# This one moves a cube through exactly the same three keys with
-# `interpolation = "smooth"` — three.js's `InterpolateSmooth` — so at a quarter
-# of the way the cube is NOT a quarter of the way along. A still of this scene
-# and the still of `sway.toml` differ in one assertion each: where the cube is
-# at 0.25 s. That is what makes this a capability and not a setting.
+# `sway.toml` next door moves a cube between two places along a straight line,
+# through keys at 0, 2 and 4 seconds. This one reads a two-key repeat —
+# `[[0, -2.5], [2, 2.5]]` — with `interpolation = "smooth"`: three.js's
+# `InterpolateSmooth`, whose repeat starts with a flat tangent
+# (`_setEndings(true, false, …)` on the first round). `ease.still.toml` pins
+# where a quarter of a second puts the cube, and its assertion fails for the
+# linear reading of this very document — a quarter of a way is where a spline
+# is furthest from a straight line.
 schema = 1
 id = "ease"
 
@@ -25,17 +27,17 @@ look_at = [0.0, 0.0, 0.0]
 id = "glider"
 kind = "model.gltf"
 [nodes.transform]
-x = -1.5
+x = -2.5
 [nodes.config]
 asset = "cube.glb"
 color = "#3fb950"
 
 [[nodes]]
-id = "ease"
+id = "easing"
 kind = "anim.track"
 [nodes.config]
 target = "glider"
 axis = "x"
-keys = [[0.0, -1.5], [1.0, 1.5], [2.0, -1.5]]
+keys = [[0.0, -2.5], [2.0, 2.5]]
 interpolation = "smooth"
 mode = "loop"

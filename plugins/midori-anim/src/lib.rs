@@ -27,9 +27,10 @@
 //! a curve through the keyframes `(time, value)`. The document
 //! chooses scene seconds or frame numbers as that time, and how the curve reads
 //! between two keys: `linear` (the default), `smooth` (three.js's
-//! `InterpolateSmooth` cubic spline, ending rules and all) or `discrete` (a step
-//! function). That is the smallest thing that is honestly "animation": it has a
-//! curve, a clock and a loop, and each of those can be measured.
+//! `InterpolateSmooth` cubic spline, ending rules and all — including the
+//! first-round one a repeat has) or `discrete` (a step function). That is the
+//! smallest thing that is honestly "animation": it has a curve, a clock and a
+//! loop, and each of those can be measured.
 //!
 //! On top of that curve sit the other two halves of M1's "curves + blending +
 //! fsm": a track may name a **`weight`** and a **`state`**, several tracks may
@@ -149,6 +150,11 @@ pub enum Interpolation {
     Linear,
     /// A cubic spline through the keys, with each key's tangent taken from the
     /// linear slope between its neighbours — three.js's `CubicInterpolant`.
+    ///
+    /// The ends follow three.js's `_setEndings` rule, including its first-round
+    /// exception for [`Mode::Loop`]: a repeat starts with a flat start tangent
+    /// and a wrapped end, and wraps at both ends only from the second round on
+    /// (`Mode::endings` is the table).
     Smooth,
     /// Holds the previous key's value until the next one begins — a step
     /// function, three.js's `DiscreteInterpolant`.
@@ -170,10 +176,24 @@ pub enum Mode {
 
 /// How the spline behaves at the two ends of a track.
 ///
-/// three.js picks these from the action's loop mode (`AnimationAction`'s
-/// `_setEndings`): a looping action wraps round, a one-shot or a ping-pong one
-/// holds its slope. The mapping is the same here because the loop mode is the
-/// same idea in both engines — not because it is convenient.
+/// three.js picks these from the action's loop mode and its **round**
+/// (`AnimationAction`'s `_setEndings`):
+///
+/// | mode | round | start | end |
+/// |---|---|---|---|
+/// | `once` | the only one | ZeroSlope | ZeroSlope |
+/// | `loop` | the first | ZeroSlope | WrapAround |
+/// | `loop` | every later one | WrapAround | WrapAround |
+/// | `ping-pong` | every one | ZeroSlope | ZeroSlope |
+///
+/// The first round of a repeat is the row that is easy to get wrong: the
+/// library calls `_setEndings(true, repetitions === 0, …)` when the action
+/// starts, and `repetitions` is `Infinity` for a repeat — so the start is
+/// `ZeroSlopeEnding` (because `zeroSlopeAtStart` defaults to true) while the
+/// end is already `WrapAroundEnding`; only when the clock wraps does
+/// `_setEndings(false, false, …)` make both ends wrap. A scene whose keys are
+/// symmetric cannot see the difference, which is exactly why it is written down
+/// here and pinned by an asymmetric test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ending {
     /// three.js's `ZeroSlopeEnding`: the end tangent is flat.
@@ -183,14 +203,19 @@ enum Ending {
 }
 
 impl Mode {
-    /// The ending pair three.js gives a track in this loop mode.
-    fn endings(self) -> (Ending, Ending) {
+    /// The ending pair three.js gives a track in this loop mode and round.
+    ///
+    /// `first_round` is false once the clock has passed the last key on a
+    /// [`Mode::Loop`] track; every other mode ends the same way on every round.
+    fn endings(self, first_round: bool) -> (Ending, Ending) {
         match self {
             // LoopOnce: `_setEndings(true, true, false)` with the default
             // `zeroSlopeAtStart`/`zeroSlopeAtEnd` both true.
             Mode::Once => (Ending::ZeroSlope, Ending::ZeroSlope),
-            // LoopRepeat (never reaching its last round): `_setEndings(false,
-            // false, …)`, which is WrapAroundEnding at both ends.
+            // LoopRepeat: the first round starts flat and ends wrapping
+            // (`_setEndings(true, false, false)`); every later round wraps at
+            // both ends (`_setEndings(false, false, false)`).
+            Mode::Loop if first_round => (Ending::ZeroSlope, Ending::WrapAround),
             Mode::Loop => (Ending::WrapAround, Ending::WrapAround),
             // LoopPingPong: `_setEndings(…, pingPong = true)` — zero slope,
             // because the curve is meant to turn round at each end.
@@ -330,11 +355,13 @@ pub fn at_time(keys: &[[f64; 2]], mode: Mode, t: f64) -> f64 {
 ///
 /// [`Interpolation::Smooth`] is three.js's `CubicInterpolant`, term for term:
 /// the same Hermite weights, the same neighbour tangents taken from the linear
-/// slope over each neighbour's interval, and the same ending rules chosen from
-/// the loop mode ([`Mode::endings`]). That matters because a scene written
-/// against three.js's `InterpolateSmooth` has to draw the same picture here,
-/// and the numbers in this module's tests are that library's own output rather
-/// than this implementation's expectations.
+/// slope over each neighbour's interval, and the same ending rules — chosen,
+/// as the library chooses them, from the loop mode **and the round** (a repeat
+/// starts flat and wraps only from its second round on; the table is on
+/// `Mode::endings`). That matters because a scene written against three.js's
+/// `InterpolateSmooth` has to draw the same picture here, and the numbers in
+/// this module's tests are that library's own output rather than this
+/// implementation's expectations.
 pub fn at_time_with(keys: &[[f64; 2]], mode: Mode, interpolation: Interpolation, t: f64) -> f64 {
     match keys {
         [] => 0.0,
@@ -347,6 +374,15 @@ pub fn at_time_with(keys: &[[f64; 2]], mode: Mode, interpolation: Interpolation,
             if t < first {
                 return keys[0][1];
             }
+            // Which round of a repeat the clock is in: the first one starts flat
+            // at its beginning (three.js's `_setEndings(true, false, …)`) and
+            // every later one wraps at both ends. Derived from the clock alone —
+            // no state — because a still at `--at N` has to give the same
+            // picture however many frames the renderer took to get there.
+            let first_round = match mode {
+                Mode::Loop => t < last,
+                _ => true,
+            };
             let when = if t >= last {
                 match mode {
                     Mode::Once => return keys[keys.len() - 1][1],
@@ -396,13 +432,18 @@ pub fn at_time_with(keys: &[[f64; 2]], mode: Mode, interpolation: Interpolation,
             }
             match interpolation {
                 // three.js's DiscreteInterpolant: the value of the key that
-                // preceded the interval, held until the next one begins.
+                // preceded the interval, held until the next one begins. At
+                // the track's own end that key IS the last one — the seam
+                // belongs to the cycle that just finished (see the loop wrap
+                // above), and a step function that fell back one key there
+                // would show a one-frame platform nobody asked for.
+                Interpolation::Discrete if when >= last => to[1],
                 Interpolation::Discrete => from[1],
                 Interpolation::Linear => {
                     let along = (when - from[0]) / length;
                     from[1] + (to[1] - from[1]) * along
                 }
-                Interpolation::Smooth => smooth_at(keys, mode, low, high, when),
+                Interpolation::Smooth => smooth_at(keys, mode, first_round, low, high, when),
             }
         }
     }
@@ -416,11 +457,24 @@ pub fn at_time_with(keys: &[[f64; 2]], mode: Mode, interpolation: Interpolation,
 /// instant, so the neighbour's interval has length zero) has no slope to take a
 /// tangent from: its weight is zero and it contributes nothing, which is what
 /// keeps a document that repeats a timestamp from filling the scene with NaN.
-fn smooth_at(keys: &[[f64; 2]], mode: Mode, low: usize, high: usize, when: f64) -> f64 {
-    let (ending_start, ending_end) = mode.endings();
+fn smooth_at(
+    keys: &[[f64; 2]],
+    mode: Mode,
+    first_round: bool,
+    low: usize,
+    high: usize,
+    when: f64,
+) -> f64 {
+    let (ending_start, ending_end) = mode.endings(first_round);
     let t0 = keys[low][0];
     let t1 = keys[high][0];
+    // A pair of keys at the very top of the f64 range makes `t1 - t0` itself
+    // infinite, and every weight below would then be a division by it. The
+    // curve has no slope to speak of at that scale; zero is the honest answer
+    // and it keeps the picture finite, which three.js's own division does not
+    // (measured: NaN for the whole track).
     let half_dt = (t1 - t0) * 0.5;
+    let half_dt = if half_dt.is_finite() { half_dt } else { 0.0 };
     // A neighbour's tangent is the linear slope over its own interval, halved
     // into the current interval's half-width — `halfDt / (t0 - tPrev)` in the
     // library. A zero-length neighbour interval has no slope and gets no vote.
@@ -1004,6 +1058,20 @@ pub fn wanted_at(
     tracks: &[(String, Axis, Vec<[f64; 2]>, Mode)],
     seconds: f64,
 ) -> BTreeMap<String, f64> {
+    wanted_with_interpolation(tracks, seconds, Interpolation::Linear)
+}
+
+/// [`wanted_at`] with the curve a track actually asks for.
+///
+/// The plain helper reads every track linearly because that was the only curve
+/// when it was written; a caller that asks about a smooth or discrete track has
+/// to say so here, or it is measuring a different track from the one the
+/// document describes.
+pub fn wanted_with_interpolation(
+    tracks: &[(String, Axis, Vec<[f64; 2]>, Mode)],
+    seconds: f64,
+    interpolation: Interpolation,
+) -> BTreeMap<String, f64> {
     // Gathered per (target, axis) and blended, because two tracks on one axis
     // are a mean and not a race. A helper that answered "the last one wins"
     // would be a second model of the system, and a wrong one.
@@ -1012,7 +1080,7 @@ pub fn wanted_at(
         gathered
             .entry(format!("{target}:{axis:?}"))
             .or_default()
-            .push((at_time(keys, *mode, seconds), 1.0));
+            .push((at_time_with(keys, *mode, interpolation, seconds), 1.0));
     }
     gathered
         .into_iter()
@@ -1347,57 +1415,92 @@ mod tests {
     }
 
     #[test]
-    fn a_looping_smooth_track_wraps_like_a_repeat_and_folds_like_a_ping_pong() {
-        // three.js chooses the spline's endings from the action's loop mode
-        // (`AnimationAction::_setEndings`): a repeating action never hits an
-        // end (WrapAroundEnding), a ping-pong one turns round at both
-        // (ZeroSlopeEnding). Both columns below are the library's output
-        // through `AnimationMixer`, one `mixer.update` per sample.
-        let keys = [[0.0, -1.5], [1.0, 1.5], [2.0, -1.5]];
-        for (t, wrap, fold) in [
-            (0.125, -1.371_093_8, -1.371_093_8),
-            (0.25, -1.031_25, -1.031_25),
-            (0.5, 0.0, 0.0),
-            (0.75, 1.031_25, 1.031_25),
-            (1.0, 1.5, 1.5),
-            (1.25, 1.031_25, 1.101_562_5),
-            (1.5, 0.0, 0.187_5),
-            (1.75, -1.031_25, -0.820_312_5),
-            (2.0, -1.5, -1.5),
+    fn a_looping_smooth_track_starts_flat_and_wraps_from_the_second_round() {
+        // three.js chooses the spline's endings from the action's loop mode **and
+        // its round** (`AnimationAction::_setEndings`): a repeat's first round
+        // starts with ZeroSlopeEnding (`_setEndings(true, repetitions === 0,
+        // …)`, and `repetitions` is Infinity — `zeroSlopeAtStart` defaults to
+        // true) while its end already wraps; only once the clock passes the last
+        // key does `_setEndings(false, false, …)` make both ends wrap. A
+        // ping-pong turns round at both ends on every round.
+        //
+        // The keys are ASYMMETRIC on purpose. With the symmetric pair this test
+        // used to carry, ZeroSlope-first and WrapAround-first give the same
+        // numbers and the difference is invisible — which is how the first-round
+        // rule went missing in the first place (two independent review lanes
+        // measured it: 133 of 200 random points differed by up to 2.18 units).
+        //
+        // Every number is three@0.185.1's own: the first-round column through
+        // `CubicInterpolant` with `{ZeroSlope, WrapAround}`, the steady column
+        // through a real `AnimationMixer` past one span, and the ping-pong column
+        // through the mixer too.
+        let keys = [[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]];
+        for (t, first) in [
+            (0.25, 1.210_937_5),
+            (0.5, 4.062_5),
+            (0.75, 7.382_812_5),
+            (1.0, 10.0),
+            (2.0, 17.5),
+            (2.5, 19.843_75),
         ] {
-            let looping = at_time_with(&keys, Mode::Loop, Interpolation::Smooth, t);
-            let pong = at_time_with(&keys, Mode::PingPong, Interpolation::Smooth, t);
+            let got = at_time_with(&keys, Mode::Loop, Interpolation::Smooth, t);
             assert!(
-                (looping - wrap).abs() < 1e-6,
-                "loop at {t} s: midori {looping}, three.js {wrap}"
-            );
-            assert!(
-                (pong - fold).abs() < 1e-6,
-                "ping-pong at {t} s: midori {pong}, three.js {fold}"
+                (got - first).abs() < 1e-6,
+                "first round at {t} s: midori {got}, three.js {first}"
             );
         }
-        // The two modes disagree at the seams; that is the whole point of
-        // picking the endings from the mode rather than from a constant.
+        // The second round and everything after it: the clock is past the last
+        // key, so both ends wrap — three.js's `_setEndings(false, false, …)`.
+        for (t, steady) in [(3.25, 1.562_5), (3.5, 4.375), (4.5, 13.906_25), (5.0, 17.5)] {
+            let got = at_time_with(&keys, Mode::Loop, Interpolation::Smooth, t);
+            assert!(
+                (got - steady).abs() < 1e-6,
+                "steady round at {t} s: midori {got}, three.js {steady}"
+            );
+        }
+        // And the first round really does differ from the steady one — the
+        // assertion that makes the rule visible.
         assert!(
-            (at_time_with(&keys, Mode::Loop, Interpolation::Smooth, 1.5)
-                - at_time_with(&keys, Mode::PingPong, Interpolation::Smooth, 1.5))
+            (at_time_with(&keys, Mode::Loop, Interpolation::Smooth, 0.25)
+                - at_time_with(&keys, Mode::Loop, Interpolation::Smooth, 3.25))
             .abs()
-                > 0.1
+                > 0.1,
+            "the first round starts flat, the steady one wraps; they must not agree"
         );
+        // A ping-pong turns round at both ends every round (three.js's
+        // `_setEndings(…, pingPong = true)`), so its own numbers never move.
+        for (t, fold) in [
+            (0.25, 1.210_937_5),
+            (1.5, 13.437_5),
+            (2.0, 16.25),
+            (3.5, 18.437_5),
+        ] {
+            let got = at_time_with(&keys, Mode::PingPong, Interpolation::Smooth, t);
+            assert!(
+                (got - fold).abs() < 1e-6,
+                "ping-pong at {t} s: midori {got}, three.js {fold}"
+            );
+        }
     }
 
     #[test]
-    fn a_smooth_track_across_a_seam_borrows_the_other_end_like_threejs_does() {
-        // WrapAroundEnding for a two-key loop: `tPrev = t0 + pp[len-2] -
-        // pp[len-1]`, i.e. one full span before the first key. Reference values
-        // from three@0.185.1's `CubicInterpolant` with both endings WrapAround.
+    fn a_steady_round_borrows_the_other_end_like_threejs_does() {
+        // WrapAroundEnding, which is what a two-key loop uses from its second
+        // round: `tPrev = t0 + pp[len-2] - pp[len-1]`, one full span before the
+        // first key, and `tNext = t1 + pp[1] - pp[0]`, one span after the last.
+        // Reference values from three@0.185.1's `CubicInterpolant` with both
+        // endings WrapAround, at a clock past one span (steady round).
+        //
+        // The first round of the same keys starts flat (`{ZeroSlope,
+        // WrapAround}`) and reads 0.3613281 at 0.25 s — pinned in
+        // `a_looping_smooth_track_starts_flat_and_wraps_from_the_second_round`.
         let keys = [[0.0, 0.0], [2.0, 10.0]];
         for (t, expected) in [
-            (0.25, 0.839_843_8),
-            (0.5, 2.031_25),
-            (1.0, 5.0),
-            (1.5, 7.968_75),
-            (1.75, 9.160_156_3),
+            (2.25, 0.839_843_8),
+            (2.5, 2.031_25),
+            (3.0, 5.0),
+            (3.5, 7.968_75),
+            (3.75, 9.160_156_3),
         ] {
             let got = at_time_with(&keys, Mode::Loop, Interpolation::Smooth, t);
             assert!(
@@ -1425,6 +1528,43 @@ mod tests {
                 expected,
                 "at {t} s"
             );
+        }
+        // A looping step function holds the LAST key at the seam, not the one
+        // before it: the seam belongs to the cycle that just finished, which is
+        // what `linear` and `smooth` show there too. Without this the seam is a
+        // one-frame platform at the second-to-last value.
+        assert_eq!(
+            at_time_with(&keys, Mode::Loop, Interpolation::Discrete, 3.0),
+            20.0,
+            "at exactly one span the step function shows the last key"
+        );
+        assert_eq!(
+            at_time_with(&keys, Mode::Loop, Interpolation::Discrete, 3.001),
+            0.0,
+            "just past the seam it is back to the step after the first key"
+        );
+    }
+
+    #[test]
+    fn a_track_at_the_top_of_the_number_range_still_answers_a_finite_value() {
+        // Keys whose span overflows f64 (t1 - t0 = inf) would make every Hermite
+        // weight a division by infinity. three.js's own CubicInterpolant returns
+        // NaN for the whole track there (measured); the answer here is a finite
+        // number, because a picture that silently becomes empty is worse than a
+        // curve with no measurable slope.
+        // Three keys, because the guard only matters where an interval's own
+        // half-width overflows while a NEIGHBOUR's gap is still finite: that is
+        // the shape where an infinite weight would meet a finite value and the
+        // product turns into NaN.
+        let keys = [[-1e308, 0.0], [1e308, 1.0], [1.7e308, 2.0]];
+        for t in [0.0, 1e-9, 0.5, 1e307] {
+            for mode in [Mode::Once, Mode::Loop, Mode::PingPong] {
+                let value = at_time_with(&keys, mode, Interpolation::Smooth, t);
+                assert!(
+                    value.is_finite(),
+                    "{mode:?} at {t} gave {value}: the weights have to survive a span that overflows"
+                );
+            }
         }
     }
 
