@@ -1722,6 +1722,65 @@ mod tests {
     }
 
     #[test]
+    fn the_document_selects_the_interpolation_and_the_tick_reads_it() {
+        // Two wires carry the field and neither is visible from `at_time_with`:
+        // the document's value has to reach the `Track` component at mount, and
+        // the tick system has to hand it on instead of assuming Linear. Both
+        // were mutated back to `Interpolation::Linear` and **every other test
+        // stayed green** — the suite exercised the curve, never the wiring. So
+        // this test names both ends: the component the mount built, and the
+        // transform the tick wrote.
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n[[nodes]]\nid = \"ease\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\naxis = \"x\"\ninterpolation = \"smooth\"\nkeys = [[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]]\n",
+        );
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        // The mount end: the document said smooth and the component says so.
+        let track = world.get::<Track>(mount.nodes["ease"]).unwrap();
+        assert_eq!(
+            track.interpolation,
+            Interpolation::Smooth,
+            "the document's `interpolation` has to reach the Track component"
+        );
+        // The tick end: the system writes what the smooth curve says, which at
+        // 0.25 s is 1.2109375 (three.js's own number) and NOT the linear 2.5.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.25))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let cube = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                SceneNodeRef {
+                    id: "cube".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        app.world_mut().spawn(Track {
+            target: "cube".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::X,
+            interpolation: track.interpolation,
+            keys: track.keys.clone(),
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let written = app.world().get::<Transform>(cube).unwrap().translation.x;
+        assert!(
+            (written - 1.210_937_5).abs() < 1e-6,
+            "the tick wrote {written} at 0.25 s: the smooth curve says 1.2109375 and \
+             the linear one says 2.5, so a tick that ignored the field lands on the \
+             latter"
+        );
+    }
+
+    #[test]
     fn the_document_selects_transform_property_and_frame_clock() {
         let text = scene(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n[[nodes]]\nid = \"turn\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\nproperty = \"rotation\"\nclock = \"frame\"\naxis = \"y\"\nkeys = [[0.0, 0.0], [120.0, 1.2]]\n\n[[nodes]]\nid = \"move\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\nkeys = [[0.0, 0.0]]\n",
