@@ -5,12 +5,13 @@
 # spline that leaves its first key with a **flat** tangent (a repeat's first
 # round — three.js's `_setEndings(true, false, …)`).
 #
-# At a quarter of a second the straight line from -2.5 to 2.5 is exactly a
-# quarter of the way along; the spline is not. Measured on this scene: the cube
-# spans x 45..175 (centre 111), where the same keys read linearly span
-# x 88..210 (centre 150) — 39 px apart, which is what makes the two assertions
-# below discriminate: the first fails for a linear reading, the second fails for
-# an eased one.
+# At 0.25 s — one eighth of the 2 s span — the straight line from -2.5 to 2.5
+# stands at -1.875; the spline is still near -1.371, because its first-round
+# start tangent is flat. Measured on this scene: the cube spans x 45..175 (pixel
+# centroid 110.95), where the same keys read linearly span x 88..210 (centroid
+# 150.25) — 39 px apart either way the centre is taken, which is what makes the
+# two assertions below discriminate: the first fails for a linear reading, the
+# second fails for an eased one.
 at = 0.25
 
 size = [640, 400]

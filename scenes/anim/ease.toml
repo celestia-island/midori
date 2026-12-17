@@ -5,9 +5,8 @@
 # `[[0, -2.5], [2, 2.5]]` — with `interpolation = "smooth"`: three.js's
 # `InterpolateSmooth`, whose repeat starts with a flat tangent
 # (`_setEndings(true, false, …)` on the first round). `ease.still.toml` pins
-# where a quarter of a second puts the cube, and its assertion fails for the
-# linear reading of this very document — a quarter of a way is where a spline
-# is furthest from a straight line.
+# where 0.25 s of its 2 s span puts the cube (one eighth of the way), and its
+# assertions fail for the linear reading of this very document.
 schema = 1
 id = "ease"
 
