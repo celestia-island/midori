@@ -186,6 +186,9 @@ pub enum Mode {
 /// | `loop` | every later one | WrapAround | WrapAround |
 /// | `ping-pong` | every one | ZeroSlope | ZeroSlope |
 ///
+/// The table covers forward playback (this repository has no reverse play) and
+/// no finite `repetitions` (the document has no such field).
+///
 /// The first round of a repeat is the row that is easy to get wrong: the
 /// library calls `_setEndings(true, repetitions === 0, …)` when the action
 /// starts, and `repetitions` is `Infinity` for a repeat — so the start is
@@ -358,10 +361,27 @@ pub fn at_time(keys: &[[f64; 2]], mode: Mode, t: f64) -> f64 {
 /// slope over each neighbour's interval, and the same ending rules — chosen,
 /// as the library chooses them, from the loop mode **and the round** (a repeat
 /// starts flat and wraps only from its second round on; the table is on
-/// `Mode::endings`). That matters because a scene written against three.js's
-/// `InterpolateSmooth` has to draw the same picture here, and the numbers in
-/// this module's tests are that library's own output rather than this
-/// implementation's expectations.
+/// `Mode::endings`). The numbers in this module's tests are that library's own
+/// output rather than this implementation's expectations.
+///
+/// Two places where this deliberately does NOT copy three.js's *player*:
+///
+/// - **A single-interval repeat.** `CubicInterpolant` recomputes its end
+///   weights only when the interval changes, and a two-key track has one
+///   interval for the whole run — so three.js's mixer keeps the first round's
+///   `{ZeroSlope, WrapAround}` weights for ever and a `_setEndings(false, false,
+///   …)` at the wrap never reaches the picture (measured: a two-key repeat
+///   reads 0.361328125 at 2.25 s where its own settings say 0.83984375). The
+///   answer here is what the settings say, because a decision that reads only
+///   the clock is the one a still can reproduce; the quirk is three.js caching
+///   an answer it already knows is stale.
+/// - **The instant exactly on the last key.** This reads the last key's value
+///   (the seam belongs to the cycle that just finished, which is this
+///   repository's rule for every curve); three.js's mixer has already wrapped
+///   and reads the first one. One instant per cycle.
+///
+/// Neither changes a frame of a first-round picture, which is what the still
+/// lanes pin.
 pub fn at_time_with(keys: &[[f64; 2]], mode: Mode, interpolation: Interpolation, t: f64) -> f64 {
     match keys {
         [] => 0.0,
@@ -443,6 +463,11 @@ pub fn at_time_with(keys: &[[f64; 2]], mode: Mode, interpolation: Interpolation,
                 // belongs to the cycle that just finished (see the loop wrap
                 // above), and a step function that fell back one key there
                 // would show a one-frame platform nobody asked for.
+                // A non-finite sample time (`at_time_with` is a public function
+                // and its caller may hand one in) is not a position: every other
+                // curve carries the NaN through, and this arm does too instead
+                // of silently answering with the previous key.
+                Interpolation::Discrete if when.is_nan() => f64::NAN,
                 Interpolation::Discrete if when >= last => to[1],
                 Interpolation::Discrete => from[1],
                 Interpolation::Linear => {
@@ -475,10 +500,11 @@ fn smooth_at(
     let t0 = keys[low][0];
     let t1 = keys[high][0];
     // A pair of keys at the very top of the f64 range makes `t1 - t0` itself
-    // infinite, and every weight below would then be a division by it. The
-    // curve has no slope to speak of at that scale; zero is the honest answer
-    // and it keeps the picture finite, which three.js's own division does not
-    // (measured: NaN for the whole track).
+    // infinite, and every weight below would then be a division by it. There
+    // is no slope to speak of at that scale, so the tangent is taken flat (an
+    // end weight of zero) and the value still comes from the two keys through
+    // `s_from` / `s_to` — the curve stays finite, which three.js's own division
+    // does not (measured: NaN for the whole track).
     let half_dt = (t1 - t0) * 0.5;
     let half_dt = if half_dt.is_finite() { half_dt } else { 0.0 };
     // A neighbour's tangent is the linear slope over its own interval, halved
@@ -1490,12 +1516,17 @@ mod tests {
     }
 
     #[test]
-    fn a_steady_round_borrows_the_other_end_like_threejs_does() {
-        // WrapAroundEnding, which is what a two-key loop uses from its second
-        // round: `tPrev = t0 + pp[len-2] - pp[len-1]`, one full span before the
-        // first key, and `tNext = t1 + pp[1] - pp[0]`, one span after the last.
-        // Reference values from three@0.185.1's `CubicInterpolant` with both
-        // endings WrapAround, at a clock past one span (steady round).
+    fn a_steady_round_borrows_the_other_end() {
+        // WrapAroundEnding at both ends: `tPrev = t0 + pp[len-2] - pp[len-1]`,
+        // one full span before the first key, and `tNext = t1 + pp[1] - pp[0]`,
+        // one span after the last. Reference values from three@0.185.1's
+        // `CubicInterpolant` asked directly with `{WrapAround, WrapAround}`.
+        //
+        // NOT through three.js's `AnimationMixer`: a two-key track has one
+        // interval, so the mixer's `CubicInterpolant` keeps the first round's
+        // weights for ever and never reaches this pair (measured 0.361328125
+        // here where the settings say 0.83984375). These are the settings'
+        // values, which is what `at_time_with` documents it returns.
         //
         // The first round of the same keys starts flat (`{ZeroSlope,
         // WrapAround}`) and reads 0.3613281 at 0.25 s — pinned in
@@ -2148,6 +2179,27 @@ mod tests {
         // And the plain helper stays linear, which is what its callers expect.
         let plain = wanted_at(&tracks, 0.25);
         assert_eq!(plain["cube:X"], straight["cube:X"]);
+    }
+
+    #[test]
+    fn a_non_finite_clock_is_not_a_position() {
+        // `at_time_with` is a public function; a caller can hand in a NaN (an
+        // `f64::NAN` scene clock, a division of its own). Every curve carries it
+        // through except the step function, which without its own arm compared
+        // NaN against the last key (always false) and answered with the
+        // previous key — a value where there is no answer at all.
+        let keys = [[0.0, 0.0], [1.0, 10.0]];
+        for interpolation in [
+            Interpolation::Linear,
+            Interpolation::Smooth,
+            Interpolation::Discrete,
+        ] {
+            let value = at_time_with(&keys, Mode::Loop, interpolation, f64::NAN);
+            assert!(
+                value.is_nan(),
+                "{interpolation:?} answered {value} for a NaN clock; it has to say NaN"
+            );
+        }
     }
 
     #[test]

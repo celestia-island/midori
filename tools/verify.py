@@ -209,9 +209,9 @@ def lanes() -> list[Lane]:
         "scenes/anim/gait.toml",
         # The eased cube: a two-key repeat read with `interpolation = "smooth"`
         # — three.js's cubic spline, which leaves its first key with a flat
-        # tangent. Its own still pins where the curve is at a quarter of the
-        # way (centre 111), which is not where the straight line is (centre
-        # 150).
+        # tangent. Its own still pins where the curve is at 0.25 s of a 2 s
+        # span (one eighth of the way; pixel centroid 110.95), which is not
+        # where the straight line is (centroid 150.25).
         "scenes/anim/ease.toml",
         "scenes/particles/dense.toml",
         "scenes/physics/balls.toml",
