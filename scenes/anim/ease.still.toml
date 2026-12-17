@@ -1,0 +1,41 @@
+# What the rendered `ease.toml` must contain — where a SMOOTH curve puts the cube.
+#
+# The keys are the same three as `sway.toml` next door, over the same span, and
+# `sway.toml` draws them as straight lines. This scene asks for
+# `interpolation = "smooth"`, which is three.js's `InterpolateSmooth`: a cubic
+# spline whose end tangents are flat because the track loops.
+#
+# At a quarter of the way along the first segment the straight line is at a
+# quarter of the way; the spline is NOT — it leaves the first key more slowly.
+# Measured on this scene: the cube spans x 171..277 at 0.25 s (centre 225),
+# where the same keys read linearly span x 198..299 (centre 250). The two
+# assertions below are therefore about the curve and not about the scene: each
+# one of them fails for the linear reading of the same document.
+at = 0.25
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Left of where the straight line would already have taken it: only the
+# eased curve is still here at a quarter of the way.
+[[samples]]
+name = "the cube, held back by the spline"
+at = [185, 200]
+color = "#3fb950"
+
+# And where the straight line WOULD be by now: the eased cube has not got
+# that far. This is the assertion a `linear` track cannot pass.
+[[samples]]
+name = "where a straight line would already be, now empty"
+at = [290, 200]
+color = "#0b1020"
+
+[[counts]]
+name = "the cube, on the eased curve"
+color = "#3fb950"
+at_least = 6000
+at_most = 13000

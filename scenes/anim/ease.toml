@@ -1,0 +1,41 @@
+# A scene that eases, and the scene that proves it eases.
+#
+# `sway.toml` next door moves a cube between two places along a straight line.
+# This one moves a cube through exactly the same three keys with
+# `interpolation = "smooth"` — three.js's `InterpolateSmooth` — so at a quarter
+# of the way the cube is NOT a quarter of the way along. A still of this scene
+# and the still of `sway.toml` differ in one assertion each: where the cube is
+# at 0.25 s. That is what makes this a capability and not a setting.
+schema = 1
+id = "ease"
+
+[window]
+title = "midori — ease"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "glider"
+kind = "model.gltf"
+[nodes.transform]
+x = -1.5
+[nodes.config]
+asset = "cube.glb"
+color = "#3fb950"
+
+[[nodes]]
+id = "ease"
+kind = "anim.track"
+[nodes.config]
+target = "glider"
+axis = "x"
+keys = [[0.0, -1.5], [1.0, 1.5], [2.0, -1.5]]
+interpolation = "smooth"
+mode = "loop"

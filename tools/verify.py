@@ -207,6 +207,11 @@ def lanes() -> list[Lane]:
         "scenes/gltf/second.toml",
         "scenes/anim/sway.toml",
         "scenes/anim/gait.toml",
+        # The eased cube: the same three keys as sway, read with
+        # `interpolation = "smooth"` — three.js's cubic spline. Its own still
+        # pins where the curve is at a quarter of the way, which is not where
+        # the straight line is.
+        "scenes/anim/ease.toml",
         "scenes/particles/dense.toml",
         "scenes/physics/balls.toml",
         # The chest board's spec: it exists to guard `native`, and a spec nothing
@@ -1690,7 +1695,7 @@ def selftest() -> int:
         "(the cool re-run decides)" in production,
         "the re-run's verdict is marked as the deciding one",
     )
-    expect(len(lanes()) == 154, f"the registry has 154 real lanes, not {len(lanes())}")
+    expect(len(lanes()) == 155, f"the registry has 155 real lanes, not {len(lanes())}")
     expect(any(lane.name == "profile gpu sync" for lane in lanes()), "GPU sync has a real lane")
 
     # Every lane-tool's complaints must reach a FAILURE RETURN, and the check
