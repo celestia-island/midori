@@ -1,0 +1,43 @@
+# What the rendered `ease.toml` must contain — where a SMOOTH curve puts the cube.
+#
+# The track repeats the two keys `[[0, -2.5], [2, 2.5]]` and asks for
+# `interpolation = "smooth"`, which is three.js's `InterpolateSmooth`: a cubic
+# spline that leaves its first key with a **flat** tangent (a repeat's first
+# round — three.js's `_setEndings(true, false, …)`).
+#
+# At 0.25 s — one eighth of the 2 s span — the straight line from -2.5 to 2.5
+# stands at -1.875; the spline is still near -2.319 (three@0.185.1: -2.3193359),
+# because its first-round start tangent is flat. Measured on this scene: the cube spans x 45..175 (pixel
+# centroid 110.95), where the same keys read linearly span x 88..210 (centroid
+# 150.25) — 39 px apart either way the centre is taken, which is what makes the
+# two assertions below discriminate: the first fails for a linear reading, the
+# second fails for an eased one.
+at = 0.25
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Left of where the straight line would already have taken it (its left edge is
+# at 88): only the eased curve is still here at a quarter of a second.
+[[samples]]
+name = "the cube, held back by the spline"
+at = [64, 200]
+color = "#3fb950"
+
+# Right of where the eased cube stops (its right edge is at 175), and inside
+# where the straight line reaches: an eased track leaves this empty, a linear
+# one paints it.
+[[samples]]
+name = "where a straight line would already be, now empty"
+at = [195, 200]
+color = "#0b1020"
+
+[[counts]]
+name = "the cube, on the eased curve"
+color = "#3fb950"
+at_least = 6000
+at_most = 16000

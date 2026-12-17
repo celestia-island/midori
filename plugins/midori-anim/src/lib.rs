@@ -17,16 +17,20 @@
 //! target = "left"          # the node whose position moves
 //! axis = "x"               # which axis of it
 //! keys = [[0.0, -1.5], [2.0, 1.5], [4.0, -1.5]]
+//! interpolation = "smooth" # or "linear" (the default) / "discrete"
 //! mode = "loop"            # or "once" / "ping-pong"
 //! ```
 //!
 //! # What a track is
 //!
 //! A track moves **one axis of one node's position, rotation, or scale**, along
-//! a piecewise-linear curve through the keyframes `(time, value)`. The document
-//! chooses scene seconds or frame numbers as that time. That is the smallest
-//! thing that is honestly "animation": it has a curve, a clock and a loop, and
-//! each of those can be measured.
+//! a curve through the keyframes `(time, value)`. The document
+//! chooses scene seconds or frame numbers as that time, and how the curve reads
+//! between two keys: `linear` (the default), `smooth` (three.js's
+//! `InterpolateSmooth` cubic spline, ending rules and all — including the
+//! first-round one a repeat has) or `discrete` (a step function). That is the
+//! smallest thing that is honestly "animation": it has a curve, a clock and a
+//! loop, and each of those can be measured.
 //!
 //! On top of that curve sit the other two halves of M1's "curves + blending +
 //! fsm": a track may name a **`weight`** and a **`state`**, several tracks may
@@ -130,6 +134,33 @@ pub enum TrackClock {
     Frame,
 }
 
+/// How a track reads between two keys.
+///
+/// The names are three.js's own (`InterpolateLinear` / `InterpolateSmooth` /
+/// `InterpolateDiscrete`), because a scene that says `smooth` has to mean what a
+/// three.js clip means by it or the two engines draw different pictures from the
+/// same document. `bezier` is deliberately absent: three.js's BezierInterpolant
+/// reads per-key in/out tangents that a `[seconds, value]` key cannot carry, so
+/// naming it here would be a promise the document format cannot keep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Interpolation {
+    /// A straight line between the two keys. The original behaviour.
+    #[default]
+    Linear,
+    /// A cubic spline through the keys, with each key's tangent taken from the
+    /// linear slope between its neighbours — three.js's `CubicInterpolant`.
+    ///
+    /// The ends follow three.js's `_setEndings` rule, including its first-round
+    /// exception for [`Mode::Loop`]: a repeat starts with a flat start tangent
+    /// and a wrapped end, and wraps at both ends only from the second round on
+    /// (`Mode::endings` is the table).
+    Smooth,
+    /// Holds the previous key's value until the next one begins — a step
+    /// function, three.js's `DiscreteInterpolant`.
+    Discrete,
+}
+
 /// What a track does when the clock passes its last key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -141,6 +172,59 @@ pub enum Mode {
     Loop,
     /// Runs back to the first key and then forward again.
     PingPong,
+}
+
+/// How the spline behaves at the two ends of a track.
+///
+/// three.js picks these from the action's loop mode and its **round**
+/// (`AnimationAction`'s `_setEndings`):
+///
+/// | mode | round | start | end |
+/// |---|---|---|---|
+/// | `once` | the only one | ZeroSlope | ZeroSlope |
+/// | `loop` | the first | ZeroSlope | WrapAround |
+/// | `loop` | every later one | WrapAround | WrapAround |
+/// | `ping-pong` | every one | ZeroSlope | ZeroSlope |
+///
+/// The table covers forward playback (this repository has no reverse play) and
+/// no finite `repetitions` (the document has no such field).
+///
+/// The first round of a repeat is the row that is easy to get wrong: the
+/// library calls `_setEndings(true, repetitions === 0, …)` when the action
+/// starts, and `repetitions` is `Infinity` for a repeat — so the start is
+/// `ZeroSlopeEnding` (because `zeroSlopeAtStart` defaults to true) while the
+/// end is already `WrapAroundEnding`; only when the clock wraps does
+/// `_setEndings(false, false, …)` make both ends wrap. A scene whose keys are
+/// symmetric cannot see the difference, which is exactly why it is written down
+/// here and pinned by an asymmetric test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// three.js's `ZeroSlopeEnding`: the end tangent is flat.
+    ZeroSlope,
+    /// three.js's `WrapAroundEnding`: the curve borrows the other end's sample.
+    WrapAround,
+}
+
+impl Mode {
+    /// The ending pair three.js gives a track in this loop mode and round.
+    ///
+    /// `first_round` is false once the clock has passed the last key on a
+    /// [`Mode::Loop`] track; every other mode ends the same way on every round.
+    fn endings(self, first_round: bool) -> (Ending, Ending) {
+        match self {
+            // LoopOnce: `_setEndings(true, true, false)` with the default
+            // `zeroSlopeAtStart`/`zeroSlopeAtEnd` both true.
+            Mode::Once => (Ending::ZeroSlope, Ending::ZeroSlope),
+            // LoopRepeat: the first round starts flat and ends wrapping
+            // (`_setEndings(true, false, false)`); every later round wraps at
+            // both ends (`_setEndings(false, false, false)`).
+            Mode::Loop if first_round => (Ending::ZeroSlope, Ending::WrapAround),
+            Mode::Loop => (Ending::WrapAround, Ending::WrapAround),
+            // LoopPingPong: `_setEndings(…, pingPong = true)` — zero slope,
+            // because the curve is meant to turn round at each end.
+            Mode::PingPong => (Ending::ZeroSlope, Ending::ZeroSlope),
+        }
+    }
 }
 
 /// The configuration of an `anim.track`.
@@ -158,6 +242,9 @@ pub struct TrackConfig {
     /// Which axis of it.
     #[serde(default)]
     pub axis: Axis,
+    /// How the curve reads between two of those keys.
+    #[serde(default)]
+    pub interpolation: Interpolation,
     /// The keyframes, as `[seconds, value]` pairs, in time order.
     pub keys: Vec<[f64; 2]>,
     /// What happens after the last key.
@@ -253,12 +340,49 @@ impl TrackConfig {
     }
 }
 
+/// The value a track holds at `t`, read with [`Interpolation::Linear`].
+///
+/// This is the original curve and what a document that names no
+/// `interpolation` gets; it is a delegate rather than a second model, so the
+/// clock handling and the end behaviour live in one place ([`at_time_with`]).
+pub fn at_time(keys: &[[f64; 2]], mode: Mode, t: f64) -> f64 {
+    at_time_with(keys, mode, Interpolation::Linear, t)
+}
+
 /// The value a track holds at `t`.
 ///
-/// Linear between keys, flat before the first and after the last (in [`Mode::Once`]),
-/// and wrapping ([`Mode::Loop`]) or folding ([`Mode::PingPong`]) for a track that
-/// says so.
-pub fn at_time(keys: &[[f64; 2]], mode: Mode, t: f64) -> f64 {
+/// The clock is resolved first (flat before the first key, wrapping for
+/// [`Mode::Loop`], folding for [`Mode::PingPong`]), and only then does the
+/// [`Interpolation`] decide how the curve reads *between* two keys — so how a
+/// track loops and how it eases are two answers and not one.
+///
+/// [`Interpolation::Smooth`] is three.js's `CubicInterpolant`, term for term:
+/// the same Hermite weights, the same neighbour tangents taken from the linear
+/// slope over each neighbour's interval, and the same ending rules — chosen,
+/// as the library chooses them, from the loop mode **and the round** (a repeat
+/// starts flat and wraps only from its second round on; the table is on
+/// `Mode::endings`). The numbers in this module's tests are that library's own
+/// output rather than this implementation's expectations.
+///
+/// Two places where this deliberately does NOT copy three.js's *player*:
+///
+/// - **A single-interval repeat.** `CubicInterpolant` recomputes its end
+///   weights only when the interval changes, and a two-key track has one
+///   interval for the whole run — so three.js's mixer keeps the first round's
+///   `{ZeroSlope, WrapAround}` weights for ever and a `_setEndings(false, false,
+///   …)` at the wrap never reaches the picture (measured: a two-key repeat
+///   reads 0.361328125 at 2.25 s where its own settings say 0.83984375). The
+///   answer here is what the settings say, because a decision that reads only
+///   the clock is the one a still can reproduce; the quirk is three.js caching
+///   an answer it already knows is stale.
+/// - **The instant exactly on the last key.** This reads the last key's value
+///   (the seam belongs to the cycle that just finished, which is this
+///   repository's rule for every curve); three.js's mixer has already wrapped
+///   and reads the first one. One instant per cycle.
+///
+/// Neither changes a frame of a first-round picture, which is what the still
+/// lanes pin.
+pub fn at_time_with(keys: &[[f64; 2]], mode: Mode, interpolation: Interpolation, t: f64) -> f64 {
     match keys {
         [] => 0.0,
         [only] => only[1],
@@ -270,6 +394,21 @@ pub fn at_time(keys: &[[f64; 2]], mode: Mode, t: f64) -> f64 {
             if t < first {
                 return keys[0][1];
             }
+            // Which round of a repeat the clock is in: the first one starts flat
+            // at its beginning (three.js's `_setEndings(true, false, …)`) and
+            // every later one wraps at both ends. Derived from the clock alone —
+            // no state — because a still at `--at N` has to give the same
+            // picture however many frames the renderer took to get there.
+            //
+            // The boundary belongs to the first round (t < last), but which way
+            // it is written cannot be seen: at exactly last the wrap below pins
+            // the sample time to the last key, where the interval's p is 1 and
+            // the ending weights multiply to nothing. Kept strict so it reads
+            // the way the sentence above does.
+            let first_round = match mode {
+                Mode::Loop => t < last,
+                _ => true,
+            };
             let when = if t >= last {
                 match mode {
                     Mode::Once => return keys[keys.len() - 1][1],
@@ -317,10 +456,106 @@ pub fn at_time(keys: &[[f64; 2]], mode: Mode, t: f64) -> f64 {
                 // the only reading that does not divide by zero.
                 return to[1];
             }
-            let along = (when - from[0]) / length;
-            from[1] + (to[1] - from[1]) * along
+            match interpolation {
+                // three.js's DiscreteInterpolant: the value of the key that
+                // preceded the interval, held until the next one begins. At
+                // the track's own end that key IS the last one — the seam
+                // belongs to the cycle that just finished (see the loop wrap
+                // above), and a step function that fell back one key there
+                // would show a one-frame platform nobody asked for.
+                // A non-finite sample time (`at_time_with` is a public function
+                // and its caller may hand one in) is not a position: every other
+                // curve carries the NaN through, and this arm does too instead
+                // of silently answering with the previous key.
+                Interpolation::Discrete if when.is_nan() => f64::NAN,
+                Interpolation::Discrete if when >= last => to[1],
+                Interpolation::Discrete => from[1],
+                Interpolation::Linear => {
+                    let along = (when - from[0]) / length;
+                    from[1] + (to[1] - from[1]) * along
+                }
+                Interpolation::Smooth => smooth_at(keys, mode, first_round, low, high, when),
+            }
         }
     }
+}
+
+/// three.js's `CubicInterpolant` over the interval `[low, high]` at `when`.
+///
+/// The weights are the library's, verbatim, because a spline that differs by a
+/// rounding step is a spline whose pictures differ by a pixel and whose board
+/// goes red for the wrong reason. A degenerate neighbour (two keys at one
+/// instant, so the neighbour's interval has length zero) has no slope to take a
+/// tangent from: its weight is zero and it contributes nothing, which is what
+/// keeps a document that repeats a timestamp from filling the scene with NaN.
+fn smooth_at(
+    keys: &[[f64; 2]],
+    mode: Mode,
+    first_round: bool,
+    low: usize,
+    high: usize,
+    when: f64,
+) -> f64 {
+    let (ending_start, ending_end) = mode.endings(first_round);
+    let t0 = keys[low][0];
+    let t1 = keys[high][0];
+    // A pair of keys at the very top of the f64 range makes `t1 - t0` itself
+    // infinite, and every weight below would then be a division by it. There
+    // is no slope to speak of at that scale, so the tangent is taken flat (an
+    // end weight of zero) and the value still comes from the two keys through
+    // `s_from` / `s_to` — the curve stays finite, which three.js's own division
+    // does not (measured: NaN for the whole track).
+    let half_dt = (t1 - t0) * 0.5;
+    let half_dt = if half_dt.is_finite() { half_dt } else { 0.0 };
+    // A neighbour's tangent is the linear slope over its own interval, halved
+    // into the current interval's half-width — `halfDt / (t0 - tPrev)` in the
+    // library. A zero-length neighbour interval has no slope and gets no vote.
+    let neighbour = |index: usize, gap: f64| -> Option<(f64, f64)> {
+        if gap > 0.0 && gap.is_finite() {
+            Some((half_dt / gap, keys[index][1]))
+        } else {
+            None
+        }
+    };
+    let (weight_prev, value_prev) = if low > 0 {
+        neighbour(low - 1, keys[low][0] - keys[low - 1][0])
+    } else {
+        match ending_start {
+            // f'(t0) = 0: the previous sample is the interval's own upper key,
+            // which is what the library substitutes (`iPrev = i1`, `tPrev = t1`).
+            Ending::ZeroSlope => Some((0.5, keys[high][1])),
+            // The curve borrows the sample across the seam for its VALUE, and
+            // the gap it divides by is the LAST interval's — the library's
+            // `tPrev = t0 + pp[last-1] - pp[last]` cancels the current `t0`
+            // out, so the weight is `halfDt / (last interval)` whatever
+            // interval is being read (`CubicInterpolant::intervalChanged_`).
+            Ending::WrapAround => {
+                let last = keys.len() - 1;
+                neighbour(last - 1, keys[last][0] - keys[last - 1][0])
+            }
+        }
+    }
+    .unwrap_or((0.0, 0.0));
+    let (weight_next, value_next) = if high + 1 < keys.len() {
+        neighbour(high + 1, keys[high + 1][0] - keys[high][0])
+    } else {
+        match ending_end {
+            Ending::ZeroSlope => Some((0.5, keys[high][1])),
+            // `tNext = t1 + pp[1] - pp[0]` again cancels the current `t1`,
+            // leaving the FIRST interval's length as the divisor.
+            Ending::WrapAround => neighbour(1, keys[1][0] - keys[0][0]),
+        }
+    }
+    .unwrap_or((0.0, 0.0));
+    let p = (when - t0) / (t1 - t0);
+    let p2 = p * p;
+    let p3 = p2 * p;
+    let s_prev = -weight_prev * p3 + 2.0 * weight_prev * p2 - weight_prev * p;
+    let s_from =
+        (1.0 + weight_prev) * p3 + (-1.5 - 2.0 * weight_prev) * p2 + (-0.5 + weight_prev) * p + 1.0;
+    let s_to = (-1.0 - weight_next) * p3 + (1.5 + weight_next) * p2 + 0.5 * p;
+    let s_next = weight_next * p3 - weight_next * p2;
+    s_prev * value_prev + s_from * keys[low][1] + s_to * keys[high][1] + s_next * value_next
 }
 
 /// The configuration of an `anim.fsm`: a timeline of states, and how long the
@@ -502,6 +737,8 @@ pub struct Track {
     pub clock: TrackClock,
     /// Which axis.
     pub axis: Axis,
+    /// How the curve reads between two keys.
+    pub interpolation: Interpolation,
     /// The keyframes.
     pub keys: Vec<[f64; 2]>,
     /// What happens after the last one.
@@ -612,6 +849,7 @@ impl ScenePlugin for AnimPlugin {
                     property: config.property,
                     clock: config.clock,
                     axis: config.axis,
+                    interpolation: config.interpolation,
                     keys: config.keys,
                     mode: config.mode,
                     weight: config.weight,
@@ -722,7 +960,7 @@ fn move_along_the_clock(
             TrackClock::Scene => clock.seconds,
             TrackClock::Frame => frames.number,
         };
-        let value = at_time(&track.keys, track.mode, at);
+        let value = at_time_with(&track.keys, track.mode, track.interpolation, at);
         let slot = wanted.entry((target, track.property)).or_default();
         match track.axis {
             Axis::X => slot[0].push((value, weight)),
@@ -852,6 +1090,20 @@ pub fn wanted_at(
     tracks: &[(String, Axis, Vec<[f64; 2]>, Mode)],
     seconds: f64,
 ) -> BTreeMap<String, f64> {
+    wanted_with_interpolation(tracks, seconds, Interpolation::Linear)
+}
+
+/// [`wanted_at`] with the curve a track actually asks for.
+///
+/// The plain helper reads every track linearly because that was the only curve
+/// when it was written; a caller that asks about a smooth or discrete track has
+/// to say so here, or it is measuring a different track from the one the
+/// document describes.
+pub fn wanted_with_interpolation(
+    tracks: &[(String, Axis, Vec<[f64; 2]>, Mode)],
+    seconds: f64,
+    interpolation: Interpolation,
+) -> BTreeMap<String, f64> {
     // Gathered per (target, axis) and blended, because two tracks on one axis
     // are a mean and not a race. A helper that answered "the last one wins"
     // would be a second model of the system, and a wrong one.
@@ -860,7 +1112,7 @@ pub fn wanted_at(
         gathered
             .entry(format!("{target}:{axis:?}"))
             .or_default()
-            .push((at_time(keys, *mode, seconds), 1.0));
+            .push((at_time_with(keys, *mode, interpolation, seconds), 1.0));
     }
     gathered
         .into_iter()
@@ -1142,6 +1394,234 @@ mod tests {
     }
 
     #[test]
+    fn a_smooth_curve_is_threejs_cubic_interpolant_to_the_last_digit() {
+        // The numbers are three@0.185.1's own output — `KeyframeTrack` with
+        // `InterpolateSmooth`, evaluated through `CubicInterpolant.evaluate` —
+        // not this implementation's expectations. A scene written against
+        // three.js has to draw the same picture here, so the reference is the
+        // library and not a hand-computed spline.
+        //
+        // Keys [0, 1, 3] / [0, 10, 20], `Mode::Once` (three.js's LoopOnce,
+        // whose endings are ZeroSlope at both ends).
+        let keys = [[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]];
+        for (t, expected) in [
+            (0.25, 1.210_937_5),
+            (0.5, 4.062_5),
+            (1.0, 10.0),
+            (1.5, 13.437_5),
+            (2.0, 16.25),
+            (2.5, 18.437_5),
+            (3.0, 20.0),
+        ] {
+            let got = at_time_with(&keys, Mode::Once, Interpolation::Smooth, t);
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "at {t} s the spline reads {got}, and three.js reads {expected}"
+            );
+        }
+        // Two keys with a one-shot action: both endings are ZeroSlope, which
+        // substitutes the interval's own key for the missing neighbour
+        // (`iPrev = i1`, `tPrev = t1` in the library). These numbers are
+        // three@0.185.1's for the same two keys.
+        let pair = [[0.0, 0.0], [2.0, 10.0]];
+        for (t, expected) in [
+            (0.25, 0.361_328_1),
+            (0.5, 1.328_125),
+            (1.0, 4.375),
+            (1.5, 7.734_375),
+            (1.75, 9.091_797),
+        ] {
+            // PingPong picks the same pair of endings as Once.
+            let got = at_time_with(&pair, Mode::PingPong, Interpolation::Smooth, t);
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "two keys at {t} s: midori {got}, three.js {expected}"
+            );
+        }
+        // And it is NOT the straight line: at 0.25 s the linear curve says
+        // 2.5, so a test that passed with Linear would prove nothing.
+        assert!(
+            (at_time(&keys, Mode::Once, 0.25) - 1.210_937_5).abs() > 1.0,
+            "the smooth curve has to differ from the linear one, or it is not a curve"
+        );
+    }
+
+    #[test]
+    fn a_looping_smooth_track_starts_flat_and_wraps_from_the_second_round() {
+        // three.js chooses the spline's endings from the action's loop mode **and
+        // its round** (`AnimationAction::_setEndings`): a repeat's first round
+        // starts with ZeroSlopeEnding (`_setEndings(true, repetitions === 0,
+        // …)`, and `repetitions` is Infinity — `zeroSlopeAtStart` defaults to
+        // true) while its end already wraps; only once the clock passes the last
+        // key does `_setEndings(false, false, …)` make both ends wrap. A
+        // ping-pong turns round at both ends on every round.
+        //
+        // The keys are ASYMMETRIC on purpose. With the symmetric pair this test
+        // used to carry, ZeroSlope-first and WrapAround-first give the same
+        // numbers and the difference is invisible — which is how the first-round
+        // rule went missing in the first place (two independent review lanes
+        // measured it: 133 of 200 random points differed by up to 2.18 units).
+        //
+        // Every number is three@0.185.1's own: the first-round column through
+        // `CubicInterpolant` with `{ZeroSlope, WrapAround}`, the steady column
+        // through a real `AnimationMixer` past one span, and the ping-pong column
+        // through the mixer too.
+        let keys = [[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]];
+        for (t, first) in [
+            (0.25, 1.210_937_5),
+            (0.5, 4.062_5),
+            (0.75, 7.382_812_5),
+            (1.0, 10.0),
+            (2.0, 17.5),
+            (2.5, 19.843_75),
+        ] {
+            let got = at_time_with(&keys, Mode::Loop, Interpolation::Smooth, t);
+            assert!(
+                (got - first).abs() < 1e-6,
+                "first round at {t} s: midori {got}, three.js {first}"
+            );
+        }
+        // The second round and everything after it: the clock is past the last
+        // key, so both ends wrap — three.js's `_setEndings(false, false, …)`.
+        for (t, steady) in [(3.25, 1.562_5), (3.5, 4.375), (4.5, 13.906_25), (5.0, 17.5)] {
+            let got = at_time_with(&keys, Mode::Loop, Interpolation::Smooth, t);
+            assert!(
+                (got - steady).abs() < 1e-6,
+                "steady round at {t} s: midori {got}, three.js {steady}"
+            );
+        }
+        // And the first round really does differ from the steady one — the
+        // assertion that makes the rule visible.
+        assert!(
+            (at_time_with(&keys, Mode::Loop, Interpolation::Smooth, 0.25)
+                - at_time_with(&keys, Mode::Loop, Interpolation::Smooth, 3.25))
+            .abs()
+                > 0.1,
+            "the first round starts flat, the steady one wraps; they must not agree"
+        );
+        // A ping-pong turns round at both ends every round (three.js's
+        // `_setEndings(…, pingPong = true)`), so its own numbers never move.
+        for (t, fold) in [
+            (0.25, 1.210_937_5),
+            (1.5, 13.437_5),
+            (2.0, 16.25),
+            (3.5, 18.437_5),
+        ] {
+            let got = at_time_with(&keys, Mode::PingPong, Interpolation::Smooth, t);
+            assert!(
+                (got - fold).abs() < 1e-6,
+                "ping-pong at {t} s: midori {got}, three.js {fold}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_steady_round_borrows_the_other_end() {
+        // WrapAroundEnding at both ends: `tPrev = t0 + pp[len-2] - pp[len-1]`,
+        // one full span before the first key, and `tNext = t1 + pp[1] - pp[0]`,
+        // one span after the last. Reference values from three@0.185.1's
+        // `CubicInterpolant` asked directly with `{WrapAround, WrapAround}`.
+        //
+        // NOT through three.js's `AnimationMixer`: a two-key track has one
+        // interval, so the mixer's `CubicInterpolant` keeps the first round's
+        // weights for ever and never reaches this pair (measured 0.361328125
+        // here where the settings say 0.83984375). These are the settings'
+        // values, which is what `at_time_with` documents it returns.
+        //
+        // The first round of the same keys starts flat (`{ZeroSlope,
+        // WrapAround}`) and reads 0.3613281 at 0.25 s — pinned in
+        // `a_looping_smooth_track_starts_flat_and_wraps_from_the_second_round`.
+        let keys = [[0.0, 0.0], [2.0, 10.0]];
+        for (t, expected) in [
+            (2.25, 0.839_843_8),
+            (2.5, 2.031_25),
+            (3.0, 5.0),
+            (3.5, 7.968_75),
+            (3.75, 9.160_156_3),
+        ] {
+            let got = at_time_with(&keys, Mode::Loop, Interpolation::Smooth, t);
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "at {t} s the seam-borrowing curve reads {got}, three.js reads {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_discrete_track_holds_the_previous_key_until_the_next_begins() {
+        // three.js's DiscreteInterpolant returns the sample that preceded the
+        // interval. Keys [0, 1, 3] / [0, 10, 20]: the value is 0 up to (not
+        // including) 1 s, 10 from 1 s to 3 s, 20 at the end.
+        let keys = [[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]];
+        for (t, expected) in [
+            (0.25, 0.0),
+            (0.5, 0.0),
+            (1.0, 10.0),
+            (2.5, 10.0),
+            (3.0, 20.0),
+        ] {
+            assert_eq!(
+                at_time_with(&keys, Mode::Once, Interpolation::Discrete, t),
+                expected,
+                "at {t} s"
+            );
+        }
+        // A looping step function holds the LAST key at the seam, not the one
+        // before it: the seam belongs to the cycle that just finished, which is
+        // what `linear` and `smooth` show there too. Without this the seam is a
+        // one-frame platform at the second-to-last value.
+        assert_eq!(
+            at_time_with(&keys, Mode::Loop, Interpolation::Discrete, 3.0),
+            20.0,
+            "at exactly one span the step function shows the last key"
+        );
+        assert_eq!(
+            at_time_with(&keys, Mode::Loop, Interpolation::Discrete, 3.001),
+            0.0,
+            "just past the seam it is back to the step after the first key"
+        );
+    }
+
+    #[test]
+    fn a_track_at_the_top_of_the_number_range_still_answers_a_finite_value() {
+        // Keys whose span overflows f64 (t1 - t0 = inf) would make every Hermite
+        // weight a division by infinity. three.js's own CubicInterpolant returns
+        // NaN for the whole track there (measured); the answer here is a finite
+        // number, because a picture that silently becomes empty is worse than a
+        // curve with no measurable slope.
+        // Three keys, because the guard only matters where an interval's own
+        // half-width overflows while a NEIGHBOUR's gap is still finite: that is
+        // the shape where an infinite weight would meet a finite value and the
+        // product turns into NaN.
+        let keys = [[-1e308, 0.0], [1e308, 1.0], [1.7e308, 2.0]];
+        for t in [0.0, 1e-9, 0.5, 1e307] {
+            for mode in [Mode::Once, Mode::Loop, Mode::PingPong] {
+                let value = at_time_with(&keys, mode, Interpolation::Smooth, t);
+                assert!(
+                    value.is_finite(),
+                    "{mode:?} at {t} gave {value}: the weights have to survive a span that overflows"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_track_that_repeats_a_timestamp_does_not_fill_the_scene_with_nan() {
+        // A degenerate neighbour interval (two keys at one instant) has no
+        // slope to take a tangent from. three.js divides by it; here the
+        // weight is zero and the neighbour contributes nothing, so the curve
+        // stays finite and the scene keeps drawing.
+        let keys = [[0.0, 0.0], [1.0, 10.0], [1.0, 12.0], [2.0, 20.0]];
+        for t in [0.0, 0.25, 0.5, 0.999, 1.0, 1.5, 2.0] {
+            let value = at_time_with(&keys, Mode::Once, Interpolation::Smooth, t);
+            assert!(
+                value.is_finite(),
+                "the curve went {value} at {t} s: a repeated timestamp is a flat step, not NaN"
+            );
+        }
+    }
+
+    #[test]
     fn two_tracks_on_one_axis_are_a_weighted_mean_not_a_race() {
         // The point of a blend: half walking, half running is a pose in
         // between, not whichever system ran last.
@@ -1386,6 +1866,7 @@ mod tests {
             property: Property::Position,
             clock: TrackClock::Scene,
             axis: Axis::X,
+            interpolation: Interpolation::Linear,
             keys: vec![[0.0, -1.5], [2.0, 1.5]],
             mode: Mode::Once,
             weight: 1.0,
@@ -1415,6 +1896,65 @@ mod tests {
             1.5
         );
         let _ = (cube, still);
+    }
+
+    #[test]
+    fn the_document_selects_the_interpolation_and_the_tick_reads_it() {
+        // Two wires carry the field and neither is visible from `at_time_with`:
+        // the document's value has to reach the `Track` component at mount, and
+        // the tick system has to hand it on instead of assuming Linear. Both
+        // were mutated back to `Interpolation::Linear` and **every other test
+        // stayed green** — the suite exercised the curve, never the wiring. So
+        // this test names both ends: the component the mount built, and the
+        // transform the tick wrote.
+        let text = scene(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n[[nodes]]\nid = \"ease\"\nkind = \"anim.track\"\n[nodes.config]\ntarget = \"cube\"\naxis = \"x\"\ninterpolation = \"smooth\"\nkeys = [[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]]\n",
+        );
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        // The mount end: the document said smooth and the component says so.
+        let track = world.get::<Track>(mount.nodes["ease"]).unwrap();
+        assert_eq!(
+            track.interpolation,
+            Interpolation::Smooth,
+            "the document's `interpolation` has to reach the Track component"
+        );
+        // The tick end: the system writes what the smooth curve says, which at
+        // 0.25 s is 1.2109375 (three.js's own number) and NOT the linear 2.5.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.25))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let cube = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                SceneNodeRef {
+                    id: "cube".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        app.world_mut().spawn(Track {
+            target: "cube".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::X,
+            interpolation: track.interpolation,
+            keys: track.keys.clone(),
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let written = app.world().get::<Transform>(cube).unwrap().translation.x;
+        assert!(
+            (written - 1.210_937_5).abs() < 1e-6,
+            "the tick wrote {written} at 0.25 s: the smooth curve says 1.2109375 and \
+             the linear one says 2.5, so a tick that ignored the field lands on the \
+             latter"
+        );
     }
 
     #[test]
@@ -1458,6 +1998,7 @@ mod tests {
                 property: Property::Rotation,
                 clock: TrackClock::Frame,
                 axis,
+                interpolation: Interpolation::Linear,
                 keys: vec![[0.0, 0.0], [120.0, finish]],
                 mode: Mode::Once,
                 weight: 1.0,
@@ -1469,6 +2010,7 @@ mod tests {
             property: Property::Scale,
             clock: TrackClock::Frame,
             axis: Axis::Z,
+            interpolation: Interpolation::Linear,
             keys: vec![[0.0, 2.0], [120.0, 4.0]],
             mode: Mode::Once,
             weight: 1.0,
@@ -1522,6 +2064,7 @@ mod tests {
             property: Property::Position,
             clock: TrackClock::Scene,
             axis: Axis::X,
+            interpolation: Interpolation::Linear,
             keys: vec![[0.0, 0.0], [2.0, 4.0]],
             mode: Mode::Once,
             weight: 1.0,
@@ -1588,12 +2131,74 @@ mod tests {
                 "cannot move itself",
             ),
             ("keys = [[0.0, 0.0]]", "missing field `target`"),
+            (
+                "target = \"cube\"\nkeys = [[0.0, 0.0]]\ninterpolation = \"bezier\"",
+                "unknown variant `bezier`",
+            ),
         ] {
             let parsed = one_node(config);
             let (_, mount) = mounted(&parsed);
             assert_eq!(mount.issues.len(), 1, "{config}: {:?}", mount.issues);
             let message = mount.issues[0].to_string();
             assert!(message.contains(expected), "{config}: {message}");
+        }
+    }
+
+    #[test]
+    fn the_wanted_helper_can_ask_about_the_curve_the_document_asks_for() {
+        // `wanted_at` reads every track linearly, which was the only curve when
+        // it was written. A caller asking about a smooth track has to use the
+        // sibling, or it is measuring a different track from the one the
+        // document describes — and nothing in the suite could tell the
+        // difference: the mutation lane put `Interpolation::Linear` back into
+        // the sibling and every test stayed green, because only `wanted_at`
+        // was ever called.
+        let tracks = vec![(
+            "cube".to_owned(),
+            Axis::X,
+            vec![[0.0, 0.0], [1.0, 10.0], [3.0, 20.0]],
+            Mode::Once,
+        )];
+        // three.js's own numbers for these keys: 1.2109375 eased, 2.5 straight.
+        let eased = wanted_with_interpolation(&tracks, 0.25, Interpolation::Smooth);
+        let straight = wanted_with_interpolation(&tracks, 0.25, Interpolation::Linear);
+        assert!(
+            (eased["cube:X"] - 1.210_937_5).abs() < 1e-6,
+            "the helper read {} where the spline says 1.2109375",
+            eased["cube:X"]
+        );
+        assert!(
+            (straight["cube:X"] - 2.5).abs() < 1e-6,
+            "the linear reading is 2.5, not {}",
+            straight["cube:X"]
+        );
+        assert!(
+            (eased["cube:X"] - straight["cube:X"]).abs() > 1.0,
+            "the two curves have to disagree here, or the helper cannot tell them apart"
+        );
+        // And the plain helper stays linear, which is what its callers expect.
+        let plain = wanted_at(&tracks, 0.25);
+        assert_eq!(plain["cube:X"], straight["cube:X"]);
+    }
+
+    #[test]
+    fn a_non_finite_clock_is_not_a_position() {
+        // `at_time_with` is a public function; a caller can hand in a NaN (an
+        // `f64::NAN` scene clock, a division of its own). Every curve carries it
+        // through except the step function, which without its own arm compared
+        // NaN against the last key (always false) and answered with the
+        // previous key — a value where there is no answer at all.
+        let keys = [[0.0, 0.0], [1.0, 10.0]];
+        for interpolation in [
+            Interpolation::Linear,
+            Interpolation::Smooth,
+            Interpolation::Discrete,
+        ] {
+            let value = at_time_with(&keys, Mode::Loop, interpolation, f64::NAN);
+            assert!(
+                value.is_nan(),
+                "{interpolation:?} answered {value} for a NaN clock; it has to say NaN"
+            );
         }
     }
 
@@ -1662,6 +2267,7 @@ mod tests {
                 property,
                 clock: TrackClock::Scene,
                 axis,
+                interpolation: Interpolation::Linear,
                 keys,
                 mode: Mode::Once,
                 weight: 1.0,

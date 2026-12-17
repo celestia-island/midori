@@ -114,7 +114,7 @@ space = "interface"
 | `midori-shape` | `shape.rect` | مستطيل مملوء محاذٍ للمحاور، كسبرايت في Bevy. |
 | `midori-model` | `model.gltf` | أصل glTF في فضاء العالم، ملوَّن أو مرسوم كما هو مؤلَّف. |
 | `midori-light` | ثمانية أنواع `light.*` | مصابيح يضعها المشهد بنفسه. |
-| `midori-anim` | `anim.track`, `anim.fsm` | إطارات مفتاحية على محور واحد؛ خط زمني من حالات مسمّاة. |
+| `midori-anim` | `anim.track`, `anim.fsm` | إطارات مفتاحية على محور واحد — خطية أو ناعمة (المنحنى التكعيبي في three.js) أو منفصلة؛ خط زمني من حالات مسمّاة. |
 | `midori-sound` | `sound.bus`, `sound.wav` | مجموعة أصوات مسمّاة؛ ملف WAV عند لحظة. |
 | `midori-physics` | `physics.world`, `physics.body` | الجاذبية وطول الخطوة؛ شكل له كتلة. |
 | `midori-particles` | `particles.field` | حقل جسيمات يترقّق عندما تتأخر الإطارات. |

@@ -1,0 +1,42 @@
+# A scene that eases, beside the scene that proves the difference is visible.
+#
+# `sway.toml` next door moves a cube between two places along a straight line,
+# through keys at 0, 2 and 4 seconds. This one reads a two-key repeat —
+# `[[0, -2.5], [2, 2.5]]` — with `interpolation = "smooth"`: three.js's
+# `InterpolateSmooth`, whose repeat starts with a flat tangent
+# (`_setEndings(true, false, …)` on the first round). `ease.still.toml` pins
+# where 0.25 s of its 2 s span puts the cube (one eighth of the way), and its
+# assertions fail for the linear reading of this very document.
+schema = 1
+id = "ease"
+
+[window]
+title = "midori — ease"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "glider"
+kind = "model.gltf"
+[nodes.transform]
+x = -2.5
+[nodes.config]
+asset = "cube.glb"
+color = "#3fb950"
+
+[[nodes]]
+id = "easing"
+kind = "anim.track"
+[nodes.config]
+target = "glider"
+axis = "x"
+keys = [[0.0, -2.5], [2.0, 2.5]]
+interpolation = "smooth"
+mode = "loop"
