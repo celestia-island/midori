@@ -39,7 +39,7 @@ TARGET = "wasm32-wasip2"
 
 #: The crates that promise to compile without the engine. A new one is a
 #: decision; adding it here is what makes the promise checked.
-ENGINE_FREE = ("midori-anim-core", "midori-scene")
+ENGINE_FREE = ("midori-anim-core", "midori-scene", "midori-web")
 
 #: D6's set (`_reports/tairitsu-hikari-wasi-browser-20261121/PLAN.md`), plus
 #: the engine itself: a closure that reaches Bevy reaches bindgen.

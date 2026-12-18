@@ -1,0 +1,45 @@
+[package]
+name = "midori-web"
+description = "Draws a midori scene in a browser through the tairitsu WebGL interface, on wasm32-wasip2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+midori-scene = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# The WIT bindings and the platform that drives them. Taken from git until the
+# 0.7 line with the WebGL 2 half is on crates.io (tairitsu #268).
+tairitsu-web = { git = "https://github.com/celestia-island/tairitsu", branch = "master", default-features = false, features = [
+  "browser",
+  "vdom",
+  "wit-bindings",
+] }
+tairitsu-vdom = { git = "https://github.com/celestia-island/tairitsu", branch = "master" }
+
+[dev-dependencies]
+# The native renderer's maths, to check this crate's against it rather than
+# against a hand-typed expansion of the same formula (the first cut of the euler
+# test copied the implementation and agreed with itself).
+glam = { version = "0.30", default-features = false, features = ["std"] }
+[package.metadata.tairitsu]
+app-name = "midori web"
+
+[package.metadata.tairitsu.build]
+target = "component"
+output-dir = "dist"

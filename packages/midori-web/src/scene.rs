@@ -1,0 +1,342 @@
+//! What a scene document says to draw, as a list the renderer can walk.
+//!
+//! The renderer does not read TOML: it reads this. Keeping the two apart is
+//! what lets the draw list be checked without a platform — the tests below
+//! read the repository's own scenes and pin what each one asks for.
+
+#![forbid(unsafe_code)]
+
+use midori_scene::{SceneDocument, TransformSpec};
+
+/// One thing to draw: a mesh at a transform, with its material.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draw {
+    pub node_id: String,
+    pub asset: String,
+    pub model: [[f32; 4]; 4],
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+}
+
+/// A directional light: where it points and how bright.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sun {
+    pub direction: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+}
+
+/// Everything a frame needs, resolved from the document.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub background: [f32; 4],
+    pub view: [[f32; 4]; 4],
+    pub projection: [[f32; 4]; 4],
+    pub eye: [f32; 3],
+    pub ambient: [f32; 3],
+    pub sun: Option<Sun>,
+    pub draws: Vec<Draw>,
+}
+
+/// A 4x4 matrix, column-major, as the scene and the GPU both want it.
+pub type Mat4 = [[f32; 4]; 4];
+
+/// Read a colour the document spells (`#rrggbb`), as linear RGB in 0..1.
+///
+/// The document's colours are sRGB (they are what a browser paints); the
+/// shader wants linear, so the gamma is undone here and the shader never
+/// thinks about it. An unparseable colour is white, said by name in the
+/// `SceneIssue` the document's own validation would have raised.
+pub fn srgb_to_linear(hex: &str) -> [f32; 3] {
+    let hex = hex.trim_start_matches('#');
+    let byte =
+        |at: usize| u8::from_str_radix(hex.get(at..at + 2).unwrap_or("ff"), 16).unwrap_or(255);
+    let to_linear = |c: u8| {
+        let s = c as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    if hex.len() < 6 {
+        return [1.0, 1.0, 1.0];
+    }
+    [to_linear(byte(0)), to_linear(byte(2)), to_linear(byte(4))]
+}
+
+/// A config key's string, when it is one.
+fn str_of(config: &midori_scene::RawConfig, key: &str) -> Option<String> {
+    config.get(key).and_then(|v| v.as_str().map(str::to_owned))
+}
+
+/// A config key's number, when it is one.
+fn num_of(config: &midori_scene::RawConfig, key: &str) -> Option<f64> {
+    config.get(key).and_then(|v| v.as_float())
+}
+
+/// A config key's `[x, y, z]`, when it is one.
+fn vec3_of(config: &midori_scene::RawConfig, key: &str) -> Option<[f32; 3]> {
+    let a = config.get(key)?.as_array()?;
+    let n = |i: usize| a.get(i).and_then(|v| v.as_float()).unwrap_or(0.0) as f32;
+    Some([n(0), n(1), n(2)])
+}
+
+/// A node's `[nodes.transform]` as a matrix, in the order the native renderer
+/// composes it (translation * rotation * scale).
+pub fn transform_matrix(t: &TransformSpec) -> Mat4 {
+    crate::math::Mat4::trs([t.x, t.y, t.z], euler_xyz_to_quaternion(t.rotate), t.scale).0
+}
+
+/// A `[rx, ry, rz]` in radians as a quaternion `x, y, z, w`, in the order the
+/// native renderer composes a node's rotation: Bevy's
+/// `Quat::from_euler(EulerRot::XYZ, rx, ry, rz)`, which is glam's **intrinsic**
+/// (body-fixed) XYZ — the composed rotation `Rx * Ry * Rz`.
+///
+/// The first cut used the extrinsic product (`Rz * Ry * Rx`), which is three.js's
+/// `Euler` default. They agree on any single-axis turn and disagree the moment
+/// two axes are non-zero, so a scene with only a Y turn cannot tell them apart —
+/// measured: the adversarial seat computed a [0.3, 0.5, 0.7] turn against glam
+/// and the two answers differ in x and y (0.2199 / 0.1801 against 0.0521 /
+/// 0.2794). The test below compares against glam's expansion for a rotation that
+/// is non-zero on all three axes.
+pub fn euler_xyz_to_quaternion(r: [f32; 3]) -> [f32; 4] {
+    let (cx, sx) = ((r[0] / 2.0).cos(), (r[0] / 2.0).sin());
+    let (cy, sy) = ((r[1] / 2.0).cos(), (r[1] / 2.0).sin());
+    let (cz, sz) = ((r[2] / 2.0).cos(), (r[2] / 2.0).sin());
+    // q = qx * qy * qz (intrinsic, the axes turn with the body). The product is
+    // spelled out rather than left to the library: this crate compiles where
+    // glam does not, so the formula is the cost of the engine-free closure.
+    // The test below asks glam itself rather than a second copy of this text.
+    [
+        sx * cy * cz + cx * sy * sz,
+        cx * sy * cz - sx * cy * sz,
+        cx * cy * sz + sx * sy * cz,
+        cx * cy * cz - sx * sy * sz,
+    ]
+}
+
+/// Build the frame from the document and a clock, through a `position_of`
+/// lookup the caller supplies: the anim maths live in `midori-anim-core`, which
+/// this crate does not depend on yet — the lookup is where they will plug in,
+/// and until then the boot answers `None` for every node.
+pub fn frame(
+    doc: &SceneDocument,
+    at: f64,
+    position_of: &dyn Fn(&str) -> Option<[f64; 3]>,
+) -> Frame {
+    let (width, height) = doc
+        .window
+        .as_ref()
+        .map(|w| (w.width.max(1), w.height.max(1)))
+        .unwrap_or((640, 400));
+    let background = doc
+        .window
+        .as_ref()
+        .and_then(|w| w.background.as_deref())
+        .map(|h| {
+            let [r, g, b] = srgb_to_linear(h);
+            [r, g, b, 1.0]
+        })
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+
+    let camera = doc.camera.as_ref();
+    let eye = camera.map(|c| c.position).unwrap_or([0.0, 0.0, 8.0]);
+    let target = camera.map(|c| c.look_at).unwrap_or([0.0; 3]);
+    let aspect = width as f32 / height as f32;
+    // `CameraSpec` names no near/far. The native renderer's own planes are
+    // near 0.05 / far 5000 (midori-engine's camera); these are the values this
+    // reader picked, not the same numbers.
+    let projection = crate::math::Mat4::perspective(
+        camera.map(|c| c.fov).unwrap_or(45.0).to_radians(),
+        aspect,
+        0.1,
+        1000.0,
+    )
+    .0;
+    let view = crate::math::Mat4::look_at(eye, target, [0.0, 1.0, 0.0]).0;
+
+    let mut ambient = [0.0; 3];
+    let mut sun = None;
+    let mut draws = Vec::new();
+    for node in doc.walk() {
+        match node.kind.as_str() {
+            "light.ambient" => {
+                let config = &node.config;
+                let [r, g, b] =
+                    srgb_to_linear(str_of(config, "color").as_deref().unwrap_or("#ffffff"));
+                // `AmbientConfig`'s own field is `intensity`; `brightness` is
+                // Bevy's and a document never writes it.
+                let intensity = num_of(config, "intensity").unwrap_or(1.0) as f32;
+                ambient = [r * intensity, g * intensity, b * intensity];
+            }
+            "light.directional" => {
+                let config = &node.config;
+                let [r, g, b] =
+                    srgb_to_linear(str_of(config, "color").as_deref().unwrap_or("#ffffff"));
+                let intensity = num_of(config, "intensity").unwrap_or(1.0) as f32;
+                // The lamp's transform places it; `look_at` (or the origin) is
+                // where it points. The direction is from the lamp to that point.
+                let t = node.transform.as_ref();
+                let position = t.map(|t| [t.x, t.y, t.z]).unwrap_or([2.5, 5.0, 4.0]);
+                let look = vec3_of(config, "look_at").unwrap_or([0.0; 3]);
+                let d = crate::math::sub(look, position);
+                sun = Some(Sun {
+                    direction: crate::math::normalize(d),
+                    color: [r, g, b],
+                    intensity,
+                });
+            }
+            "model.gltf" => {
+                let asset = str_of(&node.config, "asset").unwrap_or_default();
+                let mut model = node
+                    .transform
+                    .as_ref()
+                    .map(transform_matrix)
+                    .unwrap_or(crate::math::Mat4::IDENTITY.0);
+                // A track moves the node: its answer replaces the translation.
+                if let Some([x, y, z]) = position_of(&node.id) {
+                    model[3] = [x as f32, y as f32, z as f32, 1.0];
+                }
+                // `ModelConfig` spells the colour `color`; it has no `tint` and
+                // no `base_color`, and its own `deny_unknown_fields` would refuse
+                // either — so the first cut read a key no document can hold and
+                // every model came out the fallback grey.
+                let base = str_of(&node.config, "color")
+                    .map(|h| {
+                        let [r, g, b] = srgb_to_linear(&h);
+                        [r, g, b, 1.0]
+                    })
+                    .unwrap_or([0.8, 0.8, 0.8, 1.0]);
+                draws.push(Draw {
+                    node_id: node.id.clone(),
+                    asset,
+                    model,
+                    base_color: base,
+                    metallic: num_of(&node.config, "metallic").unwrap_or(0.0) as f32,
+                    roughness: num_of(&node.config, "roughness").unwrap_or(0.8) as f32,
+                });
+            }
+            _ => {}
+        }
+    }
+    let _ = at;
+    Frame {
+        width,
+        height,
+        background,
+        view,
+        projection,
+        eye,
+        ambient,
+        sun,
+        draws,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn no_tracks(_: &str) -> Option<[f64; 3]> {
+        None
+    }
+
+    #[test]
+    fn srgb_black_is_black_and_white_is_white() {
+        assert_eq!(srgb_to_linear("#000000"), [0.0, 0.0, 0.0]);
+        assert!((srgb_to_linear("#ffffff")[0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn srgb_mid_grey_is_darker_than_half() {
+        // 128/255 sRGB is about 0.216 linear: the gamma curve is not a line.
+        let [_, g, _] = srgb_to_linear("#808080");
+        assert!((g - 0.2158).abs() < 1e-3, "{g}");
+    }
+
+    // The native renderer composes a node's rotation with
+    // `Quat::from_euler(EulerRot::XYZ, rx, ry, rz)` (midori-plugin's mount).
+    // glam's `EulerRot::XYZ` is the INTRINSIC form — the axes turn with the
+    // body — so the composed rotation is Rx * Ry * Rz, not Rz * Ry * Rx. The
+    // first cut wrote the extrinsic product and agreed with a test that typed
+    // the same expansion by hand; this one asks glam itself, for rotations that
+    // are non-zero on every axis (a single-axis turn cannot tell the orders
+    // apart).
+    #[test]
+    fn euler_xyz_matches_glams_from_euler() {
+        for r in [
+            [0.3, 0.5, 0.7],
+            [1.0, -0.4, 0.2],
+            [0.0, 0.9, 0.0],
+            [0.0, 0.0, 0.0],
+            [-1.2, 0.7, 2.1],
+        ] {
+            let want = glam::Quat::from_euler(glam::EulerRot::XYZ, r[0], r[1], r[2]);
+            let want = [want.x, want.y, want.z, want.w];
+            let got = euler_xyz_to_quaternion(r);
+            for (a, b) in got.iter().zip(want.iter()) {
+                assert!((a - b).abs() < 1e-6, "for {r:?}: {got:?} against {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_repository_s_morph_scene_builds_one_draw_and_a_sun() {
+        let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
+        let doc = SceneDocument::from_text(&text).unwrap();
+        let f = frame(&doc, 0.0, &no_tracks);
+        assert_eq!(f.width, 640);
+        assert_eq!(f.height, 400);
+        assert_eq!(f.draws.len(), 1, "one model.gltf");
+        assert_eq!(f.draws[0].asset, "morph.glb");
+        assert!(f.sun.is_some(), "one light.directional");
+        let sun = f.sun.as_ref().unwrap();
+        // The lamp is at (2.5, 5, 4) looking at the origin: the direction is
+        // towards the origin, hence all negative components.
+        assert!(
+            sun.direction[0] < 0.0 && sun.direction[1] < 0.0 && sun.direction[2] < 0.0,
+            "{:?}",
+            sun.direction
+        );
+        assert!((crate::math::dot(sun.direction, sun.direction) - 1.0).abs() < 1e-5);
+    }
+
+    // `ModelConfig` spells a model's colour `color`; the first cut read `tint` /
+    // `base_color` — keys that config's `deny_unknown_fields` refuses, so no
+    // document could ever write them and every model came out the fallback grey.
+    // The fix landed without a witness (the seam seat put `tint` back and every
+    // test stayed green); this is the witness.
+    #[test]
+    fn a_model_s_color_is_read_from_the_key_the_document_can_write() {
+        let text = concat!(
+            "schema = 1\nid = \"tinted\"\n[window]\nwidth = 64\nheight = 64\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\n",
+            "asset = \"cube.glb\"\ncolor = \"#ff0000\"\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let f = frame(&doc, 0.0, &no_tracks);
+        assert_eq!(f.draws.len(), 1);
+        // #ff0000 is sRGB (1, 0, 0); linear keeps the red channel at 1.
+        assert_eq!(f.draws[0].base_color, [1.0, 0.0, 0.0, 1.0]);
+        // And a model with no `color` is the fallback, not the document's.
+        let plain = text.replace("color = \"#ff0000\"\n", "");
+        let doc = SceneDocument::from_text(&plain).unwrap();
+        let f = frame(&doc, 0.0, &no_tracks);
+        assert_eq!(f.draws[0].base_color, [0.8, 0.8, 0.8, 1.0]);
+    }
+    #[test]
+    fn a_track_s_position_replaces_the_model_s_translation() {
+        let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
+        let doc = SceneDocument::from_text(&text).unwrap();
+        let f = frame(&doc, 0.5, &|id| (id == "shape").then_some([1.0, 2.0, 3.0]));
+        assert_eq!(f.draws[0].model[3], [1.0, 2.0, 3.0, 1.0]);
+    }
+}
