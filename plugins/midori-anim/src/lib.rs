@@ -750,8 +750,8 @@ pub struct Track {
 /// The configuration of an `anim.vector`: three axes on one clock.
 ///
 /// three.js calls this a `VectorKeyframeTrack` — one time list and a value list
-/// three wide. The document shape here is a keyframe whose value is the triple,
-/// because a scene is a document read by people:
+/// three wide. The document shape here is the same flat list, because a scene
+/// is a document read by people:
 ///
 /// ```toml
 /// [[nodes]]
@@ -826,23 +826,20 @@ impl VectorConfig {
         }
         let mut previous = f64::NEG_INFINITY;
         for key in &self.keys {
-            let (when, value) = ([key[0]], &key[1..]);
-            if !when[0].is_finite() || value.iter().any(|part| !part.is_finite()) {
+            let (when, value) = (key[0], &key[1..]);
+            if !when.is_finite() || value.iter().any(|part| !part.is_finite()) {
                 return Err(MountError::config(
                     node,
                     "every keyframe has to be a finite time and three finite numbers, `[seconds, x, y, z]`",
                 ));
             }
-            if when[0] < previous {
+            if when < previous {
                 return Err(MountError::config(
                     node,
-                    format!(
-                        "`keys` are out of order: {} s comes after {previous} s",
-                        when[0]
-                    ),
+                    format!("`keys` are out of order: {when} s comes after {previous} s"),
                 ));
             }
-            previous = when[0];
+            previous = when;
         }
         if self.target.trim().is_empty() {
             return Err(MountError::config(
@@ -2241,50 +2238,74 @@ fn move_along_the_clock(
     // that names a morph target the file does not have is a document error
     // the mount could not see (the names come from the loaded mesh).
     if !morph_wanted.is_empty() {
-        let mut targets: BTreeMap<(Entity, String), f64> = BTreeMap::new();
-        for ((target, name), contributions) in morph_wanted.iter() {
-            let Some(value) = blend(contributions) else {
+        // A track addresses its target by name or by `#index`, and two tracks
+        // on one target may use the two spellings. The ADDRESS is not the slot,
+        // so each model's wishes are resolved against the mesh's names here,
+        // where the mesh is in reach, and only then blended — gathering by the
+        // resolved slot would need the mesh, which is found per model.
+        //
+        // (Measured before this: a name-addressed track and an index-addressed
+        // one on the same target landed in two buckets, each blended alone, and
+        // the last write won — the picture depended on document order.)
+        let by_model: BTreeMap<Entity, Vec<(String, f64, f64)>> = {
+            let mut by_model: BTreeMap<Entity, Vec<(String, f64, f64)>> = BTreeMap::new();
+            for ((target, name), contributions) in morph_wanted.iter() {
+                for (value, weight) in contributions {
+                    by_model
+                        .entry(*target)
+                        .or_default()
+                        .push((name.clone(), *value, *weight));
+                }
+            }
+            by_model
+        };
+        for (model, wishes) in by_model {
+            let Some(morph_entity) = morph_in_subtree(&model, &children, &morphs.p0(), &roots)
+            else {
                 continue;
             };
-            targets.insert((*target, name.clone()), value);
-        }
-        let mut wrote: BTreeMap<Entity, Vec<(String, f64)>> = BTreeMap::new();
-        for ((target, name), value) in targets {
-            wrote.entry(target).or_default().push((name, value));
-        }
-        for (model, wishes) in wrote {
+            // Bind the ParamSet borrow to a local: `morphs.p1()` returns a
+            // fresh guard each call, and holding a reference into a temporary
+            // would drop it at the end of the statement.
+            let mut write_morphs = morphs.p1();
+            let Ok(mut weights) = write_morphs.get_mut(morph_entity) else {
+                continue;
+            };
+            // The names are the mesh's own — the ones bevy_gltf read from the
+            // file's `extras.targetNames` — and the mesh handle is the one
+            // `MorphWeights` was built with.
+            let names: Vec<String> = meshes
+                .as_deref()
+                .and_then(|meshes| {
+                    weights
+                        .first_mesh()
+                        .and_then(|handle| meshes.get(handle))
+                        .and_then(|mesh| mesh.morph_target_names().map(<[String]>::to_vec))
+                })
+                .unwrap_or_default();
+            let mut per_slot: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
             for wish in wishes {
-                let Some(morph_entity) = morph_in_subtree(&model, &children, &morphs.p0(), &roots)
-                else {
-                    continue;
-                };
-                // Bind the ParamSet borrow to a local: `morphs.p1()` returns a
-                // fresh guard each call, and holding a reference into a
-                // temporary would drop it at the end of the statement.
-                let mut write_morphs = morphs.p1();
-                let Ok(mut weights) = write_morphs.get_mut(morph_entity) else {
-                    continue;
-                };
-                // The name is an index into the mesh's own `morph_target_names`,
-                // which bevy_gltf read from the file's `extras.targetNames`; the
-                // mesh handle is the one `MorphWeights` was built with.
-                let slot = match wish.0.strip_prefix('#') {
-                    Some(index) => index.parse::<usize>().ok(),
-                    None => meshes
-                        .as_deref()
-                        .and_then(|meshes| {
-                            weights
-                                .first_mesh()
-                                .and_then(|handle| meshes.get(handle))
-                                .and_then(|mesh| mesh.morph_target_names())
-                        })
-                        .and_then(|names| names.iter().position(|candidate| *candidate == wish.0)),
-                };
+                // A name first: a file may legitimately name a target `#0`,
+                // and the index spelling would otherwise shadow it.
+                let slot = names
+                    .iter()
+                    .position(|candidate| *candidate == wish.0)
+                    .or_else(|| {
+                        wish.0
+                            .strip_prefix('#')
+                            .and_then(|index| index.parse::<usize>().ok())
+                    });
                 let Some(slot) = slot else {
                     continue;
                 };
+                per_slot.entry(slot).or_default().push((wish.1, wish.2));
+            }
+            for (slot, contributions) in per_slot {
+                let Some(value) = blend(&contributions) else {
+                    continue;
+                };
                 if let Some(weight) = weights.weights_mut().get_mut(slot) {
-                    *weight = wish.1 as f32;
+                    *weight = value as f32;
                 }
             }
         }
@@ -5052,6 +5073,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_name_and_an_index_addressing_the_same_target_still_blend() {
+        // Two tracks on one target may spell the same slot two ways: one by
+        // the glTF's name, one by `index`. The address is not the slot, so
+        // they have to land in one bucket before blending — the seam lane
+        // measured the two-bucket version: each blended alone and the last
+        // write won, so the picture depended on document order.
+        let mut app = morph_app();
+        let mesh = spawn_morph_model(&mut app, "shape", &["tall"]);
+        let mut by_name = morph_track_on("shape", Some("tall"), None);
+        by_name.weight = 1.0;
+        by_name.keys = vec![[0.0, 0.0], [1.0, 1.0]];
+        let mut by_index = morph_track_on("shape", None, Some(0));
+        by_index.weight = 3.0;
+        by_index.keys = vec![[0.0, 0.0], [1.0, 0.0]];
+        app.world_mut().spawn(by_name);
+        app.world_mut().spawn(by_index);
+        app.update();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(mesh)
+            .unwrap();
+        // 0.5 at weight 1 beside 0.0 at weight 3: a quarter of the first.
+        assert!(
+            (weights.weights()[0] - 0.125).abs() < 1e-5,
+            "the two spellings blend into one bucket, got {:?}",
+            weights.weights()
+        );
+    }
     #[test]
     fn two_morph_tracks_on_one_target_blend_by_weight() {
         // Two morph tracks may drive the same target: they are mixed by
