@@ -1,0 +1,49 @@
+# What the rendered `morph.toml` must contain — a cube stretched by a weight.
+#
+# `morph.glb` has two morph targets, `tall` and `wide`; this scene drives
+# `tall`, whose deltas double every vertex's height. The track drives that
+# weight from 0 to 1 over two seconds, so at one second the cube is exactly
+# half way stretched.
+#
+# Measured on this scene (tolerance 6, background #0b1020):
+#   t = 0.0  the cube is y 131..268 (138 px tall)
+#   t = 1.0  y  97..302 (206 px)
+#   t = 2.0  y  62..337 (276 px)
+# and the width is x 251..388 at all three — the target stretches height only,
+# which is what makes the samples below discriminating: a scene whose weight
+# stayed at 0 (or where the track did nothing) has background where the
+# stretched cube reaches.
+at = 1.0
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Above the unstretched cube (its top is at 131, the half-way cube reaches 96):
+# filled only when the weight moved.
+[[samples]]
+name = "the stretched cube reaches above its rest height"
+at = [320, 110]
+color = "#ffffff"
+
+# And the same below (131..268 against 96..303).
+[[samples]]
+name = "and below it"
+at = [320, 290]
+color = "#ffffff"
+
+# Inside the rest cube: still filled, so the samples are about the stretch
+# rather than about the cube being drawn at all.
+[[samples]]
+name = "the cube's middle is still there"
+at = [320, 200]
+color = "#ffffff"
+
+[[counts]]
+name = "the stretched cube"
+color = "#ffffff"
+at_least = 20000
+at_most = 36000

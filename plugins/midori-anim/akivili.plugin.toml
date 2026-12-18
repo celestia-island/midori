@@ -33,5 +33,9 @@ kind = "anim.rotation"
 summary = "Keyframed orientation, slerped between keys."
 
 [[scene.kinds]]
+kind = "anim.morph"
+summary = "Keyframed morph-target weights, by the glTF's own target names."
+
+[[scene.kinds]]
 kind = "anim.fsm"
 summary = "A timeline of named states with a cross-fade, which tracks can play in."

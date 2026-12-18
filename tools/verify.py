@@ -222,6 +222,9 @@ def lanes() -> list[Lane]:
         # still pins the 45-degree pose at one second, where the cube's
         # silhouette is widest (x 257..382 against 271..368 unturned).
         "scenes/anim/turn.toml",
+        # The morph: a cube stretched by an `anim.morph` weight from 0 to 1, so
+        # the still's two edge samples are background when the weight stayed put.
+        "scenes/anim/morph.toml",
         # Two animated models, each playing its own glTF clip. The still's two
         # shoulder samples tell "the clip is playing" from "the model is drawn":
         # a bind-pose soldier has its shoulders where the walking one does not.
@@ -1183,7 +1186,7 @@ CHECKS_HOLD = re.compile(r"(\d+)\s*of\s*(\d+)\s*checks hold")
 # names. A new plugin or kind updates both, and the lane goes red until it does.
 PLUGIN_COUNT = "8 plugin(s)"
 PLUGIN_KINDS = (
-    "anim.fsm", "anim.track", "anim.vector", "anim.rotation",
+    "anim.fsm", "anim.morph", "anim.track", "anim.vector", "anim.rotation",
     "light.ambient", "light.directional", "light.environment", "light.headlight", "light.hemisphere", "light.point", "light.rect", "light.spot",
     "model.gltf", "particles.field",
     "physics.body", "physics.world", "shape.rect",
@@ -1192,7 +1195,7 @@ PLUGIN_KINDS = (
 # Which plugin owns each kind: a kind listed under another plugin's name is
 # not the listing it claims to be.
 PLUGIN_OF = {
-    "anim.fsm": "midori-anim", "anim.track": "midori-anim", "anim.vector": "midori-anim", "anim.rotation": "midori-anim",
+    "anim.fsm": "midori-anim", "anim.morph": "midori-anim", "anim.track": "midori-anim", "anim.vector": "midori-anim", "anim.rotation": "midori-anim",
     "light.ambient": "midori-light", "light.directional": "midori-light",
     "light.environment": "midori-light",
     "light.headlight": "midori-light",
@@ -1709,7 +1712,7 @@ def selftest() -> int:
         "(the cool re-run decides)" in production,
         "the re-run's verdict is marked as the deciding one",
     )
-    expect(len(lanes()) == 158, f"the registry has 158 real lanes, not {len(lanes())}")
+    expect(len(lanes()) == 159, f"the registry has 159 real lanes, not {len(lanes())}")
     expect(any(lane.name == "profile gpu sync" for lane in lanes()), "GPU sync has a real lane")
 
     # Every lane-tool's complaints must reach a FAILURE RETURN, and the check

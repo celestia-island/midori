@@ -310,9 +310,10 @@ fn plugins_lists_the_official_kinds() {
     let text = stdout(&output);
     assert!(text.starts_with("8 plugin(s)\n"), "{text}");
     let rows: Vec<&str> = text.lines().skip(1).collect();
-    assert_eq!(rows.len(), 21, "one line per kind: {text}");
+    assert_eq!(rows.len(), 22, "one line per kind: {text}");
     for (row, (kind, plugin)) in rows.iter().zip([
         ("anim.fsm", "midori-anim"),
+        ("anim.morph", "midori-anim"),
         ("anim.rotation", "midori-anim"),
         ("anim.track", "midori-anim"),
         ("anim.vector", "midori-anim"),

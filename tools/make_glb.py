@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = {
     "sphere": "scenes/light/metal.glb",
     "dielectric": "scenes/light/matte.glb",
+    "morph": "scenes/anim/morph.glb",
 }
 
 
@@ -64,6 +65,8 @@ def bytes_of(fixture: str) -> bytes:
     """What the tool writes for `fixture`."""
     if fixture == "sphere":
         return build()
+    if fixture == "morph":
+        return build_morph()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 # The sphere, as a scene about a material wants it: fine enough that a
@@ -98,6 +101,173 @@ def sphere() -> tuple[list[tuple[float, float, float]], list[tuple[float, float,
             d = (ring + 1) * SEGMENTS + (segment + 1) % SEGMENTS
             indices.extend((a, c, b, b, c, d))
     return positions, normals, indices
+
+
+def morph_cube() -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[float, float, float]],
+    list[int],
+    list[list[tuple[float, float, float]]],
+]:
+    """A unit cube and TWO morph targets: `tall` stretches it along +Y, `wide`
+    along +X.
+
+    Two targets rather than one because one cannot tell a write that lands on
+    the right slot from a write that lands on slot 0 — the mutation lane wrote
+    `get_mut(0)` and every assertion stayed green. With two, driving `wide`
+    and seeing the picture change proves the slot is looked up.
+
+    The offsets are per-vertex deltas (glTF stores morph targets as offsets,
+    not absolute positions).
+    """
+    corners = [
+        (-1.0, -1.0, -1.0),
+        (1.0, -1.0, -1.0),
+        (1.0, 1.0, -1.0),
+        (-1.0, 1.0, -1.0),
+        (-1.0, -1.0, 1.0),
+        (1.0, -1.0, 1.0),
+        (1.0, 1.0, 1.0),
+        (-1.0, 1.0, 1.0),
+    ]
+    faces = [
+        (0, 1, 2), (0, 2, 3),
+        (4, 6, 5), (4, 7, 6),
+        (0, 4, 5), (0, 5, 1),
+        (1, 5, 6), (1, 6, 2),
+        (2, 6, 7), (2, 7, 3),
+        (3, 7, 4), (3, 4, 0),
+    ]
+    normals = [
+        (0.0, 0.0, -1.0), (0.0, 0.0, -1.0), (0.0, 0.0, -1.0), (0.0, 0.0, -1.0),
+        (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0),
+    ]
+    # A scale of 2 in Y is a delta of y for a vertex at y; the same for X.
+    targets = [
+        [(0.0, y, 0.0) for (_, y, _) in corners],
+        [(x, 0.0, 0.0) for (x, _, _) in corners],
+    ]
+    indices: list[int] = []
+    for a, b, c in faces:
+        indices.extend((a, b, c))
+    return corners, normals, indices, targets
+
+
+def build_morph() -> bytes:
+    """The glTF binary with two morph targets, named `tall` and `wide`.
+
+    The names ride on the mesh's `extras.targetNames`, which is where Bevy
+    reads them (`MorphTargetNames`); without the names a scene can still
+    drive the weights by index, and a document that names one would have
+    nothing to match.
+    """
+    positions, normals, indices, targets = morph_cube()
+    position_bytes = b"".join(struct.pack("<3f", *v) for v in positions)
+    normal_bytes = b"".join(struct.pack("<3f", *v) for v in normals)
+    target_bytes = [
+        b"".join(struct.pack("<3f", *v) for v in target) for target in targets
+    ]
+    index_bytes = b"".join(struct.pack("<I", i) for i in indices)
+    binary = position_bytes + normal_bytes + b"".join(target_bytes) + index_bytes
+    binary += b"\0" * ((4 - len(binary) % 4) % 4)
+    # The offsets of each target inside the binary chunk, in order.
+    target_offsets = []
+    offset = len(position_bytes) + len(normal_bytes)
+    for target in target_bytes:
+        target_offsets.append(offset)
+        offset += len(target)
+    index_offset = offset
+    gltf = {
+        "asset": {"version": "2.0", "generator": "midori tools/make_glb.py"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "morph"}],
+        "meshes": [
+            {
+                "name": "morph",
+                "weights": [0.0, 0.0],
+                "extras": {"targetNames": ["tall", "wide"]},
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0, "NORMAL": 1},
+                        "targets": [{"POSITION": 2}, {"POSITION": 3}],
+                        "indices": 4,
+                        "material": 0,
+                        "mode": 4,
+                    }
+                ],
+            }
+        ],
+        "materials": [
+            {
+                "name": "morph",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.92, 0.92, 0.95, 1.0],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.75,
+                },
+            }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": len(positions),
+                "type": "VEC3",
+                "min": [min(v[i] for v in positions) for i in range(3)],
+                "max": [max(v[i] for v in positions) for i in range(3)],
+            },
+            {"bufferView": 1, "componentType": 5126, "count": len(normals), "type": "VEC3"},
+            {
+                "bufferView": 2,
+                "componentType": 5126,
+                "count": len(targets[0]),
+                "type": "VEC3",
+                "min": [min(v[i] for v in targets[0]) for i in range(3)],
+                "max": [max(v[i] for v in targets[0]) for i in range(3)],
+            },
+            {
+                "bufferView": 3,
+                "componentType": 5126,
+                "count": len(targets[1]),
+                "type": "VEC3",
+                "min": [min(v[i] for v in targets[1]) for i in range(3)],
+                "max": [max(v[i] for v in targets[1]) for i in range(3)],
+            },
+            {"bufferView": 4, "componentType": 5125, "count": len(indices), "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(position_bytes), "target": 34962},
+            {"buffer": 0, "byteOffset": len(position_bytes), "byteLength": len(normal_bytes), "target": 34962},
+            {
+                "buffer": 0,
+                "byteOffset": target_offsets[0],
+                "byteLength": len(target_bytes[0]),
+                "target": 34962,
+            },
+            {
+                "buffer": 0,
+                "byteOffset": target_offsets[1],
+                "byteLength": len(target_bytes[1]),
+                "target": 34962,
+            },
+            {
+                "buffer": 0,
+                "byteOffset": index_offset,
+                "byteLength": len(index_bytes),
+                "target": 34963,
+            },
+        ],
+        "buffers": [{"byteLength": len(binary)}],
+    }
+    document = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    document += b" " * ((4 - len(document) % 4) % 4)
+    total = 12 + 8 + len(document) + 8 + len(binary)
+    out = bytearray()
+    out += b"glTF" + struct.pack("<II", 2, total)
+    out += struct.pack("<I", len(document)) + b"JSON" + document
+    out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
+    return bytes(out)
 
 
 def build(metallic: float = 1.0, roughness: float = 0.12, base: float = 0.92) -> bytes:
@@ -231,10 +401,31 @@ def selftest() -> int:
         expect(committed("sphere") == ROOT / "scenes/light/metal.glb", "the sphere is metal.glb")
         expect(committed("dielectric") == ROOT / "scenes/light/matte.glb", "the dielectric is matte.glb")
         expect(bytes_of("dielectric") != bytes_of("sphere"), "the two fixtures are two files")
+        # The morph fixture: two targets, named, and the primitive refers to
+        # its material (a material nothing points at is dead data, and the
+        # still’s white would be the default’s, not this file’s).
+        expect(committed("morph") == ROOT / "scenes/anim/morph.glb", "the morph is scenes/anim/morph.glb")
+        morph = bytes_of("morph")
+        morph_json_len = struct.unpack("<I", morph[12:16])[0]
+        morph_doc = json.loads(morph[20 : 20 + morph_json_len])
+        mesh = morph_doc["meshes"][0]
+        expect(mesh["extras"]["targetNames"] == ["tall", "wide"], "the two targets are named")
+        expect(len(mesh["primitives"][0]["targets"]) == 2, "the primitive carries both targets")
+        expect(mesh["primitives"][0].get("material") == 0, "and refers to the file's material")
+        expect(len(mesh["weights"]) == 2, "both start at zero")
+        # The deltas are offsets, not absolute positions: the first target's
+        # accessor holds +y only (a scale of two in Y), so its min y is -1 and
+        # its max y is +1 — an ABSOLUTE target would have the same min/max as
+        # the base mesh and the picture would not stretch as it does.
+        tall = morph_doc["accessors"][2]
+        wide = morph_doc["accessors"][3]
+        expect(tall["min"][1] == -1.0 and tall["max"][1] == 1.0, "the tall target is a delta in y")
+        expect(wide["min"][0] == -1.0 and wide["max"][0] == 1.0, "the wide target is a delta in x")
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
     expect(main(["dielectric", "--check"]) == EXIT_OK, "the committed matte.glb matches")
+    expect(main(["morph", "--check"]) == EXIT_OK, "the committed morph.glb matches")
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK
 
