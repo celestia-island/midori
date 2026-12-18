@@ -84,6 +84,7 @@ PROBE = r"""
     ready: document.documentElement.getAttribute('data-tairitsu-ready') || null,
     frames: Number(canvas.getAttribute('data-frames') || 0),
     published: (canvas.getAttribute('data-center') || '').split(',').map(Number),
+    error: canvas.getAttribute('data-error'),
   };
 })()
 """
@@ -139,6 +140,8 @@ def main() -> int:
         if not last or not last.get("canvas") or not last.get("gl"):
             print("no webgl2 canvas on the page", file=sys.stderr)
             return EXIT_FAILED
+        if last.get("error"):
+            print(f"the component reported: {last['error']}", file=sys.stderr)
         published = last.get("published") or []
         if len(published) != 3:
             print("the component published no centre pixel", file=sys.stderr)

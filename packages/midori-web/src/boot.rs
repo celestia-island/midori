@@ -1,13 +1,14 @@
 #![cfg(target_family = "wasm")]
 //! The component's entry: the page calls `tairitsu_component_bootstrap`, and
-//! this reads the scene it was built with, uploads its mesh, and draws every
-//! frame the browser asks for.
+//! this fetches the scene, uploads its mesh, and draws every frame the browser
+//! asks for.
 //!
 //! The scene is FETCHED (`cube.toml`, beside the page) and the glb is compiled
 //! in (`include_bytes!`): `tairitsu_web::fetch_text` delivers a body as text,
 //! and a TOML is text. A binary asset needs a bytes path the WIT does not yet
 //! offer (`on-promise-resolved` carries a `string`); that is the next slice. The
-//! scene's URL is `?scene=` when the page names one, else `cube.toml`.
+//! URL and the manifest line that ships the file are in `asset.rs`, where the
+//! host can test them.
 
 #![deny(unsafe_code)]
 
@@ -18,11 +19,6 @@ use tairitsu_vdom::platform::DomOps;
 use tairitsu_vdom::platform::query::QueryOps;
 use tairitsu_vdom::platform::webgl::WebGLOps;
 
-/// The scene, beside the page. The packager copies `scenes/cube.toml` into
-/// the dist under this name. A page that wants another scene gets one when
-/// tairitsu exposes the window's search string (only `get_pathname` is there
-/// today); that is a later slice.
-const SCENE_URL: &str = "cube.toml";
 pub const CUBE_GLB: &[u8] = include_bytes!("../scenes/cube.glb");
 
 thread_local! {
@@ -52,14 +48,20 @@ fn run() -> Result<(), String> {
     // The canvas first, at a default size: the scene's own `[window]` is not
     // known until the fetch answers, and the viewport is set from it then.
     let gl = HostGl::mount("app", 640, 400)?;
-    let url = SCENE_URL;
+    let url = crate::asset::SCENE_URL;
     tairitsu_web::fetch_text(
         url,
         Box::new(move |answer| {
-            let _ = match answer {
+            let outcome = match answer {
                 Ok(text) => ready(gl, &text),
                 Err(error) => Err(format!("fetch {url}: {error}")),
             };
+            // A scene that did not load leaves a blank canvas otherwise: the
+            // probe can tell by the frame counter, a person cannot. Say it on
+            // the element, where the page (and a devtools) can read it.
+            if let Err(error) = outcome {
+                publish("error", &error);
+            }
         }),
     );
     Ok(())
@@ -72,9 +74,12 @@ fn ready(gl: HostGl, text: &str) -> Result<(), String> {
     let program = Program::link(&gl)?;
     let mesh = gltf::read_mesh(CUBE_GLB).map_err(|e| format!("cube.glb: {e}"))?;
     let cube = MeshOnGpu::upload(&gl, &mesh);
-    // Size the viewport to the scene's window and draw the first frame now;
-    // the frames after it come from `request_animation_frame`.
+    // Size the canvas AND the viewport to the scene's window, then draw the
+    // first frame now; the frames after it come from `request_animation_frame`.
+    // The canvas was mounted at a default size before the scene arrived, and a
+    // viewport larger than the drawing buffer clips the frame to its corner.
     let frame = scene::frame(&document, 0.0, &|_| None);
+    gl.resize(frame.width, frame.height);
     gl.platform()
         .webgl_viewport(gl.context(), 0, 0, frame.width as i32, frame.height as i32);
     gl.platform()
@@ -95,11 +100,19 @@ fn ready(gl: HostGl, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-// The browser clears a WebGL drawing buffer after it presents (the
-// canvas is created with `preserveDrawingBuffer: false`), so a frame
-// drawn once and never again reads back as nothing. Draw on every
-// animation frame: the scene clock is 0 for now, which makes every
-// frame the same frame and the loop cheap; the clock is the next slice.
+/// Put a fact on the canvas where the page can read it (`data-<name>`).
+/// Found by id, not through the state: a fetch that fails never reaches
+/// `ready`, and the error is the one message that must land on the page.
+fn publish(name: &str, value: &str) {
+    use tairitsu_vdom::platform::DomOps;
+    use tairitsu_vdom::platform::query::QueryOps;
+    let Some(platform) = tairitsu_web::WitPlatform::new().ok() else {
+        return;
+    };
+    if let Some(canvas) = platform.get_element_by_id("midori") {
+        platform.set_attribute(&canvas, &format!("data-{name}"), value);
+    }
+}
 
 /// Draw one frame from the stored state, then ask for the next.
 fn draw_now() {

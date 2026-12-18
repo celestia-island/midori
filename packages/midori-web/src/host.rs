@@ -21,12 +21,14 @@ pub mod wit {
     pub struct HostGl {
         platform: WitPlatform,
         ctx: WebGLContext,
+        canvas: tairitsu_web::WitElement,
     }
 
     impl HostGl {
-        /// A `webgl2` canvas of the scene's size, created here and mounted under
-        /// `#app` (the page the packager writes has that one element and no
-        /// canvas of its own). `width` / `height` are the scene's `[window]`.
+        /// A `webgl2` canvas, created here and mounted under `#app` (the page
+        /// the packager writes has that one element and no canvas of its own),
+        /// at the size given. The scene's `[window]` is applied later by
+        /// `resize`, once the fetch has brought the scene in.
         pub fn mount(app_id: &str, width: u32, height: u32) -> Result<HostGl, String> {
             let platform = WitPlatform::new().map_err(|e| format!("platform: {e:?}"))?;
             let app = platform
@@ -40,9 +42,28 @@ pub mod wit {
             let ctx = platform
                 .webgl_get_context(&canvas, WebGLContextKind::Webgl2)
                 .ok_or("the canvas refused a webgl2 context")?;
-            Ok(HostGl { platform, ctx })
+            Ok(HostGl {
+                platform,
+                ctx,
+                canvas,
+            })
         }
 
+        /// Size the canvas to the scene's window. The canvas is mounted at a
+        /// default before the scene arrives; a viewport larger than the drawing
+        /// buffer clips the frame to its top-left corner, so `[window]` must
+        /// reach the canvas too, not only the viewport.
+        pub fn resize(&self, width: u32, height: u32) {
+            self.platform
+                .set_attribute(&self.canvas, "width", &width.to_string());
+            self.platform
+                .set_attribute(&self.canvas, "height", &height.to_string());
+        }
+
+        /// The canvas the component mounted, for publishing on it.
+        pub fn canvas(&self) -> &tairitsu_web::WitElement {
+            &self.canvas
+        }
         /// The context every op is issued on.
         pub fn context(&self) -> WebGLContext {
             self.ctx
@@ -62,6 +83,7 @@ pub mod wit {
             WitPlatform::new().ok().map(|platform| HostGl {
                 platform,
                 ctx: self.ctx,
+                canvas: self.canvas,
             })
         }
     }

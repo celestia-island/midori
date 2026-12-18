@@ -17,6 +17,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod asset;
 #[cfg(target_family = "wasm")]
 mod boot;
 pub mod gl;
