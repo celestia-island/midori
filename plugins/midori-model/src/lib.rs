@@ -3007,7 +3007,6 @@ fn play_model_animations(
         let started = player.playing_animations().count() > 0;
         if !started {
             player.start(*node_index);
-            bevy::log::warn!("DBG anim: STARTED clip {}", mark.clip);
         }
         seek_clip(&mut player, clock.seconds as f32, mark.weight);
     }

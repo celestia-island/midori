@@ -293,23 +293,20 @@ impl TrackConfig {
             ));
         }
         let mut previous = f64::NEG_INFINITY;
-        for key in &self.keys {
-            if !key[0].is_finite() || !key[1].is_finite() {
+        for [when, value] in &self.keys {
+            if !when.is_finite() || !value.is_finite() {
                 return Err(MountError::config(
                     node,
                     "every keyframe has to be two finite numbers, `[seconds, value]`",
                 ));
             }
-            if key[0] < previous {
+            if *when < previous {
                 return Err(MountError::config(
                     node,
-                    format!(
-                        "`keys` are out of order: {} s comes after {previous} s",
-                        key[0]
-                    ),
+                    format!("`keys` are out of order: {when} s comes after {previous} s"),
                 ));
             }
-            previous = key[0];
+            previous = *when;
         }
         if self.target.trim().is_empty() {
             return Err(MountError::config(
@@ -753,8 +750,8 @@ pub struct Track {
 /// The configuration of an `anim.vector`: three axes on one clock.
 ///
 /// three.js calls this a `VectorKeyframeTrack` — one time list and a value list
-/// three wide. The document shape here is a keyframe whose value is the triple,
-/// because a scene is a document read by people:
+/// three wide. The document shape here is the same flat list, because a scene
+/// is a document read by people:
 ///
 /// ```toml
 /// [[nodes]]
@@ -764,7 +761,7 @@ pub struct Track {
 /// target = "probe"
 /// property = "position"
 /// interpolation = "smooth"
-/// keys = [[0.0, [-1.5, 0.0, 0.0]], [2.0, [1.5, 1.0, 0.0]]]
+/// keys = [[0.0, -1.5, 0.0, 0.0], [2.0, 1.5, 1.0, 0.0]]
 /// ```
 ///
 /// # Why this is a separate kind and not a wider `anim.track`
@@ -795,8 +792,8 @@ pub struct VectorConfig {
     /// How the curve reads between two of those keys.
     #[serde(default)]
     pub interpolation: Interpolation,
-    /// The keyframes, as `[seconds, [x, y, z]]` triples, in time order.
-    pub keys: Vec<(f64, [f64; 3])>,
+    /// The keyframes, as `[seconds, x, y, z]`, in time order.
+    pub keys: Vec<[f64; 4]>,
     /// What happens after the last key.
     #[serde(default)]
     pub mode: Mode,
@@ -828,20 +825,21 @@ impl VectorConfig {
             ));
         }
         let mut previous = f64::NEG_INFINITY;
-        for (when, value) in &self.keys {
+        for key in &self.keys {
+            let (when, value) = (key[0], &key[1..]);
             if !when.is_finite() || value.iter().any(|part| !part.is_finite()) {
                 return Err(MountError::config(
                     node,
-                    "every keyframe has to be a finite time and three finite numbers, `[seconds, [x, y, z]]`",
+                    "every keyframe has to be a finite time and three finite numbers, `[seconds, x, y, z]`",
                 ));
             }
-            if *when < previous {
+            if when < previous {
                 return Err(MountError::config(
                     node,
                     format!("`keys` are out of order: {when} s comes after {previous} s"),
                 ));
             }
-            previous = *when;
+            previous = when;
         }
         if self.target.trim().is_empty() {
             return Err(MountError::config(
@@ -877,6 +875,16 @@ impl VectorConfig {
 /// three.js's `QuaternionKeyframeTrack` takes.
 pub type Quaternion = [f64; 4];
 
+/// The quaternion a flat `[seconds, x, y, z, w]` key carries.
+///
+/// The document shape is flat — `[t, x, y, z]` for a vector, `[t, x, y, z, w]`
+/// for a rotation — so a scene writes one list per keyframe rather than a
+/// nested one. The readers of the curve still want the quaternion on its own;
+/// this is that, without copying the time.
+fn quaternion_of(key: &[f64; 5]) -> Quaternion {
+    [key[1], key[2], key[3], key[4]]
+}
+
 /// The configuration of an `anim.rotation`: keyframed orientation.
 ///
 /// three.js calls this a `QuaternionKeyframeTrack`, and two of its rules are
@@ -891,7 +899,7 @@ pub type Quaternion = [f64; 4];
 ///   for a spline and silently got slerp is a scene whose author will not find
 ///   out until the picture disagrees with what they wrote.
 ///
-/// The keys are `[seconds, [x, y, z, w]]`. They are normalised when the track
+/// The keys are `[seconds, x, y, z, w]`. They are normalised when the track
 /// is mounted, so a document may write an unnormalised rotation and get the
 /// same picture as one that spent the time to normalise it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -905,8 +913,8 @@ pub struct RotationConfig {
     /// How the orientation is read between two keys.
     #[serde(default)]
     pub interpolation: Interpolation,
-    /// The keyframes, as `[seconds, [x, y, z, w]]`, in time order.
-    pub keys: Vec<(f64, Quaternion)>,
+    /// The keyframes, as `[seconds, x, y, z, w]`, in time order.
+    pub keys: Vec<[f64; 5]>,
     /// What happens after the last key.
     #[serde(default)]
     pub mode: Mode,
@@ -937,11 +945,12 @@ impl RotationConfig {
             ));
         }
         let mut previous = f64::NEG_INFINITY;
-        for (when, value) in &self.keys {
+        for key in &self.keys {
+            let (when, value) = (key[0], &key[1..]);
             if !when.is_finite() || value.iter().any(|part| !part.is_finite()) {
                 return Err(MountError::config(
                     node,
-                    "every keyframe has to be a finite time and four finite numbers, `[seconds, [x, y, z, w]]`",
+                    "every keyframe has to be a finite time and four finite numbers, `[seconds, x, y, z, w]`",
                 ));
             }
             // A zero quaternion has no orientation: normalising it divides by
@@ -953,13 +962,13 @@ impl RotationConfig {
                     "a keyframe's rotation is all zeros, and a zero quaternion has no orientation",
                 ));
             }
-            if *when < previous {
+            if when < previous {
                 return Err(MountError::config(
                     node,
                     format!("`keys` are out of order: {when} s comes after {previous} s"),
                 ));
             }
-            previous = *when;
+            previous = when;
         }
         if self.target.trim().is_empty() {
             return Err(MountError::config(
@@ -1010,8 +1019,8 @@ pub struct VectorTrack {
     pub clock: TrackClock,
     /// How the curve reads between two keys.
     pub interpolation: Interpolation,
-    /// The keyframes.
-    pub keys: Vec<(f64, [f64; 3])>,
+    /// The keyframes, as `[seconds, x, y, z]`.
+    pub keys: Vec<[f64; 4]>,
     /// What happens after the last one.
     pub mode: Mode,
     /// How much this track counts when another moves the same node.
@@ -1035,7 +1044,7 @@ impl VectorTrack {
             let scalar: Vec<[f64; 2]> = self
                 .keys
                 .iter()
-                .map(|(when, value)| [*when, value[index]])
+                .map(|key| [key[0], key[1 + index]])
                 .collect();
             at_time_with(&scalar, self.mode, self.interpolation, t)
         };
@@ -1053,7 +1062,7 @@ pub struct RotationTrack {
     /// How the orientation is read between two keys (slerp or step).
     pub interpolation: Interpolation,
     /// The keyframes, normalised at mount.
-    pub keys: Vec<(f64, Quaternion)>,
+    pub keys: Vec<[f64; 5]>,
     /// What happens after the last one.
     pub mode: Mode,
     /// How much this track counts when another turns the same node.
@@ -1075,20 +1084,20 @@ impl RotationTrack {
     pub fn value_at(&self, t: f64) -> Quaternion {
         match self.keys.len() {
             0 => [0.0, 0.0, 0.0, 1.0],
-            1 => self.keys[0].1,
+            1 => quaternion_of(&self.keys[0]),
             _ => {
-                let first = self.keys[0].0;
-                let last = self.keys[self.keys.len() - 1].0;
+                let first = self.keys[0][0];
+                let last = self.keys[self.keys.len() - 1][0];
                 let span = last - first;
                 if t < first {
-                    return self.keys[0].1;
+                    return quaternion_of(&self.keys[0]);
                 }
                 // The clock resolution is the scalar track's, so a rotation
                 // repeats, folds and lands on the same seam instant as every
                 // other kind. `before` and `after` are the bracketing keys.
                 let when = if t >= last {
                     match self.mode {
-                        Mode::Once => return self.keys[self.keys.len() - 1].1,
+                        Mode::Once => return quaternion_of(&self.keys[self.keys.len() - 1]),
                         Mode::Loop if span > 0.0 => {
                             let into = (t - first) % span;
                             if into == 0.0 { last } else { first + into }
@@ -1102,7 +1111,7 @@ impl RotationTrack {
                                     folded
                                 }
                         }
-                        _ => return self.keys[self.keys.len() - 1].1,
+                        _ => return quaternion_of(&self.keys[self.keys.len() - 1]),
                     }
                 } else {
                     t
@@ -1112,14 +1121,14 @@ impl RotationTrack {
                 let mut high = self.keys.len() - 1;
                 while high - low > 1 {
                     let middle = (low + high) / 2;
-                    if self.keys[middle].0 <= when {
+                    if self.keys[middle][0] <= when {
                         low = middle;
                     } else {
                         high = middle;
                     }
                 }
-                let (t0, q0) = self.keys[low];
-                let (t1, q1) = self.keys[high];
+                let (t0, q0) = (self.keys[low][0], quaternion_of(&self.keys[low]));
+                let (t1, q1) = (self.keys[high][0], quaternion_of(&self.keys[high]));
                 let length = t1 - t0;
                 if length <= 0.0 || when.is_nan() {
                     // Two keys at one instant: the later one wins, as in the
@@ -1751,10 +1760,13 @@ impl ScenePlugin for AnimPlugin {
                 // Normalised once here rather than every frame: a document may
                 // write an unnormalised rotation, and slerp's thresholds assume
                 // unit length.
-                let keys: Vec<(f64, Quaternion)> = config
+                let keys: Vec<[f64; 5]> = config
                     .keys
                     .into_iter()
-                    .map(|(when, q)| (when, normalise(q)))
+                    .map(|key| {
+                        let q = normalise(quaternion_of(&key));
+                        [key[0], q[0], q[1], q[2], q[3]]
+                    })
                     .collect();
                 ctx.insert(RotationTrack {
                     target: config.target,
@@ -1804,25 +1816,11 @@ impl ScenePlugin for AnimPlugin {
                         ));
                     }
                 }
-                // Two morph tracks on one target and one name are two
-                // answers for one number, the same collision the scalar kinds
-                // refuse.
-                let clashing = ctx.world_scope(|world| {
-                    world.query::<&MorphTrack>().iter(world).any(|track| {
-                        track.target == config.target
-                            && track.target_name == config.target_name
-                            && track.index == config.index
-                    })
-                });
-                if clashing {
-                    return Err(MountError::config(
-                        node,
-                        format!(
-                            "`{}` already has a morph track on that target: one target is one answer",
-                            config.target,
-                        ),
-                    ));
-                }
+                // Two morph tracks on one target are allowed and mixed by
+                // weight, as two scalar tracks on one axis are: the tick
+                // blends them. (Refusing the second one made `weight` a field
+                // nothing could observe — a lone contributor's share
+                // normalises to the whole value.)
                 ctx.insert(MorphTrack {
                     target: config.target,
                     target_name: config.target_name,
@@ -2240,50 +2238,74 @@ fn move_along_the_clock(
     // that names a morph target the file does not have is a document error
     // the mount could not see (the names come from the loaded mesh).
     if !morph_wanted.is_empty() {
-        let mut targets: BTreeMap<(Entity, String), f64> = BTreeMap::new();
-        for ((target, name), contributions) in morph_wanted.iter() {
-            let Some(value) = blend(contributions) else {
+        // A track addresses its target by name or by `#index`, and two tracks
+        // on one target may use the two spellings. The ADDRESS is not the slot,
+        // so each model's wishes are resolved against the mesh's names here,
+        // where the mesh is in reach, and only then blended — gathering by the
+        // resolved slot would need the mesh, which is found per model.
+        //
+        // (Measured before this: a name-addressed track and an index-addressed
+        // one on the same target landed in two buckets, each blended alone, and
+        // the last write won — the picture depended on document order.)
+        let by_model: BTreeMap<Entity, Vec<(String, f64, f64)>> = {
+            let mut by_model: BTreeMap<Entity, Vec<(String, f64, f64)>> = BTreeMap::new();
+            for ((target, name), contributions) in morph_wanted.iter() {
+                for (value, weight) in contributions {
+                    by_model
+                        .entry(*target)
+                        .or_default()
+                        .push((name.clone(), *value, *weight));
+                }
+            }
+            by_model
+        };
+        for (model, wishes) in by_model {
+            let Some(morph_entity) = morph_in_subtree(&model, &children, &morphs.p0(), &roots)
+            else {
                 continue;
             };
-            targets.insert((*target, name.clone()), value);
-        }
-        let mut wrote: BTreeMap<Entity, Vec<(String, f64)>> = BTreeMap::new();
-        for ((target, name), value) in targets {
-            wrote.entry(target).or_default().push((name, value));
-        }
-        for (model, wishes) in wrote {
+            // Bind the ParamSet borrow to a local: `morphs.p1()` returns a
+            // fresh guard each call, and holding a reference into a temporary
+            // would drop it at the end of the statement.
+            let mut write_morphs = morphs.p1();
+            let Ok(mut weights) = write_morphs.get_mut(morph_entity) else {
+                continue;
+            };
+            // The names are the mesh's own — the ones bevy_gltf read from the
+            // file's `extras.targetNames` — and the mesh handle is the one
+            // `MorphWeights` was built with.
+            let names: Vec<String> = meshes
+                .as_deref()
+                .and_then(|meshes| {
+                    weights
+                        .first_mesh()
+                        .and_then(|handle| meshes.get(handle))
+                        .and_then(|mesh| mesh.morph_target_names().map(<[String]>::to_vec))
+                })
+                .unwrap_or_default();
+            let mut per_slot: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
             for wish in wishes {
-                let Some(morph_entity) = morph_in_subtree(&model, &children, &morphs.p0(), &roots)
-                else {
-                    continue;
-                };
-                // Bind the ParamSet borrow to a local: `morphs.p1()` returns a
-                // fresh guard each call, and holding a reference into a
-                // temporary would drop it at the end of the statement.
-                let mut write_morphs = morphs.p1();
-                let Ok(mut weights) = write_morphs.get_mut(morph_entity) else {
-                    continue;
-                };
-                // The name is an index into the mesh's own `morph_target_names`,
-                // which bevy_gltf read from the file's `extras.targetNames`; the
-                // mesh handle is the one `MorphWeights` was built with.
-                let slot = match wish.0.strip_prefix('#') {
-                    Some(index) => index.parse::<usize>().ok(),
-                    None => meshes
-                        .as_deref()
-                        .and_then(|meshes| {
-                            weights
-                                .first_mesh()
-                                .and_then(|handle| meshes.get(handle))
-                                .and_then(|mesh| mesh.morph_target_names())
-                        })
-                        .and_then(|names| names.iter().position(|candidate| *candidate == wish.0)),
-                };
+                // A name first: a file may legitimately name a target `#0`,
+                // and the index spelling would otherwise shadow it.
+                let slot = names
+                    .iter()
+                    .position(|candidate| *candidate == wish.0)
+                    .or_else(|| {
+                        wish.0
+                            .strip_prefix('#')
+                            .and_then(|index| index.parse::<usize>().ok())
+                    });
                 let Some(slot) = slot else {
                     continue;
                 };
+                per_slot.entry(slot).or_default().push((wish.1, wish.2));
+            }
+            for (slot, contributions) in per_slot {
+                let Some(value) = blend(&contributions) else {
+                    continue;
+                };
                 if let Some(weight) = weights.weights_mut().get_mut(slot) {
-                    *weight = wish.1 as f32;
+                    *weight = value as f32;
                 }
             }
         }
@@ -3490,11 +3512,11 @@ mod tests {
     /// three.js's `VectorKeyframeTrack` takes flat values, so the reference
     /// script's `[0, 10, 20,  5, 0, -5,  1, 2, 3]` is these three triples —
     /// key 0 is `[0, 10, 20]`, key 1 is `[5, 0, -5]`, key 2 is `[1, 2, 3]`.
-    fn vector_keys() -> Vec<(f64, [f64; 3])> {
+    fn vector_keys() -> Vec<[f64; 4]> {
         vec![
-            (0.0, [0.0, 10.0, 20.0]),
-            (1.0, [5.0, 0.0, -5.0]),
-            (3.0, [1.0, 2.0, 3.0]),
+            [0.0, 0.0, 10.0, 20.0],
+            [1.0, 5.0, 0.0, -5.0],
+            [3.0, 1.0, 2.0, 3.0],
         ]
     }
 
@@ -3654,7 +3676,7 @@ mod tests {
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"sweep\"\nkind = \"anim.vector\"\n[nodes.config]\n",
             "target = \"probe\"\ninterpolation = \"smooth\"\n",
-            "keys = [[0.0, [-1.5, 0.0, 0.0]], [2.0, [1.5, 1.0, 0.0]]]\n",
+            "keys = [[0.0, -1.5, 0.0, 0.0], [2.0, 1.5, 1.0, 0.0]]\n",
         ));
         let (world, mount) = mounted(&text);
         assert!(mount.is_clean(), "{:?}", mount.issues);
@@ -3662,8 +3684,8 @@ mod tests {
         assert_eq!(track.target, "probe");
         assert_eq!(track.property, Property::Position);
         assert_eq!(track.interpolation, Interpolation::Smooth);
-        assert_eq!(track.keys[0], (0.0, [-1.5, 0.0, 0.0]));
-        assert_eq!(track.keys[1], (2.0, [1.5, 1.0, 0.0]));
+        assert_eq!(track.keys[0], [0.0, -1.5, 0.0, 0.0]);
+        assert_eq!(track.keys[1], [2.0, 1.5, 1.0, 0.0]);
         assert_eq!(track.mode, Mode::Once);
         assert_eq!(track.weight, 1.0);
     }
@@ -3678,7 +3700,7 @@ mod tests {
             if index > 0 {
                 config.push_str(", ");
             }
-            config.push_str(&format!("[{index}.0, [0.0, 0.0, 0.0]]"));
+            config.push_str(&format!("[{index}.0, 0.0, 0.0, 0.0]"));
         }
         config.push(']');
         let parsed = scene(&format!(
@@ -3705,7 +3727,7 @@ mod tests {
         let text = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"growth\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, 1.0, 1.0, 1.0]]\n\n",
             "[[nodes]]\nid = \"movement\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\nproperty = \"position\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n",
         ));
@@ -3731,7 +3753,7 @@ mod tests {
             "[[nodes]]\nid = \"sweep\"\nkind = \"anim.vector\"\n[nodes.config]\n",
             "target = \"probe\"\nproperty = \"scale\"\nclock = \"frame\"\n",
             "interpolation = \"discrete\"\nmode = \"ping-pong\"\nweight = 0.25\n",
-            "state = \"walk\"\nkeys = [[0.0, [1.0, 2.0, 3.0]], [2.0, [4.0, 5.0, 6.0]]]\n",
+            "state = \"walk\"\nkeys = [[0.0, 1.0, 2.0, 3.0], [2.0, 4.0, 5.0, 6.0]]\n",
         ));
         let (world, mount) = mounted(&text);
         assert!(mount.is_clean(), "{:?}", mount.issues);
@@ -3757,7 +3779,7 @@ mod tests {
         let text = scene(concat!(
             "schema = 1\nid = \"t\"\n\n",
             "[[nodes]]\nid = \"sweep\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0]]\n\n",
             "[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n",
         ));
         let (_, mount) = mounted(&text);
@@ -3777,9 +3799,9 @@ mod tests {
         let text = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"move\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nproperty = \"position\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n\n",
+            "target = \"probe\"\nproperty = \"position\"\nkeys = [[0.0, 0.0, 0.0, 0.0]]\n\n",
             "[[nodes]]\nid = \"grow\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, 1.0, 1.0, 1.0]]\n",
         ));
         let (_, mount) = mounted(&text);
         assert!(mount.is_clean(), "{:?}", mount.issues);
@@ -3813,9 +3835,9 @@ mod tests {
         let mut second = vector_track(Interpolation::Linear, Mode::Once);
         second.weight = 3.0;
         second.keys = vec![
-            (0.0, [0.0, 0.0, 0.0]),
-            (1.0, [0.0, 0.0, 0.0]),
-            (3.0, [0.0, 0.0, 0.0]),
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0, 0.0],
         ];
         app.world_mut().spawn(first);
         app.world_mut().spawn(second);
@@ -3860,10 +3882,10 @@ mod tests {
                 fade: 1.0,
             });
             let mut walk = vector_track(Interpolation::Linear, Mode::Once);
-            walk.keys = vec![(0.0, [1.0, 0.0, 0.0]), (1.0, [1.0, 0.0, 0.0])];
+            walk.keys = vec![[0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]];
             walk.state = Some("walk".into());
             let mut run = vector_track(Interpolation::Linear, Mode::Once);
-            run.keys = vec![(0.0, [0.0, 4.0, 0.0]), (1.0, [0.0, 4.0, 0.0])];
+            run.keys = vec![[0.0, 0.0, 4.0, 0.0], [1.0, 0.0, 4.0, 0.0]];
             run.state = Some("run".into());
             app.world_mut().spawn(walk);
             app.world_mut().spawn(run);
@@ -3948,7 +3970,7 @@ mod tests {
             "[[nodes]]\nid = \"movement\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\nproperty = \"position\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n\n",
             "[[nodes]]\nid = \"growth\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, 1.0, 1.0, 1.0]]\n",
         ));
         let (_, mount) = mounted(&text);
         assert!(
@@ -3965,7 +3987,7 @@ mod tests {
             "[[nodes]]\nid = \"movement\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n\n",
             "[[nodes]]\nid = \"growth\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, 1.0, 1.0, 1.0]]\n",
         ));
         let (_, mount) = mounted(&text);
         assert_eq!(
@@ -3984,7 +4006,7 @@ mod tests {
             "[[nodes]]\nid = \"scalar\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n\n",
             "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0]]\n",
         ));
         let (_, mount) = mounted(&text);
         assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
@@ -4003,7 +4025,7 @@ mod tests {
         let text = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0]]\n\n",
             "[[nodes]]\nid = \"scalar\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n",
         ));
@@ -4020,7 +4042,7 @@ mod tests {
             "[[nodes]]\nid = \"scalar\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n\n",
             "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0]]\n",
         ));
         let (_, mount) = mounted(&text);
         assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
@@ -4032,28 +4054,28 @@ mod tests {
         for (config, expected) in [
             ("target = \"probe\"\nkeys = []", "at least one keyframe"),
             (
-                "target = \"probe\"\nkeys = [[1.0, [0.0, 0.0, 0.0]], [0.0, [1.0, 1.0, 1.0]]]",
+                "target = \"probe\"\nkeys = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0]]",
                 "out of order",
             ),
             (
-                "target = \"probe\"\nkeys = [[0.0, [0.0, nan, 0.0]]]",
+                "target = \"probe\"\nkeys = [[0.0, 0.0, nan, 0.0]]",
                 "three finite numbers",
             ),
             (
-                "target = \"\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]",
+                "target = \"\"\nkeys = [[0.0, 0.0, 0.0, 0.0]]",
                 "whose transform moves",
             ),
             (
-                "target = \"vector\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]",
+                "target = \"vector\"\nkeys = [[0.0, 0.0, 0.0, 0.0]]",
                 "cannot move itself",
             ),
             (
-                "target = \"probe\"\nstate = \"  \"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]",
+                "target = \"probe\"\nstate = \"  \"\nkeys = [[0.0, 0.0, 0.0, 0.0]]",
                 "a state has a name",
             ),
-            ("keys = [[0.0, [0.0, 0.0, 0.0]]]", "missing field `target`"),
+            ("keys = [[0.0, 0.0, 0.0, 0.0]]", "missing field `target`"),
             (
-                "target = \"probe\"\nweight = -1.0\nkeys = [[0.0, [0.0, 0.0, 0.0]]]",
+                "target = \"probe\"\nweight = -1.0\nkeys = [[0.0, 0.0, 0.0, 0.0]]",
                 "a weight is zero or more",
             ),
         ] {
@@ -4077,19 +4099,17 @@ mod tests {
     /// A quarter turn's components are `sin(45°)` and `cos(45°)`, which is
     /// `FRAC_1_SQRT_2`; the library prints 0.7071068 because that is the same
     /// number to seven places.
-    fn rotation_keys() -> Vec<(f64, Quaternion)> {
+    fn rotation_keys() -> Vec<[f64; 5]> {
         vec![
-            (0.0, [0.0, 0.0, 0.0, 1.0]),
-            (
+            [0.0, 0.0, 0.0, 0.0, 1.0],
+            [
                 1.0,
-                [
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                ],
-            ),
-            (3.0, [0.382_683_43, 0.0, 0.0, 0.923_879_53]),
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            [3.0, 0.382_683_43, 0.0, 0.0, 0.923_879_53],
         ]
     }
 
@@ -4146,8 +4166,8 @@ mod tests {
         }
         // And it is NOT the component mean of the two keys: a straight line
         // through them is shorter than a unit quaternion.
-        let a = rotation_keys()[0].1;
-        let b = rotation_keys()[1].1;
+        let a = quaternion_of(&rotation_keys()[0]);
+        let b = quaternion_of(&rotation_keys()[1]);
         let mean = [
             (a[0] + b[0]) / 2.0,
             (a[1] + b[1]) / 2.0,
@@ -4176,7 +4196,7 @@ mod tests {
             target: "probe".into(),
             clock: TrackClock::Scene,
             interpolation: Interpolation::Linear,
-            keys: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 0.0, -1.0])],
+            keys: vec![[0.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0, -1.0]],
             mode: Mode::Once,
             weight: 1.0,
             state: None,
@@ -4191,14 +4211,24 @@ mod tests {
         // to the cycle that just finished — the same rules `at_time_with`
         // pins for a scalar track.
         let once = rotation_track(Interpolation::Linear, Mode::Once);
-        assert_quat(once.value_at(-1.0), rotation_keys()[0].1, -1.0, "before");
-        assert_quat(once.value_at(9.0), rotation_keys()[2].1, 9.0, "after");
+        assert_quat(
+            once.value_at(-1.0),
+            quaternion_of(&rotation_keys()[0]),
+            -1.0,
+            "before",
+        );
+        assert_quat(
+            once.value_at(9.0),
+            quaternion_of(&rotation_keys()[2]),
+            9.0,
+            "after",
+        );
         let looping = rotation_track(Interpolation::Linear, Mode::Loop);
         // One span is 3 s, so t = 4 s is 1 s into the next cycle.
         assert_quat(looping.value_at(4.0), once.value_at(1.0), 4.0, "loop");
         assert_quat(
             looping.value_at(3.0),
-            rotation_keys()[2].1,
+            quaternion_of(&rotation_keys()[2]),
             3.0,
             "the seam is the last key",
         );
@@ -4229,19 +4259,19 @@ mod tests {
         let track = rotation_track(Interpolation::Discrete, Mode::Once);
         assert_quat(
             track.value_at(0.5),
-            rotation_keys()[0].1,
+            quaternion_of(&rotation_keys()[0]),
             0.5,
             "discrete holds the first key",
         );
         assert_quat(
             track.value_at(1.5),
-            rotation_keys()[1].1,
+            quaternion_of(&rotation_keys()[1]),
             1.5,
             "discrete steps at the second key",
         );
         assert_quat(
             track.value_at(3.0),
-            rotation_keys()[2].1,
+            quaternion_of(&rotation_keys()[2]),
             3.0,
             "discrete reaches the last key",
         );
@@ -4364,7 +4394,7 @@ mod tests {
         let text = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 2.0]], [2.0, [0.0, 1.0, 0.0, 0.0]]]\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 2.0], [2.0, 0.0, 1.0, 0.0, 0.0]]\n",
         ));
         let (world, mount) = mounted(&text);
         assert!(mount.is_clean(), "{:?}", mount.issues);
@@ -4372,13 +4402,13 @@ mod tests {
         assert_eq!(track.target, "probe");
         assert_eq!(track.keys.len(), 2);
         assert_quat(
-            track.keys[0].1,
+            quaternion_of(&track.keys[0]),
             [0.0, 0.0, 0.0, 1.0],
             0.0,
             "normalised first key",
         );
         assert_quat(
-            track.keys[1].1,
+            quaternion_of(&track.keys[1]),
             [0.0, 1.0, 0.0, 0.0],
             2.0,
             "normalised second key",
@@ -4394,7 +4424,7 @@ mod tests {
             if index > 0 {
                 config.push_str(", ");
             }
-            config.push_str(&format!("[{index}.0, [0.0, 0.0, 0.0, 1.0]]"));
+            config.push_str(&format!("[{index}.0, 0.0, 0.0, 0.0, 1.0]"));
         }
         config.push(']');
         let parsed = scene(&format!(
@@ -4542,28 +4572,24 @@ mod tests {
         let mut lighter = rotation_track(Interpolation::Linear, Mode::Once);
         lighter.weight = 1.0;
         lighter.keys = vec![
-            (
+            [
                 0.0,
-                [
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                ],
-            ),
-            (
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            [
                 1.0,
-                [
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                ],
-            ),
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
         ];
         let mut heavier = rotation_track(Interpolation::Linear, Mode::Once);
         heavier.weight = 3.0;
-        heavier.keys = vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 0.0, 1.0])];
+        heavier.keys = vec![[0.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0, 1.0]];
         let mut both = bevy::app::App::new();
         both.insert_resource(SceneClock::at(0.5))
             .insert_resource(SceneFrame::at(0.0))
@@ -4613,24 +4639,20 @@ mod tests {
         });
         let mut walking = rotation_track(Interpolation::Linear, Mode::Once);
         walking.keys = vec![
-            (
+            [
                 0.0,
-                [
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                ],
-            ),
-            (
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            [
                 1.0,
-                [
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                    0.0,
-                    std::f64::consts::FRAC_1_SQRT_2,
-                ],
-            ),
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
         ];
         walking.state = Some("run".into());
         app.world_mut().spawn(walking);
@@ -4686,7 +4708,7 @@ mod tests {
             "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
             "target = \"probe\"\nclock = \"frame\"\ninterpolation = \"discrete\"\n",
             "mode = \"ping-pong\"\nweight = 0.25\nstate = \"walk\"\n",
-            "keys = [[0.0, [0.0, 0.0, 0.0, 1.0]], [2.0, [0.0, 1.0, 0.0, 0.0]]]\n",
+            "keys = [[0.0, 0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 1.0, 0.0, 0.0]]\n",
         ));
         let (world, mount) = mounted(&text);
         assert!(mount.is_clean(), "{:?}", mount.issues);
@@ -4707,7 +4729,7 @@ mod tests {
         let text = scene(concat!(
             "schema = 1\nid = \"t\"\n\n",
             "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]\n\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n\n",
             "[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n",
         ));
         let (_, mount) = mounted(&text);
@@ -4723,39 +4745,39 @@ mod tests {
         for (config, expected) in [
             ("target = \"probe\"\nkeys = []", "at least one keyframe"),
             (
-                "target = \"probe\"\nkeys = [[1.0, [0.0, 0.0, 0.0, 1.0]], [0.0, [0.0, 0.0, 0.0, 1.0]]]",
+                "target = \"probe\"\nkeys = [[1.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]]",
                 "out of order",
             ),
             (
-                "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0, nan]]]",
+                "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0, nan]]",
                 "four finite numbers",
             ),
             (
-                "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 0.0]]]",
+                "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 0.0]]",
                 "a zero quaternion has no orientation",
             ),
             (
-                "target = \"\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]",
+                "target = \"\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]",
                 "whose orientation turns",
             ),
             (
-                "target = \"turn\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]",
+                "target = \"turn\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]",
                 "cannot turn itself",
             ),
             (
-                "target = \"probe\"\nweight = -1.0\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]",
+                "target = \"probe\"\nweight = -1.0\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]",
                 "a weight is zero or more",
             ),
             (
-                "target = \"probe\"\nstate = \"  \"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]",
+                "target = \"probe\"\nstate = \"  \"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]",
                 "a state has a name",
             ),
             (
-                "target = \"probe\"\ninterpolation = \"smooth\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]",
+                "target = \"probe\"\ninterpolation = \"smooth\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]",
                 "cannot be `smooth`",
             ),
             (
-                "keys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]",
+                "keys = [[0.0, 0.0, 0.0, 0.0, 1.0]]",
                 "missing field `target`",
             ),
         ] {
@@ -4782,7 +4804,7 @@ mod tests {
             "[[nodes]]\nid = \"euler\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\nproperty = \"rotation\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n\n",
             "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n",
         ));
         let (_, mount) = mounted(&scalar_first);
         assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
@@ -4794,7 +4816,7 @@ mod tests {
         let quaternion_first = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]\n\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n\n",
             "[[nodes]]\nid = \"euler\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\nproperty = \"rotation\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n",
         ));
@@ -4813,7 +4835,7 @@ mod tests {
         let other_property = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
-            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]\n\n",
+            "target = \"probe\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n\n",
             "[[nodes]]\nid = \"move\"\nkind = \"anim.track\"\n[nodes.config]\n",
             "target = \"probe\"\nproperty = \"position\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n",
         ));
@@ -5052,37 +5074,99 @@ mod tests {
     }
 
     #[test]
-    fn two_morph_tracks_on_one_target_are_refused_but_two_targets_are_not() {
-        // One target is one answer; two targets on one model are two answers
-        // to two different questions.
-        let same = scene(concat!(
+    fn a_document_may_hold_two_morph_tracks_on_one_target() {
+        // The mount used to refuse a second `anim.morph` on one target, which
+        // made the track's `weight` a field nothing could observe. It is
+        // allowed now — the tick blends the two — and the mutation lane
+        // showed the document path had no test for it: putting the refusal
+        // back left every test green. This is that test.
+        let text = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
-            "[[nodes]]\nid = \"a\"\nkind = \"anim.morph\"\n[nodes.config]\n",
-            "target = \"probe\"\ntarget_name = \"tall\"\nkeys = [[0.0, 0.0]]\n\n",
-            "[[nodes]]\nid = \"b\"\nkind = \"anim.morph\"\n[nodes.config]\n",
-            "target = \"probe\"\ntarget_name = \"tall\"\nkeys = [[0.0, 1.0]]\n",
+            "[[nodes]]\nid = \"light\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"tall\"\nweight = 1.0\n",
+            "keys = [[0.0, 0.0], [1.0, 1.0]]\n\n",
+            "[[nodes]]\nid = \"heavy\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"tall\"\nweight = 3.0\n",
+            "keys = [[0.0, 0.0], [1.0, 0.0]]\n",
         ));
-        let (_, mount) = mounted(&same);
-        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
-        assert!(
-            mount.issues[0]
-                .to_string()
-                .contains("one target is one answer"),
-            "{:?}",
-            mount.issues[0]
-        );
-        let different = scene(concat!(
-            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
-            "[[nodes]]\nid = \"a\"\nkind = \"anim.morph\"\n[nodes.config]\n",
-            "target = \"probe\"\ntarget_name = \"tall\"\nkeys = [[0.0, 0.0]]\n\n",
-            "[[nodes]]\nid = \"b\"\nkind = \"anim.morph\"\n[nodes.config]\n",
-            "target = \"probe\"\ntarget_name = \"wide\"\nkeys = [[0.0, 1.0]]\n",
-        ));
-        let (_, mount) = mounted(&different);
+        let (world, mount) = mounted(&text);
         assert!(
             mount.is_clean(),
-            "two targets may both animate: {:?}",
+            "two morph tracks on one target mount together: {:?}",
             mount.issues
+        );
+        assert_eq!(
+            world
+                .get::<MorphTrack>(mount.nodes["light"])
+                .unwrap()
+                .weight,
+            1.0
+        );
+        assert_eq!(
+            world
+                .get::<MorphTrack>(mount.nodes["heavy"])
+                .unwrap()
+                .weight,
+            3.0
+        );
+    }
+    #[test]
+    fn a_name_and_an_index_addressing_the_same_target_still_blend() {
+        // Two tracks on one target may spell the same slot two ways: one by
+        // the glTF's name, one by `index`. The address is not the slot, so
+        // they have to land in one bucket before blending — the seam lane
+        // measured the two-bucket version: each blended alone and the last
+        // write won, so the picture depended on document order.
+        let mut app = morph_app();
+        let mesh = spawn_morph_model(&mut app, "shape", &["tall"]);
+        let mut by_name = morph_track_on("shape", Some("tall"), None);
+        by_name.weight = 1.0;
+        by_name.keys = vec![[0.0, 0.0], [1.0, 1.0]];
+        let mut by_index = morph_track_on("shape", None, Some(0));
+        by_index.weight = 3.0;
+        by_index.keys = vec![[0.0, 0.0], [1.0, 0.0]];
+        app.world_mut().spawn(by_name);
+        app.world_mut().spawn(by_index);
+        app.update();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(mesh)
+            .unwrap();
+        // 0.5 at weight 1 beside 0.0 at weight 3: a quarter of the first.
+        assert!(
+            (weights.weights()[0] - 0.125).abs() < 1e-5,
+            "the two spellings blend into one bucket, got {:?}",
+            weights.weights()
+        );
+    }
+    #[test]
+    fn two_morph_tracks_on_one_target_blend_by_weight() {
+        // Two morph tracks may drive the same target: they are mixed by
+        // weight, as two scalar tracks on one axis are. (Refusing the second
+        // one used to make `track.weight` a field nothing could observe: a
+        // lone contributor's share normalises to the whole value, so no
+        // combination of tracks and weights could tell 0.5 from 1.0.)
+        let mut app = morph_app();
+        let mesh = spawn_morph_model(&mut app, "shape", &["tall"]);
+        let mut light = morph_track_on("shape", Some("tall"), None);
+        light.weight = 1.0;
+        light.keys = vec![[0.0, 0.0], [1.0, 1.0]];
+        let mut heavy = morph_track_on("shape", Some("tall"), None);
+        heavy.weight = 3.0;
+        heavy.keys = vec![[0.0, 0.0], [1.0, 0.0]];
+        app.world_mut().spawn(light);
+        app.world_mut().spawn(heavy);
+        app.update();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(mesh)
+            .unwrap();
+        // The clip at 0.5 s reads 0.5; the other track reads 0.0; weights
+        // 1 and 3 give a quarter of the first: (0.5*1 + 0*3)/4 = 0.125.
+        assert!(
+            (weights.weights()[0] - 0.125).abs() < 1e-5,
+            "weighted mean of 0.5 and 0.0 at 1:3 is 0.125, got {:?}",
+            weights.weights()
         );
     }
     /// A morph track with everything the tests below vary left at its default.
