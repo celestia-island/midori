@@ -22,8 +22,9 @@
 //! [dispatcher](mount) that walks a scene. Nothing here knows what any
 //! particular kind means.
 #![forbid(unsafe_code)]
+// `error.rs` moved to midori-scene: it is the scene document layer, and
+// holding it here kept every config-validating crate on Bevy.
 
-pub mod error;
 pub mod manifest;
 pub mod mount;
 pub mod plugin;
@@ -31,11 +32,11 @@ pub mod values;
 
 pub use midori_scene;
 
-pub use error::{MountError, parse_config};
 pub use manifest::{
     KindSpec, MANIFEST_FILE, MANIFEST_SCHEMA, ManifestError, NATIVE_FORM, PluginForm,
     PluginManifest, SceneSection, Space, bundled_manifest,
 };
+pub use midori_scene::{MountError, parse_config};
 pub use midori_scene::{RawConfig, SceneDocument, SceneIssue, SceneNode};
 pub use mount::{
     MountCtx, RefreshCtx, Refreshed, SceneMount, SceneNodeRef, SceneParent, mount_node, mount_nodes,

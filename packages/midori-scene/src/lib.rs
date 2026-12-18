@@ -38,6 +38,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod error;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
@@ -917,6 +919,11 @@ impl SceneNode {
         Box::new(std::iter::once(self).chain(self.children.iter().flat_map(SceneNode::subtree)))
     }
 }
+
+/// The errors a plugin reports while mounting, and the config reader.
+/// They live here, with the document, so a crate that only validates a
+/// document does not need the engine to name an error.
+pub use error::{MountError, parse_config};
 
 #[cfg(test)]
 mod tests {

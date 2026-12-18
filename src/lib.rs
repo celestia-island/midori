@@ -104,8 +104,17 @@ mod tests {
     /// second opinion about how the scene's kinds are interpreted. What the
     /// list is *for* — a plugin may not reach into the engine, the CLI, the
     /// scene crate or another plugin — is unchanged: rapier is none of those.
-    const PLUGIN_DEPENDENCIES: [&str; 5] =
-        ["bevy", "midori-plugin", "serde", "thiserror", "rapier3d"];
+    /// `midori-anim-core` is the animation maths split out of `anim.*` so it can
+    /// compile on `wasm32-wasip2`; it is contract-layer like `midori-plugin`,
+    /// and the anim plugin reaches it the same way it reaches the contract.
+    const PLUGIN_DEPENDENCIES: [&str; 6] = [
+        "bevy",
+        "midori-plugin",
+        "midori-anim-core",
+        "serde",
+        "thiserror",
+        "rapier3d",
+    ];
 
     /// Every `.rs` file under `dir`, recursively, in a stable order.
     fn rust_files(dir: &Path) -> Vec<PathBuf> {

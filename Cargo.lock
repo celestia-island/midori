@@ -3901,6 +3901,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "midori-anim-core"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "midori-scene",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "midori-audio"
 version = "0.1.0"
 dependencies = [
@@ -3978,6 +3988,7 @@ name = "midori-plugin-anim"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "midori-anim-core",
  "midori-plugin",
  "serde",
 ]

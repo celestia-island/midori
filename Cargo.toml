@@ -46,6 +46,7 @@ members = [
     "packages/midori-plugin",
     "packages/midori-scene",
     "packages/midori-anim",
+    "packages/midori-anim-core",
     "packages/midori-light",
     "packages/midori-model",
     "packages/midori-physics",
@@ -137,6 +138,7 @@ midori-audio = { path = "packages/midori-audio", version = "^0.1" }
 midori-engine = { path = "packages/midori-engine", version = "^0.1" }
 midori-mcp = { path = "packages/midori-mcp", version = "^0.1" }
 midori-plugin = { path = "packages/midori-plugin", version = "^0.1" }
+midori-anim-core = { path = "packages/midori-anim-core", version = "^0.1" }
 midori-plugin-anim = { path = "packages/midori-anim", version = "^0.1" }
 midori-plugin-light = { path = "packages/midori-light", version = "^0.1" }
 midori-plugin-model = { path = "packages/midori-model", version = "^0.1" }

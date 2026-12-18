@@ -1,0 +1,26 @@
+[package]
+name = "midori-anim-core"
+description = "Keyframe curves, quaternion slerp and state-machine weights, with no engine dependency."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Off by default, so the crate compiles where Bevy does not (`wasm32-wasip2`).
+# The native plugin turns it on to make the five track types `Component`s.
+bevy = ["dep:bevy"]
+
+[dependencies]
+bevy = { workspace = true, optional = true }
+midori-scene = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }

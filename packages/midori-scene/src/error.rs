@@ -1,6 +1,6 @@
 //! Errors reported while mounting a scene.
 
-use midori_scene::{SceneIssue, SceneNode};
+use crate::{SceneIssue, SceneNode};
 use serde::de::DeserializeOwned;
 
 /// Something that went wrong while mounting one scene node.
@@ -122,7 +122,7 @@ where
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
-    use midori_scene::RawConfig;
+    use crate::RawConfig;
     use serde::Deserialize;
 
     use super::*;
