@@ -3,10 +3,11 @@
 //! this reads the scene it was built with, uploads its mesh, and draws every
 //! frame the browser asks for.
 //!
-//! The scene and its glb are compiled into the component (`include_str!` /
-//! `include_bytes!`) in this first cut: a scene is a document and a document is
-//! small, and fetching them would need a `fetch` path the tairitsu platform does
-//! not expose as a trait yet. The next slice reads them by URL.
+//! The scene is FETCHED (`cube.toml`, beside the page) and the glb is compiled
+//! in (`include_bytes!`): `tairitsu_web::fetch_text` delivers a body as text,
+//! and a TOML is text. A binary asset needs a bytes path the WIT does not yet
+//! offer (`on-promise-resolved` carries a `string`); that is the next slice. The
+//! scene's URL is `?scene=` when the page names one, else `cube.toml`.
 
 #![deny(unsafe_code)]
 
@@ -17,9 +18,11 @@ use tairitsu_vdom::platform::DomOps;
 use tairitsu_vdom::platform::query::QueryOps;
 use tairitsu_vdom::platform::webgl::WebGLOps;
 
-/// The scene this component is built with. One scene per component in this
-/// first cut; the page's `<canvas id="midori">` is where it lands.
-pub const SCENE: &str = include_str!("../scenes/cube.toml");
+/// The scene, beside the page. The packager copies `scenes/cube.toml` into
+/// the dist under this name. A page that wants another scene gets one when
+/// tairitsu exposes the window's search string (only `get_pathname` is there
+/// today); that is a later slice.
+const SCENE_URL: &str = "cube.toml";
 pub const CUBE_GLB: &[u8] = include_bytes!("../scenes/cube.glb");
 
 thread_local! {
@@ -46,10 +49,26 @@ pub extern "C" fn tairitsu_component_bootstrap() {
 }
 
 fn run() -> Result<(), String> {
+    // The canvas first, at a default size: the scene's own `[window]` is not
+    // known until the fetch answers, and the viewport is set from it then.
+    let gl = HostGl::mount("app", 640, 400)?;
+    let url = SCENE_URL;
+    tairitsu_web::fetch_text(
+        url,
+        Box::new(move |answer| {
+            let _ = match answer {
+                Ok(text) => ready(gl, &text),
+                Err(error) => Err(format!("fetch {url}: {error}")),
+            };
+        }),
+    );
+    Ok(())
+}
+
+/// The scene has arrived: parse it, size the viewport, upload, draw, loop.
+fn ready(gl: HostGl, text: &str) -> Result<(), String> {
     let document =
-        midori_scene::SceneDocument::from_text(SCENE).map_err(|e| format!("scene: {e}"))?;
-    let probe = scene::frame(&document, 0.0, &|_| None);
-    let gl = HostGl::mount("app", probe.width, probe.height)?;
+        midori_scene::SceneDocument::from_text(text).map_err(|e| format!("scene: {e}"))?;
     let program = Program::link(&gl)?;
     let mesh = gltf::read_mesh(CUBE_GLB).map_err(|e| format!("cube.glb: {e}"))?;
     let cube = MeshOnGpu::upload(&gl, &mesh);
@@ -72,14 +91,15 @@ fn run() -> Result<(), String> {
             frames: std::cell::Cell::new(0),
         })
     });
-    // The browser clears a WebGL drawing buffer after it presents (the
-    // canvas is created with `preserveDrawingBuffer: false`), so a frame
-    // drawn once and never again reads back as nothing. Draw on every
-    // animation frame: the scene clock is 0 for now, which makes every
-    // frame the same frame and the loop cheap; the clock is the next slice.
     schedule_next();
     Ok(())
 }
+
+// The browser clears a WebGL drawing buffer after it presents (the
+// canvas is created with `preserveDrawingBuffer: false`), so a frame
+// drawn once and never again reads back as nothing. Draw on every
+// animation frame: the scene clock is 0 for now, which makes every
+// frame the same frame and the loop cheap; the clock is the next slice.
 
 /// Draw one frame from the stored state, then ask for the next.
 fn draw_now() {
@@ -120,6 +140,11 @@ fn draw_now() {
     });
 }
 
+// The browser clears a WebGL drawing buffer after it presents (the
+// canvas is created with `preserveDrawingBuffer: false`), so a frame
+// drawn once and never again reads back as nothing. Draw on every
+// animation frame: the scene clock is 0 for now, which makes every
+// frame the same frame and the loop cheap; the clock is the next slice.
 fn schedule_next() {
     use tairitsu_vdom::platform::timer::TimerOps;
     STATE.with(|s| {
