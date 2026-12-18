@@ -814,7 +814,7 @@ fn unit_scale() -> f32 {
     1.0
 }
 
-/// A clip at full strength, the default for .
+/// A clip at full strength, the default for `animation`.
 fn full_weight() -> f64 {
     1.0
 }
@@ -2825,11 +2825,6 @@ fn advance_ghosts(
     }
 }
 
-/// Plays the glTF clip each `ModelAnimation` names, with the pose pinned to
-/// the scene clock: every frame the player seeks to the clock's seconds, so
-/// a still at `--at N` holds the clip's first N seconds and a profile
-/// advances with the scene — the anim.track philosophy carried over.
-#[allow(clippy::too_many_arguments)]
 /// The `AnimationPlayer` inside this model node's subtree, if there is one.
 ///
 /// bevy_gltf mounts the player on the glTF scene's own root, and that root is
@@ -2859,6 +2854,10 @@ fn player_in_subtree(
     None
 }
 
+/// Plays the glTF clip each `ModelAnimation` names, with the pose pinned to
+/// the scene clock: every frame the player seeks to the clock's seconds, so
+/// a still at `--at N` holds the clip's first N seconds and a profile
+/// advances with the scene — the anim.track philosophy carried over.
 #[allow(clippy::too_many_arguments)]
 fn play_model_animations(
     mut commands: Commands,
@@ -2907,7 +2906,9 @@ fn play_model_animations(
             let _ = server.load::<bevy::gltf::Gltf>(mark.path.clone());
             continue;
         };
-        // The player bevy_gltf mounts is a DESCENDANT of the model node — the
+        // The player bevy_gltf mounts is a DESCENDANT of the model node (the
+        // glTF scene root is spawned into the model's subtree), and there is one
+        // per model.
         let Some(player_entity) = player_in_subtree(entity, &children, &players.p0()) else {
             continue;
         };
@@ -2925,7 +2926,7 @@ fn play_model_animations(
                 graph_handle.clone(),
             ));
 
-        // Bind the ParamSet borrow to a local:  returns a fresh
+        // Bind the ParamSet borrow to a local: `players.p1()` returns a fresh
         // guard each call, and holding a reference into a temporary would drop
         // it at the end of the statement.
         let mut write_players = players.p1();
