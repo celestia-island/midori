@@ -2898,39 +2898,16 @@ fn play_model_animations(
             .find_map(|(_, gltf)| gltf.named_animations.get(mark.clip.as_str()).cloned());
         let Some(clip_handle) = clip_handle else {
             // The Gltf asset may have been unloaded (bevy's dependency
-            // tracker drops it when the WorldAsset loader drops its handle).
-            // Re-issue the load each frame from the model's own asset path —
-            // the server dedups by path, so this is cheap until it lands.
-            // Re-issue the load each frame from the model's own path: bevy's
-            // asset server dedups by path, so the re-issues are cheap until
-            // the load lands. The handle is dropped on purpose — the load
-            // request is what matters here; the node's SceneGltfSource holds
-            // a strong handle once the asset lands.
+            // tracker drops it when the WorldAsset loader drops its handle),
+            // which takes the clips with it. Re-issue the load each frame from
+            // the model's own path: bevy's asset server dedups by path, so the
+            // re-issues are cheap until the load lands. The handle is dropped
+            // on purpose — the load request is what matters here; the node's
+            // SceneGltfSource holds a strong handle once the asset lands.
             let _ = server.load::<bevy::gltf::Gltf>(mark.path.clone());
             continue;
         };
-        // bevy_gltf mounts the player on the glTF scene's own root, and that
-        // root is spawned INTO the model node's subtree (the model slot holds
-        // the `WorldAssetRoot`). So the player is a DESCENDANT, not an
-        // ancestor — the first cut of this walked up and never looked down,
-        // and when the walk found nothing it fell back to the model node
-        // itself, where `players.get_mut` fails and the clip is skipped: the
-        // animation never played at all. Found by the A4 lane: with a
-        // two-model scene each model has its own player, and the first cut
-        // would have handed both to whichever player came first.
-        //
-        // The subtree walk is bounded by the model's own node: a player that
-        // belongs to another model must never be reached, which is the whole
-        // point of the change (a world with two animated models used to hand
-        // both to whichever player came first). `Children` is the canonical
-        // hierarchy and the model slot's children are the asset's.
-        //
-        // The world-asset spawn is asynchronous: on the frames before the
-        // scene lands the subtree is empty and the model has no player yet,
-        // so there is simply nothing to do this frame — the system runs every
-        // frame and the clip starts as soon as the asset does. (The first cut
-        // answered the model node itself here, where `players.get_mut` fails
-        // and the clip was skipped: the animation never played at all.)
+        // The player bevy_gltf mounts is a DESCENDANT of the model node — the
         let Some(player_entity) = player_in_subtree(entity, &children, &players.p0()) else {
             continue;
         };
