@@ -344,16 +344,20 @@ def build_animation() -> bytes:
             }
         ],
         "accessors": accessors,
+        # Only the vertex and index buffers carry a `target`; the animation
+        # samplers must NOT (glTF 2.0: the field is for vertex/index buffers, and
+        # Khronos glTF-Validator reports an error for an override on anything
+        # else). The first cut stamped ARRAY_BUFFER on all seven.
         "bufferViews": [
             {
                 "buffer": 0,
                 "byteOffset": view["offset"],
                 "byteLength": view["length"],
-                "target": target,
+                **({"target": target} if target is not None else {}),
             }
             for (name, view), target in zip(
                 views.items(),
-                [34962, 34962, 34963, 34962, 34962, 34962, 34962],
+                [34962, 34962, 34963, None, None, None, None],
             )
         ],
         "buffers": [{"byteLength": len(binary)}],
@@ -674,6 +678,13 @@ def selftest() -> int:
         # value, out-tangent): 9 for three keys where the other two carry 3.
         outputs = [anim_doc["accessors"][clip["samplers"][0]["output"]]["count"] for clip in anim_doc["animations"]]
         expect(outputs == [3, 3, 9], "the cubic output has three times the samples")
+        # Only the vertex and index buffers carry a `target`: an animation
+        # sampler bufferView with one is a glTF-Validator error.
+        targets = [view.get("target") for view in anim_doc["bufferViews"]]
+        expect(
+            targets == [34962, 34962, 34963, None, None, None, None],
+            "only the vertex and index buffers carry a target",
+        )
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
