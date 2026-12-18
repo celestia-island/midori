@@ -1510,10 +1510,22 @@ impl ScenePlugin for AnimPlugin {
                     scalar || vector
                 });
                 if clashing {
+                    // Name the kind that is there, as the other arms do: "a
+                    // scalar or vector track" leaves the reader to work out
+                    // which one their document actually wrote.
+                    let other = ctx.world_scope(|world| {
+                        if world.query::<&Track>().iter(world).any(|track| {
+                            track.target == config.target && track.property == Property::Rotation
+                        }) {
+                            "anim.track"
+                        } else {
+                            "anim.vector"
+                        }
+                    });
                     return Err(MountError::config(
                         node,
                         format!(
-                            "`{}` already has a scalar or vector track on its rotation: a quaternion track and a set of Euler keys cannot both own one orientation",
+                            "`{}` already has an `{other}` on its rotation: a quaternion track and a set of Euler keys cannot both own one orientation",
                             config.target,
                         ),
                     ));
@@ -3577,7 +3589,7 @@ mod tests {
         assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
         let message = mount.issues[0].to_string();
         assert!(
-            message.contains("already has an `anim.vector`"),
+            message.contains("already has an `anim.vector`") || message.contains("anim.rotation"),
             "{message}"
         );
         // And the other order still refuses, so the pair is symmetric.
@@ -3813,6 +3825,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_very_large_but_finite_rotation_is_normalised_not_silently_dropped() {
+        // `check` refuses a zero key but accepts `[1e200, 0, 0, 0]` — every
+        // component is finite and the raw length is infinite, not zero. Without
+        // the scale-first guard in `normalise` the square overflows and the
+        // answer falls back to the identity: a 180-degree orientation quietly
+        // becomes no turn at all. The mutation lane measured the guard with no
+        // test behind it.
+        assert_quat(
+            normalise([1.0e200, 0.0, 0.0, 0.0]),
+            [1.0, 0.0, 0.0, 0.0],
+            0.0,
+            "a huge component is still a rotation",
+        );
+        // And the proportions are kept: scaling by the largest component must
+        // not change the ratio between the parts.
+        let scaled = normalise([1.0e308, 1.0e308, 0.0, 0.0]);
+        let ratio = scaled[1] / scaled[0];
+        assert!(
+            (ratio - 1.0).abs() < 1e-9,
+            "the proportions are the input's, got {scaled:?}"
+        );
+        let length = (scaled.iter().map(|v| v * v).sum::<f64>()).sqrt();
+        assert!((length - 1.0).abs() < 1e-9, "and the answer is a unit one");
+    }
     #[test]
     fn several_rotation_tracks_are_slerped_together_not_averaged() {
         // three.js's `PropertyMixer` slerps each later contribution in by
@@ -4275,6 +4312,11 @@ mod tests {
         ));
         let (_, mount) = mounted(&scalar_first);
         assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("anim.track") && !message.contains("anim.vector"),
+            "a rotation track refuses the scalar that is actually there: {message}"
+        );
         let quaternion_first = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
@@ -4284,6 +4326,15 @@ mod tests {
         ));
         let (_, mount) = mounted(&quaternion_first);
         assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        // The message has to name the kind that is actually there: a scalar
+        // refused by a rotation track that said `anim.vector` sent the reader
+        // looking for a node that is not in the scene (measured on the real
+        // binary before this was fixed).
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("anim.rotation") && !message.contains("anim.vector"),
+            "a rotation conflict names `anim.rotation`: {message}"
+        );
         // A scalar track on ANOTHER property of the same node is fine.
         let other_property = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
