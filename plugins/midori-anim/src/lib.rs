@@ -2192,6 +2192,32 @@ mod tests {
     }
 
     #[test]
+    fn a_scalar_document_with_too_many_keys_is_refused() {
+        // The same memory guard on the scalar kind: deleting it accepts a
+        // document that would allocate whatever it asked for. Measured: that
+        // guard had no test on either kind before this PR's vector lane found
+        // the vector half; the scalar half followed it.
+        let mut config = String::from("target = \"cube\"\nkeys = [");
+        for index in 0..4_097 {
+            if index > 0 {
+                config.push_str(", ");
+            }
+            config.push_str(&format!("[{index}.0, 0.0]"));
+        }
+        config.push(']');
+        let parsed = scene(&format!(
+            concat!(
+                "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n",
+                "[[nodes]]\nid = \"track\"\nkind = \"anim.track\"\n[nodes.config]\n{}\n",
+            ),
+            config
+        ));
+        let (_, mount) = mounted(&parsed);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(message.contains("at most 4096"), "{message}");
+    }
+    #[test]
     fn the_scalar_wires_are_read_from_the_document_not_from_the_defaults() {
         // The same three wires the vector arm pins, for the scalar kind: a
         // mount that stopped forwarding `mode`, `weight` or `state` left every
@@ -2707,7 +2733,7 @@ mod tests {
     fn a_vector_document_with_too_many_keys_is_refused() {
         // The cap is a memory guard (4096 keys per track): deleting it accepts
         // a document that would allocate whatever it asked for. This pins the
-        // vector kind's copy of the guard; the scalar kind's has no test yet.
+        // vector kind's copy of the guard; the scalar kind's is the test above.
         let mut config = String::from("target = \"probe\"\nkeys = [");
         for index in 0..4_097 {
             if index > 0 {
@@ -2975,7 +3001,7 @@ mod tests {
         // different questions. This is the vector arm's half (a vector mounted
         // after the scalar); the scalar arm's half — which runs when the
         // vector comes first — is `a_vector_before_a_scalar_on_different_
-        // properties_does_not_clash` below. Both are needed: a check that lost
+        // properties_does_not_clash` above. Both are needed: a check that lost
         // its property condition in one arm passed every test until each arm
         // had its own negative case.
         let text = scene(concat!(
