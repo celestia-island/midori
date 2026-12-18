@@ -76,8 +76,8 @@ justify = "center"
 | 執行時 | `midori-engine`（Bevy 接線）、`midori-cli`（`midori` 二進位檔）、`midori-audio`（音訊時鐘）、`midori-mcp`（物件層級協定） |
 | 官方外掛 | `midori-ui`, `midori-shape`, `midori-model`, `midori-light`, `midori-anim`, `midori-sound`, `midori-physics`, `midori-particles` |
 
-八個外掛解讀二十種類別：`ui.node`、`ui.text`、`shape.rect`、`model.gltf`、八種
-`light.*` 類別、`anim.track`、`anim.vector`、`anim.fsm`、`sound.wav`、`sound.bus`、`physics.world`、
+八個外掛解讀二十一種類別：`ui.node`、`ui.text`、`shape.rect`、`model.gltf`、八種
+`light.*` 類別、`anim.track`、`anim.vector`、`anim.rotation`、`anim.fsm`、`sound.wav`、`sound.bus`、`physics.world`、
 `physics.body` 與 `particles.field`。
 
 ## 快速開始

@@ -1,0 +1,43 @@
+# A cube that turns, and the scene that proves the turn is slerped.
+#
+# `anim.track` turns a node by writing Euler angles one axis at a time;
+# `anim.rotation` gives the whole orientation as a quaternion and slerps between
+# keys, which is what a rigid body's orientation actually is. The two are not
+# the same curve: interpolating Euler angles between two poses takes a path
+# that depends on the order the axes are applied, and component-averaging two
+# quaternions shortens them.
+#
+# Two keys, a quarter turn about Y over two seconds, so the cube's silhouette
+# is its own proof: at one second a slerped quarter turn is a 45-degree turn
+# (three.js: [0, 0.3826834, 0, 0.9238795]).
+schema = 1
+id = "turn"
+
+[window]
+title = "midori — turn"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "spinner"
+kind = "model.gltf"
+[nodes.transform]
+x = 0.0
+[nodes.config]
+asset = "cube.glb"
+color = "#a371f7"
+
+[[nodes]]
+id = "turning"
+kind = "anim.rotation"
+[nodes.config]
+target = "spinner"
+keys = [[0.0, [0.0, 0.0, 0.0, 1.0]], [2.0, [0.0, 0.7071068, 0.0, 0.7071068]]]
+mode = "loop"

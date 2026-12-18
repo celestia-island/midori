@@ -76,8 +76,8 @@ justify = "center"
 | التشغيل | `midori-engine` (توصيل Bevy)، `midori-cli` (الملف التنفيذي `midori`)، `midori-audio` (ساعة الصوت)، `midori-mcp` (بروتوكول على مستوى الكائن) |
 | الملحقات الرسمية | `midori-ui`، `midori-shape`، `midori-model`، `midori-light`، `midori-anim`، `midori-sound`، `midori-physics`، `midori-particles` |
 
-ثمانية ملحقات تفسّر عشرين نوعًا من العقد: `ui.node`، `ui.text`، `shape.rect`،
-`model.gltf`، وأنواع `light.*` الثمانية، و`anim.track`، و`anim.vector`، و`anim.fsm`، و`sound.wav`،
+ثمانية ملحقات تفسّر واحدًا وعشرين نوعًا من العقد: `ui.node`، `ui.text`، `shape.rect`،
+`model.gltf`، وأنواع `light.*` الثمانية، و`anim.track`، و`anim.vector`، و`anim.rotation`، و`anim.fsm`، و`sound.wav`،
 و`sound.bus`، و`physics.world`، و`physics.body`، و`particles.field`.
 
 ## بدء سريع

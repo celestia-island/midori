@@ -78,8 +78,8 @@ plugin configuration — and plugin configuration can never shadow the envelope.
 | Runtime | `midori-engine` (Bevy wiring), `midori-cli` (the `midori` binary), `midori-audio` (audio clock), `midori-mcp` (object-level protocol) |
 | Official plugins | `midori-ui`, `midori-shape`, `midori-model`, `midori-light`, `midori-anim`, `midori-sound`, `midori-physics`, `midori-particles` |
 
-Eight plugins interpret twenty node kinds: `ui.node`, `ui.text`, `shape.rect`,
-`model.gltf`, the eight `light.*` kinds, `anim.track`, `anim.vector`, `anim.fsm`, `sound.wav`,
+Eight plugins interpret twenty-one node kinds: `ui.node`, `ui.text`, `shape.rect`,
+`model.gltf`, the eight `light.*` kinds, `anim.track`, `anim.vector`, `anim.rotation`, `anim.fsm`, `sound.wav`,
 `sound.bus`, `physics.world`, `physics.body` and `particles.field`.
 
 ## Quick start

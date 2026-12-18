@@ -77,8 +77,8 @@ justify = "center"
 | ランタイム | `midori-engine`（Bevy の配線）、`midori-cli`（`midori` バイナリ）、`midori-audio`（オーディオクロック）、`midori-mcp`（オブジェクト単位のプロトコル） |
 | 公式プラグイン | `midori-ui`、`midori-shape`、`midori-model`、`midori-light`、`midori-anim`、`midori-sound`、`midori-physics`、`midori-particles` |
 
-8 つのプラグインが 20 種類のノード種別を解釈します。`ui.node`、`ui.text`、
-`shape.rect`、`model.gltf`、8 種類の `light.*`、`anim.track`、`anim.vector`、`anim.fsm`、
+8 つのプラグインが 21 種類のノード種別を解釈します。`ui.node`、`ui.text`、
+`shape.rect`、`model.gltf`、8 種類の `light.*`、`anim.track`、`anim.vector`、`anim.rotation`、`anim.fsm`、
 `sound.wav`、`sound.bus`、`physics.world`、`physics.body`、`particles.field`。
 
 ## クイックスタート

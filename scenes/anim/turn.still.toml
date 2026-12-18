@@ -1,0 +1,49 @@
+# What the rendered `turn.toml` must contain — a cube slerped a quarter turn.
+#
+# Two keys: the identity and a quarter turn about Y over two seconds. At one
+# second a slerped quarter turn is a 45-degree turn (three.js's
+# `[0, 0.3826834, 0, 0.9238795]`), so the cube's silhouette is at its WIDEST
+# on screen — its corners point at the viewer's left and right. At t = 0 it is
+# axis-aligned and at its NARROWEST.
+#
+# Measured on this scene (`#a371f7`, tolerance 12):
+#   t = 0.0  x 271..368 (98 px wide)
+#   t = 0.5  x 265..380 (116 px)
+#   t = 1.0  x 257..382 (126 px)   <- the 45-degree pose
+#   t = 1.5  x 259..374 (116 px)
+# so the two edge assertions below (columns 262 and 378) are filled at t = 1.0
+# and empty at t = 0.0 — a still at t = 1.0 that did NOT turn would leave both
+# of those columns dark.
+at = 1.0
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Left of the axis-aligned cube's left edge (271) but inside the 45-degree
+# pose's (257): filled only when the cube has turned.
+[[samples]]
+name = "the turned cube reaches left of its unturned edge"
+at = [262, 200]
+color = "#a371f7"
+
+# And the mirrored column on the right.
+[[samples]]
+name = "and right of it"
+at = [378, 200]
+color = "#a371f7"
+
+# Outside both: the background at the far edge.
+[[samples]]
+name = "background beside the cube"
+at = [395, 200]
+color = "#0b1020"
+
+[[counts]]
+name = "the turned cube"
+color = "#a371f7"
+at_least = 9000
+at_most = 14000
