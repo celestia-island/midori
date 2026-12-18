@@ -7,9 +7,10 @@
 # (measured through `VectorKeyframeTrack` with `{ZeroSlope, WrapAround}`).
 #
 # The two assertions below are about the kind itself: the cube is where a
-# two-axis eased curve puts it (x 175..278, y 206..314), NOT where the linear
-# reading of the same keys does (x 201..299, y 192..298) — the two disagree by
-# about 44 px at this instant, which is what makes the assertions discriminate.
+# two-axis eased curve puts it (x 175..278, y 206..314; centroid 227.79, 260.16),
+# NOT where the linear reading of the same keys does (x 201..299, y 192..298;
+# centroid 251.39, 245.10) — 28 px apart between the centroids at this
+# instant, which is what makes the assertions discriminate.
 at = 0.5
 
 size = [640, 400]

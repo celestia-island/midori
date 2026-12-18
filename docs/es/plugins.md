@@ -123,7 +123,7 @@ una convención.
 
 ## El conjunto oficial
 
-Ocho plugins poseen diecinueve clases.
+Ocho plugins poseen veinte clases.
 
 | Plugin | Clases | Qué interpreta |
 | --- | --- | --- |

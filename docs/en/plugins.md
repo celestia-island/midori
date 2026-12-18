@@ -118,7 +118,7 @@ that list: the boundary is a fact rather than a convention.
 
 ## The official set
 
-Eight plugins own nineteen kinds.
+Eight plugins own twenty kinds.
 
 | Plugin | Kinds | What it interprets |
 | --- | --- | --- |

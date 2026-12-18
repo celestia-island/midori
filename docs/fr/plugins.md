@@ -125,7 +125,7 @@ frontière est un fait plutôt qu'une convention.
 
 ## L'ensemble officiel
 
-Huit greffons possèdent dix-neuf genres.
+Huit greffons possèdent vingt genres.
 
 | Greffon | Genres | Ce qu'il interprète |
 | --- | --- | --- |

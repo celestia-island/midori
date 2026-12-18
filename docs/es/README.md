@@ -77,8 +77,8 @@ envoltura.
 | Ejecución | `midori-engine` (cableado de Bevy), `midori-cli` (el binario `midori`), `midori-audio` (reloj de audio), `midori-mcp` (protocolo a nivel de objeto) |
 | Plugins oficiales | `midori-ui`, `midori-shape`, `midori-model`, `midori-light`, `midori-anim`, `midori-sound`, `midori-physics`, `midori-particles` |
 
-Ocho plugins interpretan diecinueve clases de nodo: `ui.node`, `ui.text`, `shape.rect`,
-`model.gltf`, las ocho clases `light.*`, `anim.track`, `anim.fsm`, `sound.wav`,
+Ocho plugins interpretan veinte clases de nodo: `ui.node`, `ui.text`, `shape.rect`,
+`model.gltf`, las ocho clases `light.*`, `anim.track`, `anim.vector`, `anim.fsm`, `sound.wav`,
 `sound.bus`, `physics.world`, `physics.body` y `particles.field`.
 
 ## Inicio rápido

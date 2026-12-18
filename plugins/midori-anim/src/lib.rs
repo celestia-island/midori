@@ -829,7 +829,7 @@ impl VectorConfig {
             if !when.is_finite() || value.iter().any(|part| !part.is_finite()) {
                 return Err(MountError::config(
                     node,
-                    "every keyframe has to be a finite time and three finite numbers,                      `[seconds, [x, y, z]]`",
+                    "every keyframe has to be a finite time and three finite numbers, `[seconds, [x, y, z]]`",
                 ));
             }
             if *when < previous {
@@ -1010,6 +1010,23 @@ impl ScenePlugin for AnimPlugin {
                         ),
                     ));
                 }
+                // The same collision seen from the other side: a vector already
+                // mounted on this node and property makes this scalar a second
+                // answer, and document order does not pick between them.
+                let clashing = ctx.world_scope(|world| {
+                    world.query::<&VectorTrack>().iter(world).any(|track| {
+                        track.target == config.target && track.property == config.property
+                    })
+                });
+                if clashing {
+                    return Err(MountError::config(
+                        node,
+                        format!(
+                            "`{}` is already animated by an `anim.vector` on {:?}: one property is one track, and a scalar axis cannot agree with a vector",
+                            config.target, config.property,
+                        ),
+                    ));
+                }
                 ctx.insert(Track {
                     target: config.target,
                     property: config.property,
@@ -1026,11 +1043,15 @@ impl ScenePlugin for AnimPlugin {
             "anim.vector" => {
                 let config = parse_config::<VectorConfig>(node)?;
                 config.check(node)?;
-                // A vector track is refused where a scalar one already moves the
-                // same node and property: there is no reading of "the x axis says
-                // 1 and the vector says 2" that is not a coin toss. Refused by
-                // name rather than resolved by document order, for the same
-                // reason a track goes below its target.
+                // A vector track and a scalar track may never share a node and a
+                // property: there is no reading of "the x axis says 1 and the
+                // vector says 2" that is not a coin toss, and document order is
+                // not a tie-breaker. That has to be checked in BOTH directions —
+                // this arm sees a scalar mounted above it, and the scalar arm
+                // below sees this vector — because the dispatcher mounts nodes
+                // one at a time and whichever arrives second is the only one
+                // that can see the first. Checked here for the earlier scalar;
+                // the scalar arm checks for an earlier vector.
                 let clashing = ctx.world_scope(|world| {
                     world.query::<&Track>().iter(world).any(|track| {
                         track.target == config.target && track.property == config.property
@@ -2668,6 +2689,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_scalar_track_below_a_vector_one_is_refused_too() {
+        // The collision has two orders and the dispatcher mounts one node at a
+        // time, so whichever arrives second is the only one that can see the
+        // first. A check written on one side alone lets the other order
+        // through — measured on the first cut of this kind: `validate` said 0
+        // issue(s) for the vector-first order and the tick blended the two
+        // into a pose neither asked for.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n\n",
+            "[[nodes]]\nid = \"scalar\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("already animated by an `anim.vector`"),
+            "{message}"
+        );
+        // And the other order still refuses, so the pair is symmetric.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"scalar\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("already animated by an `anim.track`"),
+            "{message}"
+        );
+    }
     #[test]
     fn what_a_vector_document_can_be_wrong_about_is_refused_by_name() {
         for (config, expected) in [
