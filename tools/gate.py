@@ -411,7 +411,9 @@ def selftest() -> int:
     # The tool list is whatever the justfile registers, not a number to keep
     # in step by hand: a 21st tool broke a hard-coded 20 here.
     justfile = (ROOT / "justfile").read_text(encoding="utf-8")
-    registered = len(re.findall(r"^\s*python3 tools/[a-z_]+\.py --selftest\s*$", justfile, re.M))
+    # The class admits digits: `wasip2_closure` is a tool, and a number in a
+    # name is not a reason to undercount what the justfile registers.
+    registered = len(re.findall(r"^\s*python3 tools/[a-z0-9_]+\.py --selftest\s*$", justfile, re.M))
     tools_before = TOOLS[:]
     outcome, written, partials = drive_main(stub({}))
     expect(TOOLS == tools_before, "drive_main gives the tool list back")
