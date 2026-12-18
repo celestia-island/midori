@@ -76,8 +76,9 @@
 use std::collections::BTreeMap;
 
 use bevy::app::App;
-use bevy::ecs::prelude::{Commands, Component, Entity, ParamSet, Query, Res, Without};
+use bevy::ecs::prelude::{Commands, Component, Entity, ParamSet, Query, Res, With, Without};
 use bevy::transform::prelude::Transform;
+use bevy::world_serialization::WorldAssetRoot;
 use midori_plugin::{
     MaterialWish, MountCtx, MountError, PluginManifest, RefreshCtx, Refreshed, SceneNode,
     SceneNodeRef, ScenePlugin, bundled_manifest, parse_config,
@@ -1897,21 +1898,44 @@ impl ScenePlugin for AnimPlugin {
 }
 
 /// The entity in a model node's subtree that carries the `MorphWeights`,
-/// if any. bevy_gltf puts it on the glTF mesh's node, which is a
-/// descendant of the model node — the same shape the animation player has,
-/// and the same reason the walk goes down (see `model`'s player lookup).
+/// if any.
+///
+/// bevy_gltf puts it on the glTF mesh's node, which is a descendant of the
+/// model node — the same shape the animation player has, and the same reason
+/// the walk goes down (see `model`'s `player_in_subtree`).
+///
+/// The walk stops at another model's asset root, as the player lookup does:
+/// a `model.gltf` node may hold another model, and that child's slot carries
+/// its own `WorldAssetRoot`. The first root on a path is this model's own
+/// asset (the mesh is inside it), a second one belongs to the model nested in
+/// this one.
 fn morph_in_subtree(
     model: &Entity,
     children: &Query<&bevy::ecs::hierarchy::Children>,
-    morphs: &Query<&mut bevy::mesh::morph::MorphWeights>,
+    morphs: &Query<&bevy::mesh::morph::MorphWeights>,
+    roots: &Query<(), With<WorldAssetRoot>>,
 ) -> Option<Entity> {
-    let mut frontier: Vec<Entity> = children.get(*model).ok()?.iter().copied().collect();
-    while let Some(candidate) = frontier.pop() {
+    // Each entry remembers whether the walk has already passed this model's
+    // own asset root.
+    let mut frontier: Vec<(Entity, bool)> = children
+        .get(*model)
+        .ok()?
+        .iter()
+        .copied()
+        .map(|child| (child, false))
+        .collect();
+    while let Some((candidate, passed_root)) = frontier.pop() {
         if morphs.contains(candidate) {
             return Some(candidate);
         }
+        let at_root = roots.contains(candidate);
+        if at_root && passed_root {
+            // Another model's asset root: do not descend into it.
+            continue;
+        }
+        let next = passed_root || at_root;
         if let Ok(found) = children.get(candidate) {
-            frontier.extend(found.iter().copied());
+            frontier.extend(found.iter().copied().map(|child| (child, next)));
         }
     }
     None
@@ -1920,7 +1944,12 @@ fn morph_in_subtree(
 /// The three queries the tick reads. Named rather than written out: three
 /// kinds do not own a transform, and spelling the exclusion list inline turns
 /// a signature into a paragraph.
-type NotATrackNode = (Without<Track>, Without<VectorTrack>, Without<RotationTrack>);
+type NotATrackNode = (
+    Without<Track>,
+    Without<VectorTrack>,
+    Without<RotationTrack>,
+    Without<MorphTrack>,
+);
 
 /// Moves every track's target to where the clock says it stands.
 ///
@@ -1947,7 +1976,16 @@ fn move_along_the_clock(
     // A model's own subtree: the `MorphWeights` and the mesh's target names
     // live down there, and a morph track reaches them by walking.
     children: Query<&bevy::ecs::hierarchy::Children>,
-    mut morphs: Query<&mut bevy::mesh::morph::MorphWeights>,
+    // The writable and read-only halves of the same component would conflict as
+    // two query parameters (B0001); the walk only asks whether an entity has
+    // one, so the pair is a ParamSet and the walk borrows the read-only half.
+    mut morphs: ParamSet<(
+        Query<&bevy::mesh::morph::MorphWeights>,
+        Query<&mut bevy::mesh::morph::MorphWeights>,
+    )>,
+    // Where each model's asset starts: the walk stops at another model's root,
+    // so a nested model's mesh is never reached from outside.
+    roots: Query<(), With<WorldAssetRoot>>,
     meshes: Option<Res<bevy::asset::Assets<bevy::mesh::Mesh>>>,
     mut commands: Commands,
 ) {
@@ -2215,10 +2253,15 @@ fn move_along_the_clock(
         }
         for (model, wishes) in wrote {
             for wish in wishes {
-                let Some(morph_entity) = morph_in_subtree(&model, &children, &morphs) else {
+                let Some(morph_entity) = morph_in_subtree(&model, &children, &morphs.p0(), &roots)
+                else {
                     continue;
                 };
-                let Ok(mut weights) = morphs.get_mut(morph_entity) else {
+                // Bind the ParamSet borrow to a local: `morphs.p1()` returns a
+                // fresh guard each call, and holding a reference into a
+                // temporary would drop it at the end of the statement.
+                let mut write_morphs = morphs.p1();
+                let Ok(mut weights) = write_morphs.get_mut(morph_entity) else {
                     continue;
                 };
                 // The name is an index into the mesh's own `morph_target_names`,
@@ -4368,6 +4411,58 @@ mod tests {
     }
 
     #[test]
+    fn a_morph_node_is_not_a_transform_target_for_another_track() {
+        // `NotATrackNode` excludes every track kind. The rotation kind got its
+        // victim test when A3 landed; the morph kind is the newest member and
+        // the alias was not extended with it — a `anim.track` could name an
+        // `anim.morph` node as its target and quietly move its Transform, the
+        // exact bug the alias exists to prevent (a scene that does it passes
+        // `validate`).
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let victim = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(7.0, 7.0, 7.0),
+                SceneNodeRef {
+                    id: "growing".into(),
+                    kind: "anim.morph".into(),
+                    plugin: "midori-anim".into(),
+                },
+                MorphTrack {
+                    target: "probe".into(),
+                    target_name: Some("tall".into()),
+                    index: None,
+                    clock: TrackClock::Scene,
+                    interpolation: Interpolation::Linear,
+                    keys: vec![[0.0, 0.0], [1.0, 1.0]],
+                    mode: Mode::Once,
+                    weight: 1.0,
+                    state: None,
+                },
+            ))
+            .id();
+        app.world_mut().spawn(Track {
+            target: "growing".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::X,
+            interpolation: Interpolation::Linear,
+            keys: vec![[0.0, 0.0], [1.0, 100.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let transform = app.world().get::<Transform>(victim).unwrap();
+        assert_eq!(
+            transform.translation.x, 7.0,
+            "a morph track entity has to keep the transform the dispatcher set"
+        );
+    }
+    #[test]
     fn a_rotation_node_is_not_a_transform_target_for_another_track() {
         // `NotATrackNode` excludes all three kinds, but the only victim the
         // existing test builds is a vector track entity — a rotation track
@@ -4988,6 +5083,192 @@ mod tests {
             mount.is_clean(),
             "two targets may both animate: {:?}",
             mount.issues
+        );
+    }
+    /// A morph track with everything the tests below vary left at its default.
+    fn morph_track_on(target: &str, name: Option<&str>, index: Option<usize>) -> MorphTrack {
+        MorphTrack {
+            target: target.into(),
+            target_name: name.map(str::to_string),
+            index,
+            clock: TrackClock::Scene,
+            interpolation: Interpolation::Linear,
+            keys: vec![[0.0, 0.0], [1.0, 1.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        }
+    }
+
+    /// A model the way the dispatcher mounts one: a node, a slot under it, and
+    /// the mesh under the slot — with the `MorphWeights` on the mesh entity and
+    /// a `Mesh` asset carrying the names, exactly where bevy_gltf puts them.
+    fn spawn_morph_model(app: &mut bevy::app::App, id: &str, names: &[&str]) -> Entity {
+        use bevy::mesh::PrimitiveTopology;
+        let mut mesh = bevy::mesh::Mesh::new(
+            PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        mesh.set_morph_target_names(names.iter().map(|name| (*name).to_string()).collect());
+        let handle = app
+            .world_mut()
+            .resource_mut::<bevy::asset::Assets<bevy::mesh::Mesh>>()
+            .add(mesh);
+        let weights =
+            bevy::mesh::morph::MorphWeights::new(vec![0.0f32; names.len()], Some(handle)).unwrap();
+        let mut mesh_entity = Entity::PLACEHOLDER;
+        app.world_mut()
+            .spawn((
+                SceneNodeRef {
+                    id: id.into(),
+                    kind: "model.gltf".into(),
+                    plugin: "midori-model".into(),
+                },
+                Transform::default(),
+            ))
+            .with_children(|node| {
+                node.spawn(Transform::default()).with_children(|slot| {
+                    mesh_entity = slot.spawn((weights, Transform::default())).id();
+                });
+            });
+        mesh_entity
+    }
+
+    fn morph_app() -> bevy::app::App {
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .insert_resource(bevy::asset::Assets::<bevy::mesh::Mesh>::default())
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        app
+    }
+
+    #[test]
+    fn the_morph_tick_writes_the_weight_the_curve_reads() {
+        // The integration path the mutation lane found unguarded: the curve is
+        // read, the weight goes into `MorphWeights`, and the slot is the one
+        // the name points at. Deleting the write, or writing slot 0 for every
+        // name, left every assertion green before this test.
+        let mut app = morph_app();
+        let mesh = spawn_morph_model(&mut app, "shape", &["tall", "wide"]);
+        app.world_mut()
+            .spawn(morph_track_on("shape", Some("wide"), None));
+        app.update();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(mesh)
+            .unwrap();
+        // The clip at 0.5 s reads 0.5; `wide` is slot 1, so the FIRST slot has
+        // to stay zero — that is what tells a lookup from a `get_mut(0)`.
+        assert!(
+            (weights.weights()[1] - 0.5).abs() < 1e-5,
+            "the named target got the weight: {:?}",
+            weights.weights()
+        );
+        assert_eq!(
+            weights.weights()[0],
+            0.0,
+            "and the other slot was left alone: {:?}",
+            weights.weights()
+        );
+    }
+
+    #[test]
+    fn the_morph_tick_weighs_its_track_and_holds_it_in_its_state() {
+        // Both wires the mutation lane put the defaults back into: the track's
+        // own `weight` (multiplied by the state's) and the state gate.
+        let mut app = morph_app();
+        let mesh = spawn_morph_model(&mut app, "shape", &["tall"]);
+        let mut track = morph_track_on("shape", Some("tall"), None);
+        track.weight = 0.5;
+        app.world_mut().spawn(track);
+        app.update();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(mesh)
+            .unwrap();
+        // Half a weight on a lone track normalises to the whole clip, as the
+        // scalar kind does — the share is of the mix, not of the pose.
+        assert!(
+            (weights.weights()[0] - 0.5).abs() < 1e-5,
+            "the curve's reading reached the target: {:?}",
+            weights.weights()
+        );
+
+        // A track naming a state the scene is not in must not write at all.
+        let mut app = morph_app();
+        let mesh = spawn_morph_model(&mut app, "shape", &["tall"]);
+        app.world_mut().spawn(Machine {
+            keys: vec![("walk".into(), 0.0), ("run".into(), 2.0)],
+            fade: 1.0,
+        });
+        let mut track = morph_track_on("shape", Some("tall"), None);
+        track.state = Some("run".into());
+        app.world_mut().spawn(track);
+        app.update();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(mesh)
+            .unwrap();
+        assert_eq!(
+            weights.weights()[0],
+            0.0,
+            "a track held in another state must not move the target: {:?}",
+            weights.weights()
+        );
+    }
+
+    #[test]
+    fn a_morph_entity_is_found_in_the_models_own_subtree_and_nowhere_else() {
+        // `morph_in_subtree` is what tells one model's mesh from another's —
+        // and from a model nested inside this one (the second asset root).
+        // The mutation lane found it with only the render still behind it.
+        let mut world = bevy::ecs::world::World::new();
+        let make_model = |world: &mut bevy::ecs::world::World, nested: bool| {
+            let mut mesh = Entity::PLACEHOLDER;
+            let model = world
+                .spawn_empty()
+                .with_children(|node| {
+                    node.spawn(WorldAssetRoot::default()).with_children(|slot| {
+                        mesh = slot
+                            .spawn(bevy::mesh::morph::MorphWeights::new(vec![0.0], None).unwrap())
+                            .id();
+                        if nested {
+                            slot.spawn(WorldAssetRoot::default())
+                                .with_children(|inner| {
+                                    inner.spawn(
+                                        bevy::mesh::morph::MorphWeights::new(vec![0.0], None)
+                                            .unwrap(),
+                                    );
+                                });
+                        }
+                    });
+                })
+                .id();
+            (model, mesh)
+        };
+        let (plain, plain_mesh) = make_model(&mut world, false);
+        let (with_nested, own_mesh) = make_model(&mut world, true);
+        let mut children_state = bevy::ecs::system::SystemState::<
+            Query<&bevy::ecs::hierarchy::Children>,
+        >::new(&mut world);
+        let mut morphs_state = bevy::ecs::system::SystemState::<
+            Query<&bevy::mesh::morph::MorphWeights>,
+        >::new(&mut world);
+        let mut roots_state =
+            bevy::ecs::system::SystemState::<Query<(), With<WorldAssetRoot>>>::new(&mut world);
+        let children = children_state.get(&world).unwrap();
+        let morphs = morphs_state.get(&world).unwrap();
+        let roots = roots_state.get(&world).unwrap();
+        assert_eq!(
+            morph_in_subtree(&plain, &children, &morphs, &roots),
+            Some(plain_mesh),
+            "a model finds the morph entity in its own asset"
+        );
+        assert_eq!(
+            morph_in_subtree(&with_nested, &children, &morphs, &roots),
+            Some(own_mesh),
+            "and stops at the nested model's root"
         );
     }
     #[test]
