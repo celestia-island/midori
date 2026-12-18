@@ -24,6 +24,7 @@
 | `midori-engine` | Bevy wiring: mount the tree, spawn cameras, expose the report | Contain kind-specific logic |
 | `midori-cli` | Argument parsing and exit codes; the logic lives in `src/lib.rs` | Own rendering behaviour |
 | `packages/*` | Official kinds | Depend on the engine, the CLI, the scene crate, or each other |
+| `midori-anim-core` | The animation maths: curves, slerp, state-machine weights | Depend on Bevy except behind its optional `bevy` feature, so it compiles on `wasm32-wasip2` (`tools/wasip2_closure.py` is the gate) |
 
 Both middle rows are enforced mechanically by tests in the root crate. If you
 find yourself needing an exception, the design is wrong, not the test.

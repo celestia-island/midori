@@ -51,6 +51,9 @@ TOOLS = [
     "capture_resize", "resize_lane", "capture_cubes", "export_cubes_glb", "lambert_probe",
     "one_material_glb", "scenes_validate", "lines_probe", "decay_probe", "offscreen_probe", "capability_scan", "skybox_probe", "glb_external_texture", "envmap_probe", "clipping_probe",
     "parity_report", "parity_corpus", "perf_probe",
+    # The engine-free crates must build on wasm32-wasip2 with a clean closure;
+    # this is what keeps the browser-side renderer possible.
+    "wasip2_closure",
     "gate",
 ]
 

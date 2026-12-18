@@ -43,7 +43,7 @@ use bevy::math::{EulerRot, Quat, Vec3};
 use bevy::transform::prelude::Transform;
 use midori_scene::SceneNode;
 
-use crate::error::MountError;
+use crate::MountError;
 use crate::manifest::Space;
 use crate::plugin::PluginRegistry;
 

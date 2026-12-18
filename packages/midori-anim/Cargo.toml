@@ -16,5 +16,6 @@ workspace = true
 
 [dependencies]
 bevy = { workspace = true }
+midori-anim-core = { workspace = true, features = ["bevy"] }
 midori-plugin = { workspace = true }
 serde = { workspace = true }

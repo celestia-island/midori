@@ -8,7 +8,7 @@ use bevy::app::App;
 
 use midori_scene::SceneNode;
 
-use crate::error::MountError;
+use crate::MountError;
 use crate::manifest::{KindSpec, ManifestError, PluginManifest, Space};
 use crate::mount::{MountCtx, RefreshCtx, Refreshed};
 
