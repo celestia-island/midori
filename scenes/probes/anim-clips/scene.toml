@@ -57,3 +57,7 @@ rotate = [0.0, 3.14159, 0.0]
 asset = "Soldier.glb"
 native = true
 animation = "Run"
+animation_weight = 0.5
+# Half weight: a lone clip still reads whole (bevy's mixer normalises a
+# single action, as three.js does), so the picture is the pose and not half
+# of it. The key is here so the field has a document that spells it.
