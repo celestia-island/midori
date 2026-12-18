@@ -5074,6 +5074,43 @@ mod tests {
     }
 
     #[test]
+    fn a_document_may_hold_two_morph_tracks_on_one_target() {
+        // The mount used to refuse a second `anim.morph` on one target, which
+        // made the track's `weight` a field nothing could observe. It is
+        // allowed now — the tick blends the two — and the mutation lane
+        // showed the document path had no test for it: putting the refusal
+        // back left every test green. This is that test.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"light\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"tall\"\nweight = 1.0\n",
+            "keys = [[0.0, 0.0], [1.0, 1.0]]\n\n",
+            "[[nodes]]\nid = \"heavy\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"tall\"\nweight = 3.0\n",
+            "keys = [[0.0, 0.0], [1.0, 0.0]]\n",
+        ));
+        let (world, mount) = mounted(&text);
+        assert!(
+            mount.is_clean(),
+            "two morph tracks on one target mount together: {:?}",
+            mount.issues
+        );
+        assert_eq!(
+            world
+                .get::<MorphTrack>(mount.nodes["light"])
+                .unwrap()
+                .weight,
+            1.0
+        );
+        assert_eq!(
+            world
+                .get::<MorphTrack>(mount.nodes["heavy"])
+                .unwrap()
+                .weight,
+            3.0
+        );
+    }
+    #[test]
     fn a_name_and_an_index_addressing_the_same_target_still_blend() {
         // Two tracks on one target may spell the same slot two ways: one by
         // the glTF's name, one by `index`. The address is not the slot, so
