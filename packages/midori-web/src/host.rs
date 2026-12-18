@@ -115,8 +115,10 @@ pub mod host {
         fn vertex_array(&self, positions: Handle, normals: Handle, indices: Handle) -> Handle {
             let vao = self.platform.webgl_create_vertex_array(self.ctx);
             self.platform.webgl_bind_vertex_array(self.ctx, vao);
-            // a_position = location 0, a_normal = location 1, bound by name in
-            // `bind_attrib_locations`, which the caller runs before linking.
+            // a_position = location 0, a_normal = location 1 — the shader
+            // spells those in its layout qualifiers, so no lookup by name is
+            // needed (and none would work: the program is linked after the VAO
+            // is built).
             self.platform
                 .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, positions.0);
             self.platform.webgl_enable_vertex_attrib_array(self.ctx, 0);

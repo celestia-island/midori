@@ -11,8 +11,12 @@
 pub const VERTEX: &str = r#"#version 300 es
 precision highp float;
 
-in vec3 a_position;
-in vec3 a_normal;
+// The locations are spelled here, not found by name: host.rs binds the
+// vertex buffers to 0 and 1 by convention, and a driver that ordered the
+// attributes differently would put a normal where a position belongs. GLSL ES
+// 3.00 lets the shader say which is which.
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
 
 uniform mat4 u_model;
 uniform mat4 u_view_projection;
@@ -112,6 +116,15 @@ mod tests {
     fn both_shaders_declare_glsl_es_300() {
         assert!(VERTEX.starts_with("#version 300 es"));
         assert!(FRAGMENT.starts_with("#version 300 es"));
+    }
+
+    // host.rs binds the vertex buffers to these numbers by hand; a shader
+    // that stopped spelling them would get its attributes in whatever order the
+    // driver picked, and a normal would land where a position belongs.
+    #[test]
+    fn the_attribute_locations_are_spelled_and_match_what_the_host_binds() {
+        assert!(VERTEX.contains("layout(location = 0) in vec3 a_position"));
+        assert!(VERTEX.contains("layout(location = 1) in vec3 a_normal"));
     }
 
     #[test]
