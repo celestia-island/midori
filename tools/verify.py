@@ -225,6 +225,11 @@ def lanes() -> list[Lane]:
         # The morph: a cube stretched by an `anim.morph` weight from 0 to 1, so
         # the still's two edge samples are background when the weight stayed put.
         "scenes/anim/morph.toml",
+        # The three interpolations a glTF clip can name — the same keys read
+        # three ways, each pinned by a still at a quarter of the way.
+        "scenes/anim/animated-linear.toml",
+        "scenes/anim/animated-step.toml",
+        "scenes/anim/animated-cubic.toml",
         # Two animated models, each playing its own glTF clip. The still's two
         # shoulder samples tell "the clip is playing" from "the model is drawn":
         # a bind-pose soldier has its shoulders where the walking one does not.
@@ -1712,7 +1717,7 @@ def selftest() -> int:
         "(the cool re-run decides)" in production,
         "the re-run's verdict is marked as the deciding one",
     )
-    expect(len(lanes()) == 159, f"the registry has 159 real lanes, not {len(lanes())}")
+    expect(len(lanes()) == 162, f"the registry has 162 real lanes, not {len(lanes())}")
     expect(any(lane.name == "profile gpu sync" for lane in lanes()), "GPU sync has a real lane")
 
     # Every lane-tool's complaints must reach a FAILURE RETURN, and the check

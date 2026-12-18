@@ -1,0 +1,47 @@
+# One clip at a time, three interpolations, one cube — the A6 proof.
+#
+# `animated.glb` (written by `tools/make_glb.py animation`) holds three clips
+# driving one node's translation with the same keys: the cube goes 0 to +2 in
+# x and back to 0, at 0 / 1 / 2 seconds. Only the interpolation differs:
+#
+#   linear  a straight line between the keys
+#   step    holds each value until the next key
+#   cubic   a Hermite piece with a +4 out-tangent and a -4 in-tangent
+#
+# At a quarter of the way (0.25 s) the three read very differently — 0.5 for
+# the line, 0.0 for the held key, 1.0625 for the spline — which is what makes
+# the stills below tell them apart. bevy_gltf reads all three (SteppedKeyframe-
+# Curve / UnevenSampleAutoCurve / CubicKeyframeCurve) and this scene is the
+# proof that the interpolation a file names is the one the picture shows.
+schema = 1
+id = "animated-cubic"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 10.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "moved"
+kind = "model.gltf"
+[nodes.config]
+asset = "animated.glb"
+animation = "cubic"

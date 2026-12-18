@@ -1,0 +1,48 @@
+# What the `linear` clip's still must contain — the A6 proof that the
+# interpolation a glTF file names is the one the picture shows.
+#
+# `animated.glb` holds three clips with the SAME keys (the cube goes 0 to +2
+# in x and back, at 0 / 1 / 2 s); only the interpolation differs. At a quarter
+# of the way: 0.0 is the held key, 0.5 the straight line, 1.0625 the Hermite
+# piece (a +4 out-tangent on the first key and a -4 in-tangent on the second
+# are what make it overshoot).
+#
+# Measured on this scene at 0.25 s (tolerance 6, background #0b1020):
+#   step    x 267..372, centroid 319.5
+#   linear  x 294..399, centroid 346.5
+#   cubic   x 323..429, centroid 376.0
+#
+# No single column is the line's alone: its cube (294..399) is covered by the
+# held key's on the left (267..372) and the spline's on the right (323..429).
+# Two samples do the work together — one past the held key's right edge (385,
+# where only the line and the spline are) and one past the line's own (415,
+# where only the spline is). A still that read the LINEAR clip as STEP fails
+# the first; read as CUBIC it fails the second.
+at = 0.25
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Past where the held key stops (372) and inside where the line reaches (399):
+# the line has gone half way and the held key has not moved.
+[[samples]]
+name = "the line has gone past where the held key stopped"
+at = [385, 200]
+color = "#ffffff"
+
+# And the spline's cube (which reaches 429) is not here: the line is between
+# the two, and only the spline has passed this column.
+[[samples]]
+name = "the line has not overshot the way the spline did"
+at = [415, 200]
+color = "#0b1020"
+
+[[counts]]
+name = "the cube"
+color = "#ffffff"
+at_least = 10000
+at_most = 13000
