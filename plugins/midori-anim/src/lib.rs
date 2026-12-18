@@ -3839,6 +3839,51 @@ mod tests {
     }
 
     #[test]
+    fn the_rotation_wires_are_read_from_the_document_not_from_the_defaults() {
+        // `clock`, `interpolation`, `mode`, `weight` and `state` all fall back to
+        // their defaults in serde, so a mount that stopped forwarding one would
+        // still compile and still mount — the lane measured exactly that on the
+        // scalar and vector kinds, and this kind has the same shape.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"gait\"\nkind = \"anim.fsm\"\n[nodes.config]\n",
+            "keys = [[\"walk\", 0.0], [\"run\", 2.0]]\nfade = 1.0\n\n",
+            "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"probe\"\nclock = \"frame\"\ninterpolation = \"discrete\"\n",
+            "mode = \"ping-pong\"\nweight = 0.25\nstate = \"walk\"\n",
+            "keys = [[0.0, [0.0, 0.0, 0.0, 1.0]], [2.0, [0.0, 1.0, 0.0, 0.0]]]\n",
+        ));
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        let track = world.get::<RotationTrack>(mount.nodes["turn"]).unwrap();
+        assert_eq!(track.clock, TrackClock::Frame);
+        assert_eq!(track.interpolation, Interpolation::Discrete);
+        assert_eq!(
+            track.mode,
+            Mode::PingPong,
+            "mode is the document's, not the default"
+        );
+        assert_eq!(track.weight, 0.25, "weight is the document's, not 1.0");
+        assert_eq!(track.state.as_deref(), Some("walk"));
+    }
+
+    #[test]
+    fn a_rotation_track_written_above_its_target_is_refused_like_the_other_kinds() {
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n",
+            "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0, 1.0]]]\n\n",
+            "[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("write the track after the node it moves"),
+            "{message}"
+        );
+    }
+    #[test]
     fn what_a_rotation_document_can_be_wrong_about_is_refused_by_name() {
         for (config, expected) in [
             ("target = \"probe\"\nkeys = []", "at least one keyframe"),
