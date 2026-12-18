@@ -2192,6 +2192,31 @@ mod tests {
     }
 
     #[test]
+    fn the_scalar_wires_are_read_from_the_document_not_from_the_defaults() {
+        // The same three wires the vector arm pins, for the scalar kind: a
+        // mount that stopped forwarding `mode`, `weight` or `state` left every
+        // test green (measured by the mutation lane on the vector side, and
+        // the scalar arm had the same shape from before this PR).
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"gait\"\nkind = \"anim.fsm\"\n[nodes.config]\n",
+            "keys = [[\"walk\", 0.0], [\"run\", 2.0]]\nfade = 1.0\n\n",
+            "[[nodes]]\nid = \"sway\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"cube\"\naxis = \"x\"\nmode = \"ping-pong\"\n",
+            "weight = 0.25\nstate = \"walk\"\nkeys = [[0.0, 0.0], [1.0, 1.0]]\n",
+        ));
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        let track = world.get::<Track>(mount.nodes["sway"]).unwrap();
+        assert_eq!(
+            track.mode,
+            Mode::PingPong,
+            "mode is the document's, not the default"
+        );
+        assert_eq!(track.weight, 0.25, "weight is the document's, not 1.0");
+        assert_eq!(track.state.as_deref(), Some("walk"));
+    }
+    #[test]
     fn the_document_selects_the_interpolation_and_the_tick_reads_it() {
         // Two wires carry the field and neither is visible from `at_time_with`:
         // the document's value has to reach the `Track` component at mount, and
@@ -2680,9 +2705,9 @@ mod tests {
 
     #[test]
     fn a_vector_document_with_too_many_keys_is_refused() {
-        // The cap is a memory guard (4096 keys per track) and the mutation lane
-        // showed it had no test on either kind: deleting it accepted a document
-        // that would allocate whatever it asked for.
+        // The cap is a memory guard (4096 keys per track): deleting it accepts
+        // a document that would allocate whatever it asked for. This pins the
+        // vector kind's copy of the guard; the scalar kind's has no test yet.
         let mut config = String::from("target = \"probe\"\nkeys = [");
         for index in 0..4_097 {
             if index > 0 {
@@ -2704,6 +2729,28 @@ mod tests {
         assert!(message.contains("at most 4096"), "{message}");
     }
 
+    #[test]
+    fn a_vector_before_a_scalar_on_different_properties_does_not_clash() {
+        // The other arm's negative half. The scalar arm is the one that runs
+        // when a vector is already mounted, and its `property` condition is
+        // what lets a vector on scale sit beside a scalar on position — the
+        // mutation lane showed that condition had no test on that side:
+        // deleting it left every assertion green while this document became
+        // an illegal one.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"growth\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n\n",
+            "[[nodes]]\nid = \"movement\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"position\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert!(
+            mount.is_clean(),
+            "a vector on scale beside a scalar on position is legal: {:?}",
+            mount.issues
+        );
+    }
     #[test]
     fn the_vector_wires_are_read_from_the_document_not_from_the_defaults() {
         // Every field falls back to its default in serde, so a mount that
@@ -2925,10 +2972,12 @@ mod tests {
     fn a_scalar_and_a_vector_on_different_properties_do_not_clash() {
         // The refusal is about ONE property, not about the node: a scalar
         // moving position and a vector moving scale are two answers to two
-        // different questions. A check that dropped the property condition
-        // would refuse this document — measured: that mutation survived the
-        // first cut of this test suite, because every refusion test used the
-        // same property on both sides.
+        // different questions. This is the vector arm's half (a vector mounted
+        // after the scalar); the scalar arm's half — which runs when the
+        // vector comes first — is `a_vector_before_a_scalar_on_different_
+        // properties_does_not_clash` below. Both are needed: a check that lost
+        // its property condition in one arm passed every test until each arm
+        // had its own negative case.
         let text = scene(concat!(
             "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
             "[[nodes]]\nid = \"movement\"\nkind = \"anim.track\"\n[nodes.config]\n",
