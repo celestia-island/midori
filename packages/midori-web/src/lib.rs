@@ -2,8 +2,7 @@
 //! `webgl` interface.
 //!
 //! This crate is the half of midori that runs where Bevy does not. It reads the
-//! same TOML a native scene does (`midori-scene`), evaluates the same keyframe
-//! curves (`midori-anim-core`), and hands the result to the host through the
+//! same TOML a native scene does (`midori-scene`) and hands the result to the host through the
 //! WIT interface tairitsu's browser glue implements. No `wasm-bindgen`, no
 //! `web-sys`: the component model is the only thing between this code and the
 //! canvas, which is what `tools/wasip2_closure.py` holds it to.
@@ -12,7 +11,9 @@
 //! metallic-roughness, no textures), `light.directional`, `light.ambient`, a
 //! perspective `camera`, and the position a `anim.track` / `anim.vector` puts a
 //! node at. Skinning, morph targets, textures, shadows, environments and the
-//! interface kinds are the next slices.
+//! interface kinds are the next slices. The clock is 0 and no curve is read
+//! yet: `scene::frame` takes a `position_of` lookup, and `boot` answers `None`
+//! for every node. Wiring `midori-anim-core` into that lookup is the next slice.
 
 #![deny(unsafe_code)]
 

@@ -58,7 +58,9 @@ pub trait Gl {
     fn uniform_1f(&self, location: Handle, x: f32);
     fn uniform_1i(&self, location: Handle, x: i32);
     fn draw_elements(&self, count: usize, index_type: u32);
-    fn read_center_pixel(&self) -> [u8; 4];
+    /// The centre pixel, read in the same task as the last draw (the drawing
+    /// buffer is not preserved, so this is the only moment a read sees it).
+    fn read_center_pixel(&self, width: u32, height: u32) -> [u8; 4];
 }
 
 /// A mesh uploaded once and drawn many times.
@@ -207,8 +209,6 @@ pub mod recorder {
     pub struct Recorder {
         log: std::cell::RefCell<Vec<String>>,
         next: std::cell::Cell<u64>,
-        /// What `read_center_pixel` answers.
-        pub center: [u8; 4],
     }
 
     impl Recorder {
@@ -274,7 +274,7 @@ pub mod recorder {
             self.push(format!("bindVertexArray {a:?}"));
         }
         fn uniform_matrix(&self, l: Handle, c: &[f32; 16]) {
-            self.push(format!("uniformMatrix {l:?} {}", c.len()));
+            self.push(format!("uniformMatrix {l:?} {:?}", c));
         }
         fn uniform_4f(&self, l: Handle, v: [f32; 4]) {
             self.push(format!("uniform4f {l:?} {v:?}"));
@@ -288,11 +288,11 @@ pub mod recorder {
         fn uniform_1i(&self, l: Handle, x: i32) {
             self.push(format!("uniform1i {l:?} {x}"));
         }
+        fn read_center_pixel(&self, _width: u32, _height: u32) -> [u8; 4] {
+            [0; 4]
+        }
         fn draw_elements(&self, count: usize, index_type: u32) {
             self.push(format!("drawElements {count} {index_type:#x}"));
-        }
-        fn read_center_pixel(&self) -> [u8; 4] {
-            self.center
         }
     }
 }
@@ -344,6 +344,32 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("drawElements 3 0x1403")),
             "three u16 indices"
+        );
+    }
+
+    // The view-projection the shader receives is projection * view, in that
+    // order: the first cut's recorder logged only the matrix's length, so a
+    // mutation that dropped the product, or reversed it, kept every test green
+    // (the mutation seat measured both). The expected value here is the crate's
+    // own maths applied to the same frame, which is a different path than the
+    // one `draw_frame` takes to get there.
+    #[test]
+    fn the_view_projection_is_projection_times_view() {
+        let r = recorder::Recorder::default();
+        let program = Program::link(&r).unwrap();
+        let frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
+        draw_frame(&r, &program, &frame, &[]);
+        let vp_line = r
+            .log()
+            .into_iter()
+            .find(|l| l.starts_with("uniformMatrix"))
+            .expect("one matrix is set before any draw");
+        let want = crate::math::Mat4(frame.projection)
+            .mul(&crate::math::Mat4(frame.view))
+            .to_columns();
+        assert!(
+            vp_line.ends_with(&format!("{:?}", want)),
+            "got {vp_line}; want {want:?}"
         );
     }
 

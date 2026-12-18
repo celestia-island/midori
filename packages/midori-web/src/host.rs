@@ -9,7 +9,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(target_family = "wasm")]
-pub mod host {
+/// The `Gl` trait against the real host: one WIT op per call.
+pub mod wit {
     use crate::gl::{Gl, Handle, consts};
     use tairitsu_vdom::platform::DomOps;
     use tairitsu_vdom::platform::query::QueryOps;
@@ -42,21 +43,26 @@ pub mod host {
             Ok(HostGl { platform, ctx })
         }
 
+        /// The context every op is issued on.
         pub fn context(&self) -> WebGLContext {
             self.ctx
         }
 
+        /// The platform, for the few boot-time calls that are not GL ops.
         pub fn platform(&self) -> &WitPlatform {
             &self.platform
         }
 
         /// The same context on a fresh platform handle, for a callback that
         /// outlives the borrow of the state.
-        pub fn clone_for_frame(&self) -> HostGl {
-            HostGl {
-                platform: WitPlatform::new().expect("platform"),
+        pub fn clone_for_frame(&self) -> Option<HostGl> {
+            // `WitPlatform::new` answers `Err` only when the host table is not
+            // up; a frame that cannot get a platform is a frame skipped, not a
+            // panic in a callback nothing catches.
+            WitPlatform::new().ok().map(|platform| HostGl {
+                platform,
                 ctx: self.ctx,
-            }
+            })
         }
     }
 
@@ -175,6 +181,19 @@ pub mod host {
             self.platform.webgl_uniform_1i(self.ctx, location.0, x);
         }
 
+        fn read_center_pixel(&self, width: u32, height: u32) -> [u8; 4] {
+            let px = self.platform.webgl_read_pixels_rgba_u8(
+                self.ctx,
+                (width / 2) as i32,
+                (height / 2) as i32,
+                1,
+                1,
+            );
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&px[..4]);
+            out
+        }
+
         fn draw_elements(&self, count: usize, index_type: u32) {
             self.platform.webgl_draw_elements(
                 self.ctx,
@@ -183,17 +202,6 @@ pub mod host {
                 index_type,
                 0,
             );
-        }
-
-        fn read_center_pixel(&self) -> [u8; 4] {
-            // The viewport's centre, as the still lanes read it on the native side.
-            let (w, h) = (640i32, 400i32);
-            let px = self
-                .platform
-                .webgl_read_pixels_rgba_u8(self.ctx, w / 2, h / 2, 1, 1);
-            let mut out = [0u8; 4];
-            out.copy_from_slice(&px[..4]);
-            out
         }
     }
 }

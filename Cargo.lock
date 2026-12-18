@@ -4172,7 +4172,7 @@ dependencies = [
 name = "midori-web"
 version = "0.1.0"
 dependencies = [
- "midori-anim-core",
+ "glam 0.30.10",
  "midori-scene",
  "tairitsu-vdom",
  "tairitsu-web",

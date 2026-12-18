@@ -130,6 +130,10 @@ def gate(out) -> bool:
     steps = [
         ("fmt --check", ["cargo", "fmt", "--all", "--", "--check"]),
         ("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--offline", "--", "-D", "warnings"]),
+        # The engine-free crates' wasm-only files are behind `cfg(target_family =
+        # "wasm")` and the host line above never compiles them; a first cut of
+        # midori-web shipped with seven lint errors there and this gate green.
+        ("clippy --target wasm32-wasip2", ["cargo", "clippy", "--target", "wasm32-wasip2", "-p", "midori-web", "--lib", "--locked", "--offline", "--", "-D", "warnings"]),
         ("test", ["cargo", "test", "--workspace", "--locked", "--offline"]),
         ("deny", ["cargo", "deny", "check", "licenses", "bans", "sources"]),
     ]
@@ -339,7 +343,7 @@ def selftest() -> int:
         original_tools, original_run = TOOLS[:], run
         try:
             def raising_step(out, label, command):
-                if label in ("fmt --check", "clippy", "test", "deny"):
+                if label in ("fmt --check", "clippy", "clippy --target wasm32-wasip2", "test", "deny"):
                     out.write(f"\n$ {label}\n(stubbed)\n[{label}] exit 0\n")
                     return True
                 raise FileNotFoundError(f"tools/{command[1]}: gone")
@@ -362,7 +366,7 @@ def selftest() -> int:
         original_tools, original_run = TOOLS[:], run
         try:
             def raise_in_tool(out, label, command):
-                if label in ("fmt --check", "clippy", "test", "deny"):
+                if label in ("fmt --check", "clippy", "clippy --target wasm32-wasip2", "test", "deny"):
                     out.write(f"\n$ {label}\n(stubbed)\n[{label}] exit 0\n")
                     return True
                 raise RuntimeError("tool died")
@@ -523,7 +527,7 @@ def selftest() -> int:
             # Cargo steps are stubbed by pointing the gate at a `true` command.
             original_run = run
             def stub(out, label, command):
-                if label in ("fmt --check", "clippy", "test", "deny"):
+                if label in ("fmt --check", "clippy", "clippy --target wasm32-wasip2", "test", "deny"):
                     out.write(f"\n$ {label}\n(stubbed)\n[{label}] exit 0\n")
                     return True
                 return original_run(out, label, command)

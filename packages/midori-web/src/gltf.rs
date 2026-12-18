@@ -362,7 +362,10 @@ mod tests {
 
     #[test]
     fn parses_the_repository_s_own_cube() {
-        let bytes = include_bytes!("../../../assets/cube.glb");
+        // The file the component is built with (`boot.rs` includes the same
+        // one); the first cut pinned the repository's `assets/` copy, so the
+        // test could stay green while the component shipped a different file.
+        let bytes = include_bytes!("../scenes/cube.glb");
         let mesh = read_mesh(bytes).unwrap();
         assert_eq!(mesh.positions.len(), 24);
         assert_eq!(mesh.normals.len(), 24);

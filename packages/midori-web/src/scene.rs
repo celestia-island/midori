@@ -94,24 +94,38 @@ pub fn transform_matrix(t: &TransformSpec) -> Mat4 {
     crate::math::Mat4::trs([t.x, t.y, t.z], euler_xyz_to_quaternion(t.rotate), t.scale).0
 }
 
-/// A `[rx, ry, rz]` in radians, applied X then Y then Z (three.js's default
-/// `Euler` order and glTF's), as a quaternion `x, y, z, w`.
+/// A `[rx, ry, rz]` in radians as a quaternion `x, y, z, w`, in the order the
+/// native renderer composes a node's rotation: Bevy's
+/// `Quat::from_euler(EulerRot::XYZ, rx, ry, rz)`, which is glam's **intrinsic**
+/// (body-fixed) XYZ — the composed rotation `Rx * Ry * Rz`.
+///
+/// The first cut used the extrinsic product (`Rz * Ry * Rx`), which is three.js's
+/// `Euler` default. They agree on any single-axis turn and disagree the moment
+/// two axes are non-zero, so a scene with only a Y turn cannot tell them apart —
+/// measured: the adversarial seat computed a [0.3, 0.5, 0.7] turn against glam
+/// and the two answers differ in x and y (0.2199 / 0.1801 against 0.0521 /
+/// 0.2794). The test below compares against glam's expansion for a rotation that
+/// is non-zero on all three axes.
 pub fn euler_xyz_to_quaternion(r: [f32; 3]) -> [f32; 4] {
     let (cx, sx) = ((r[0] / 2.0).cos(), (r[0] / 2.0).sin());
     let (cy, sy) = ((r[1] / 2.0).cos(), (r[1] / 2.0).sin());
     let (cz, sz) = ((r[2] / 2.0).cos(), (r[2] / 2.0).sin());
-    // q = qz * qy * qx  (apply X first)
+    // q = qx * qy * qz (intrinsic, the axes turn with the body). The product is
+    // spelled out rather than left to the library: this crate compiles where
+    // glam does not, so the formula is the cost of the engine-free closure.
+    // The test below asks glam itself rather than a second copy of this text.
     [
         sx * cy * cz + cx * sy * sz,
         cx * sy * cz - sx * cy * sz,
-        cx * cy * sz - sx * sy * cz,
-        cx * cy * cz + sx * sy * sz,
+        cx * cy * sz + sx * sy * cz,
+        cx * cy * cz - sx * sy * sz,
     ]
 }
 
-/// Build the frame from the document and a clock, through a `track` lookup the
-/// caller supplies (the anim maths live in `midori-anim-core`, and this keeps
-/// the draw list free of any clock policy).
+/// Build the frame from the document and a clock, through a `position_of`
+/// lookup the caller supplies: the anim maths live in `midori-anim-core`, which
+/// this crate does not depend on yet — the lookup is where they will plug in,
+/// and until then the boot answers `None` for every node.
 pub fn frame(
     doc: &SceneDocument,
     at: f64,
@@ -136,7 +150,9 @@ pub fn frame(
     let eye = camera.map(|c| c.position).unwrap_or([0.0, 0.0, 8.0]);
     let target = camera.map(|c| c.look_at).unwrap_or([0.0; 3]);
     let aspect = width as f32 / height as f32;
-    // `CameraSpec` names no near/far; the native renderer uses these too.
+    // `CameraSpec` names no near/far. The native renderer's own planes are
+    // near 0.05 / far 5000 (midori-engine's camera); these are the values this
+    // reader picked, not the same numbers.
     let projection = crate::math::Mat4::perspective(
         camera.map(|c| c.fov).unwrap_or(45.0).to_radians(),
         aspect,
@@ -155,8 +171,10 @@ pub fn frame(
                 let config = &node.config;
                 let [r, g, b] =
                     srgb_to_linear(str_of(config, "color").as_deref().unwrap_or("#ffffff"));
-                let brightness = num_of(config, "brightness").unwrap_or(1.0) as f32;
-                ambient = [r * brightness, g * brightness, b * brightness];
+                // `AmbientConfig`'s own field is `intensity`; `brightness` is
+                // Bevy's and a document never writes it.
+                let intensity = num_of(config, "intensity").unwrap_or(1.0) as f32;
+                ambient = [r * intensity, g * intensity, b * intensity];
             }
             "light.directional" => {
                 let config = &node.config;
@@ -186,8 +204,11 @@ pub fn frame(
                 if let Some([x, y, z]) = position_of(&node.id) {
                     model[3] = [x as f32, y as f32, z as f32, 1.0];
                 }
-                let base = str_of(&node.config, "tint")
-                    .or_else(|| str_of(&node.config, "base_color"))
+                // `ModelConfig` spells the colour `color`; it has no `tint` and
+                // no `base_color`, and its own `deny_unknown_fields` would refuse
+                // either — so the first cut read a key no document can hold and
+                // every model came out the fallback grey.
+                let base = str_of(&node.config, "color")
                     .map(|h| {
                         let [r, g, b] = srgb_to_linear(&h);
                         [r, g, b, 1.0]
@@ -239,6 +260,32 @@ mod tests {
         // 128/255 sRGB is about 0.216 linear: the gamma curve is not a line.
         let [_, g, _] = srgb_to_linear("#808080");
         assert!((g - 0.2158).abs() < 1e-3, "{g}");
+    }
+
+    // The native renderer composes a node's rotation with
+    // `Quat::from_euler(EulerRot::XYZ, rx, ry, rz)` (midori-plugin's mount).
+    // glam's `EulerRot::XYZ` is the INTRINSIC form — the axes turn with the
+    // body — so the composed rotation is Rx * Ry * Rz, not Rz * Ry * Rx. The
+    // first cut wrote the extrinsic product and agreed with a test that typed
+    // the same expansion by hand; this one asks glam itself, for rotations that
+    // are non-zero on every axis (a single-axis turn cannot tell the orders
+    // apart).
+    #[test]
+    fn euler_xyz_matches_glams_from_euler() {
+        for r in [
+            [0.3, 0.5, 0.7],
+            [1.0, -0.4, 0.2],
+            [0.0, 0.9, 0.0],
+            [0.0, 0.0, 0.0],
+            [-1.2, 0.7, 2.1],
+        ] {
+            let want = glam::Quat::from_euler(glam::EulerRot::XYZ, r[0], r[1], r[2]);
+            let want = [want.x, want.y, want.z, want.w];
+            let got = euler_xyz_to_quaternion(r);
+            for (a, b) in got.iter().zip(want.iter()) {
+                assert!((a - b).abs() < 1e-6, "for {r:?}: {got:?} against {want:?}");
+            }
+        }
     }
 
     #[test]

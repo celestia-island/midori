@@ -18,7 +18,6 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-midori-anim-core = { workspace = true }
 midori-scene = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
@@ -34,6 +33,10 @@ tairitsu-web = { git = "https://github.com/celestia-island/tairitsu", branch = "
 tairitsu-vdom = { git = "https://github.com/celestia-island/tairitsu", branch = "master" }
 
 [dev-dependencies]
+# The native renderer's maths, to check this crate's against it rather than
+# against a hand-typed expansion of the same formula (the first cut of the euler
+# test copied the implementation and agreed with itself).
+glam = { version = "0.30", default-features = false, features = ["std"] }
 [package.metadata.tairitsu]
 app-name = "midori web"
 

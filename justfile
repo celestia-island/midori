@@ -12,6 +12,10 @@ check:
 # Lint with clippy (deny warnings).
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+    # The engine-free crates' wasm-only files (`host.rs`, `boot.rs`) are behind
+    # `#[cfg(target_family = "wasm")]` and the host line above never sees them;
+    # the first cut shipped with seven lint errors there and a green gate.
+    cargo clippy --target wasm32-wasip2 -p midori-web --lib -- -D warnings
 
 # Run all tests (headless; none of them opens a window).
 test:
