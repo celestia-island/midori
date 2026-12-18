@@ -8,9 +8,9 @@
 # are what make it overshoot).
 #
 # Measured on this scene at 0.25 s (tolerance 6, background #0b1020):
-#   step    x 266..373, centroid 319.5
-#   linear  x 293..400, centroid 346.5
-#   cubic   x 322..430, centroid 376.1
+#   step    x 267..372, centroid 319.5
+#   linear  x 294..399, centroid 346.5
+#   cubic   x 323..429, centroid 376.0
 at = 0.25
 
 size = [640, 400]
@@ -20,8 +20,8 @@ name = "background"
 at = [4, 4]
 color = "#0b1020"
 
-# The spline's cube spans x 322..430 — 415 is inside it and past the line's
-# right edge (400), which is the overshoot made visible.
+# The spline's cube spans x 323..429 — 415 is inside it and past the line's
+# right edge (399), which is the overshoot made visible.
 [[samples]]
 name = "the spline has overshot the line"
 at = [415, 200]

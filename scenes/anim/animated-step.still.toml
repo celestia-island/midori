@@ -8,9 +8,9 @@
 # are what make it overshoot).
 #
 # Measured on this scene at 0.25 s (tolerance 6, background #0b1020):
-#   step    x 266..373, centroid 319.5
-#   linear  x 293..400, centroid 346.5
-#   cubic   x 322..430, centroid 376.1
+#   step    x 267..372, centroid 319.5
+#   linear  x 294..399, centroid 346.5
+#   cubic   x 323..429, centroid 376.0
 at = 0.25
 
 size = [640, 400]
@@ -20,14 +20,14 @@ name = "background"
 at = [4, 4]
 color = "#0b1020"
 
-# The held key's cube spans x 266..373 — 280 is inside it and outside the
-# line's (293..400), so only `step` reads white here.
+# The held key's cube spans x 267..372 — 280 is inside it and outside the
+# line's (294..399), so only `step` reads white here.
 [[samples]]
 name = "the held key is still at the start"
 at = [280, 200]
 color = "#ffffff"
 
-# And it has NOT moved: the line's cube reaches 400, this one stops at 373,
+# And it has NOT moved: the line's cube reaches 399, this one stops at 372,
 # so the spline's column (415) is empty here.
 [[samples]]
 name = "and it never went past the start"

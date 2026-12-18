@@ -8,9 +8,16 @@
 # are what make it overshoot).
 #
 # Measured on this scene at 0.25 s (tolerance 6, background #0b1020):
-#   step    x 266..373, centroid 319.5
-#   linear  x 293..400, centroid 346.5
-#   cubic   x 322..430, centroid 376.1
+#   step    x 267..372, centroid 319.5
+#   linear  x 294..399, centroid 346.5
+#   cubic   x 323..429, centroid 376.0
+#
+# No single column is the line's alone: its cube (294..399) is covered by the
+# held key's on the left (267..372) and the spline's on the right (323..429).
+# Two samples do the work together — one past the held key's right edge (385,
+# where only the line and the spline are) and one past the line's own (415,
+# where only the spline is). A still that read the LINEAR clip as STEP fails
+# the first; read as CUBIC it fails the second.
 at = 0.25
 
 size = [640, 400]
@@ -20,16 +27,17 @@ name = "background"
 at = [4, 4]
 color = "#0b1020"
 
-# Inside the line's cube (x 293..400) — the column is empty for the held key's
-# cube, which ends at 373 before the line has gone half way.
+# Past where the held key stops (372) and inside where the line reaches (399):
+# the line has gone half way and the held key has not moved.
 [[samples]]
-name = "the line has gone exactly half way"
-at = [346, 200]
+name = "the line has gone past where the held key stopped"
+at = [385, 200]
 color = "#ffffff"
-# And the spline's cube (which reaches 430) is not here yet: at 346 the line
-# is, the spline has passed it.
+
+# And the spline's cube (which reaches 429) is not here: the line is between
+# the two, and only the spline has passed this column.
 [[samples]]
-name = "and nothing has overshot past it"
+name = "the line has not overshot the way the spline did"
 at = [415, 200]
 color = "#0b1020"
 
