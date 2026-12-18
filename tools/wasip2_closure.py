@@ -103,6 +103,10 @@ def build(crate: str) -> tuple[bool, str]:
 
 
 def check() -> tuple[int, str]:
+    # An empty set checks nothing and would answer green: the mutation lane
+    # emptied it and the gate stayed silent, indistinguishable from a pass.
+    if not ENGINE_FREE:
+        return EXIT_ENV, "ENGINE_FREE is empty: nothing was checked, and that is not green"
     log = []
     bad = False
     for crate in ENGINE_FREE:
@@ -137,10 +141,29 @@ def selftest() -> tuple[int, str]:
     clean = ["midori-anim-core v0.1.0 (/x)", "midori-scene v0.1.0 (/x)", "serde v1.0.229", "toml v1.2.3"]
     expect(forbidden_in(clean) == [], "a clean closure has no hits")
 
+    # The set itself is pinned by name. Iterating FORBIDDEN only proves the
+    # survivors are each caught; a deleted entry leaves nothing to iterate, and
+    # the mutation lane removed `bevy` with every layer green. D6's set plus the
+    # engine, and nothing less.
+    # Spelled out one name at a time on purpose: a tuple literal shared with
+    # the constant is one edit away from agreeing with whatever the constant
+    # says, which is how the first pin passed the very mutation it was for.
+    for name in ("wasm-bindgen", "wasm-bindgen-futures", "js-sys", "web-sys", "chrono", "bevy"):
+        expect(name in FORBIDDEN, f"FORBIDDEN still names {name}")
+    expect(len(FORBIDDEN) == 6, "FORBIDDEN is D6's five plus the engine, and no more")
     # Each forbidden name, spelled as cargo tree spells it (with a source).
     for name in FORBIDDEN:
         dirty = clean + [f"{name} v0.2.130 (registry+https://github.com/rust-lang/crates.io-index)"]
         expect(forbidden_in(dirty) == [name], f"{name} is caught")
+    # And an empty ENGINE_FREE is a refusal, never a pass.
+    global ENGINE_FREE
+    expect(len(ENGINE_FREE) >= 2, "ENGINE_FREE names the engine-free crates")
+    saved, ENGINE_FREE = ENGINE_FREE, ()
+    try:
+        code, text = check()
+        expect(code == EXIT_ENV and "nothing was checked" in text, "an empty ENGINE_FREE refuses")
+    finally:
+        ENGINE_FREE = saved
 
     # A `(*)` suffix (a duplicated entry) still matches on the head.
     star = clean + ["web-sys v0.3.107 (*)"]
