@@ -114,7 +114,7 @@ fn draw_now() {
             state.gl.platform().set_attribute(
                 &canvas,
                 "data-center",
-                &format!("{},{} ,{}", px[0], px[1], px[2]),
+                &format!("{},{},{}", px[0], px[1], px[2]),
             );
         }
     });
