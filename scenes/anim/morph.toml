@@ -1,10 +1,11 @@
 # A cube whose morph target doubles its height, driven by `anim.morph`.
 #
-# `morph.glb` is written by `tools/make_glb.py morph`: a unit cube and one
-# morph target named `tall` whose POSITION accessor carries a +y delta of the
-# vertex's own height — so a weight of 0 is the unit cube and a weight of 1 is
-# twice as tall. The scene drives that weight from 0 to 1 over two seconds and
-# the still pins the half-way pose, which is neither of the two.
+# `morph.glb` is written by `tools/make_glb.py morph`: a unit cube with two
+# morph targets, `tall` (+y) and `wide` (+x). This scene drives `tall`, whose
+# POSITION accessor carries a +y delta of the vertex's own height — so a weight
+# of 0 is the unit cube and a weight of 1 is twice as tall. The second target
+# is there so a wrong slot lookup would show: driving `tall` and seeing nothing
+# move is what a `get_mut(0)` would also do if `tall` were the only one.
 schema = 1
 id = "morph"
 

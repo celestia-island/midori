@@ -1,8 +1,9 @@
 # What the rendered `morph.toml` must contain — a cube stretched by a weight.
 #
-# `morph.glb` has one morph target named `tall` whose deltas double every
-# vertex's height. The track drives that weight from 0 to 1 over two seconds,
-# so at one second the cube is exactly half way stretched.
+# `morph.glb` has two morph targets, `tall` and `wide`; this scene drives
+# `tall`, whose deltas double every vertex's height. The track drives that
+# weight from 0 to 1 over two seconds, so at one second the cube is exactly
+# half way stretched.
 #
 # Measured on this scene (tolerance 6, background #0b1020):
 #   t = 0.0  the cube is y 131..268 (138 px tall)

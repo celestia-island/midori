@@ -348,7 +348,6 @@ def build(metallic: float = 1.0, roughness: float = 0.12, base: float = 0.92) ->
     return bytes(out)
 
 
-
 def selftest() -> int:
     """Exercises the writer in both directions, on files it builds itself."""
     checks = 0
