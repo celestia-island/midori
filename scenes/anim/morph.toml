@@ -1,0 +1,47 @@
+# A cube whose morph target doubles its height, driven by `anim.morph`.
+#
+# `morph.glb` is written by `tools/make_glb.py morph`: a unit cube and one
+# morph target named `tall` whose POSITION accessor carries a +y delta of the
+# vertex's own height — so a weight of 0 is the unit cube and a weight of 1 is
+# twice as tall. The scene drives that weight from 0 to 1 over two seconds and
+# the still pins the half-way pose, which is neither of the two.
+schema = 1
+id = "morph"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "shape"
+kind = "model.gltf"
+[nodes.config]
+asset = "morph.glb"
+
+[[nodes]]
+id = "grow"
+kind = "anim.morph"
+[nodes.config]
+target = "shape"
+target_name = "tall"
+keys = [[0.0, 0.0], [2.0, 1.0]]
+mode = "once"

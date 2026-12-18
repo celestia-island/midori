@@ -76,8 +76,8 @@ justify = "center"
 | 运行时 | `midori-engine`（Bevy 接线）、`midori-cli`（`midori` 可执行文件）、`midori-audio`（音频时钟）、`midori-mcp`（对象级协议） |
 | 官方插件 | `midori-ui`、`midori-shape`、`midori-model`、`midori-light`、`midori-anim`、`midori-sound`、`midori-physics`、`midori-particles` |
 
-八个插件解释二十一种节点类型：`ui.node`、`ui.text`、`shape.rect`、
-`model.gltf`、八种 `light.*` 类型、`anim.track`、`anim.vector`、`anim.rotation`、`anim.fsm`、`sound.wav`、
+八个插件解释二十二种节点类型：`ui.node`、`ui.text`、`shape.rect`、
+`model.gltf`、八种 `light.*` 类型、`anim.track`、`anim.vector`、`anim.rotation`、`anim.morph`、`anim.fsm`、`sound.wav`、
 `sound.bus`、`physics.world`、`physics.body` 和 `particles.field`。
 
 ## 快速开始

@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = {
     "sphere": "scenes/light/metal.glb",
     "dielectric": "scenes/light/matte.glb",
+    "morph": "scenes/anim/morph.glb",
 }
 
 
@@ -64,6 +65,8 @@ def bytes_of(fixture: str) -> bytes:
     """What the tool writes for `fixture`."""
     if fixture == "sphere":
         return build()
+    if fixture == "morph":
+        return build_morph()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 # The sphere, as a scene about a material wants it: fine enough that a
@@ -98,6 +101,130 @@ def sphere() -> tuple[list[tuple[float, float, float]], list[tuple[float, float,
             d = (ring + 1) * SEGMENTS + (segment + 1) % SEGMENTS
             indices.extend((a, c, b, b, c, d))
     return positions, normals, indices
+
+
+def morph_cube() -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]], list[int], list[tuple[float, float, float]]]:
+    """A unit cube and one morph target: the same cube stretched along +Y.
+
+    Two shapes are enough for the scene to tell a weight of zero from a weight
+    of one by pixels: at zero it is the unit cube, at one it is twice as tall.
+    The offset is written into the target's POSITION accessor as per-vertex
+    deltas (glTF stores morph targets as offsets, not absolute positions).
+    """
+    corners = [
+        (-1.0, -1.0, -1.0),
+        (1.0, -1.0, -1.0),
+        (1.0, 1.0, -1.0),
+        (-1.0, 1.0, -1.0),
+        (-1.0, -1.0, 1.0),
+        (1.0, -1.0, 1.0),
+        (1.0, 1.0, 1.0),
+        (-1.0, 1.0, 1.0),
+    ]
+    faces = [
+        (0, 1, 2), (0, 2, 3),
+        (4, 6, 5), (4, 7, 6),
+        (0, 4, 5), (0, 5, 1),
+        (1, 5, 6), (1, 6, 2),
+        (2, 6, 7), (2, 7, 3),
+        (3, 7, 4), (3, 4, 0),
+    ]
+    normals = [
+        (0.0, 0.0, -1.0), (0.0, 0.0, -1.0), (0.0, 0.0, -1.0), (0.0, 0.0, -1.0),
+        (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0),
+    ]
+    # The morph target doubles every vertex's height: a scale of 2 in Y is a
+    # delta of y for a vertex at y, which is what the target carries.
+    targets = [(0.0, y, 0.0) for (_, y, _) in corners]
+    indices: list[int] = []
+    for a, b, c in faces:
+        indices.extend((a, b, c))
+    return corners, normals, indices, targets
+
+
+def build_morph() -> bytes:
+    """The glTF binary with one morph target, named `tall`.
+
+    The target's name rides on the mesh's `extras.targetNames`, which is where
+    Bevy reads it (`MorphTargetNames`); without the names a scene can still
+    drive the weight by index, and a document that names one would have
+    nothing to match.
+    """
+    positions, normals, indices, targets = morph_cube()
+    position_bytes = b"".join(struct.pack("<3f", *v) for v in positions)
+    normal_bytes = b"".join(struct.pack("<3f", *v) for v in normals)
+    target_bytes = b"".join(struct.pack("<3f", *v) for v in targets)
+    index_bytes = b"".join(struct.pack("<I", i) for i in indices)
+    binary = position_bytes + normal_bytes + target_bytes + index_bytes
+    binary += b"\0" * ((4 - len(binary) % 4) % 4)
+    gltf = {
+        "asset": {"version": "2.0", "generator": "midori tools/make_glb.py"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "morph"}],
+        "meshes": [
+            {
+                "name": "morph",
+                "weights": [0.0],
+                "extras": {"targetNames": ["tall"]},
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0, "NORMAL": 1},
+                        "targets": [{"POSITION": 2}],
+                        "indices": 3,
+                        "mode": 4,
+                    }
+                ],
+            }
+        ],
+        "materials": [{"name": "morph", "pbrMetallicRoughness": {"baseColorFactor": [0.92, 0.92, 0.95, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.75}}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": len(positions),
+                "type": "VEC3",
+                "min": [min(v[i] for v in positions) for i in range(3)],
+                "max": [max(v[i] for v in positions) for i in range(3)],
+            },
+            {"bufferView": 1, "componentType": 5126, "count": len(normals), "type": "VEC3"},
+            {
+                "bufferView": 2,
+                "componentType": 5126,
+                "count": len(targets),
+                "type": "VEC3",
+                "min": [min(v[i] for v in targets) for i in range(3)],
+                "max": [max(v[i] for v in targets) for i in range(3)],
+            },
+            {"bufferView": 3, "componentType": 5125, "count": len(indices), "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(position_bytes), "target": 34962},
+            {"buffer": 0, "byteOffset": len(position_bytes), "byteLength": len(normal_bytes), "target": 34962},
+            {
+                "buffer": 0,
+                "byteOffset": len(position_bytes) + len(normal_bytes),
+                "byteLength": len(target_bytes),
+                "target": 34962,
+            },
+            {
+                "buffer": 0,
+                "byteOffset": len(position_bytes) + len(normal_bytes) + len(target_bytes),
+                "byteLength": len(index_bytes),
+                "target": 34963,
+            },
+        ],
+        "buffers": [{"byteLength": len(binary)}],
+        "extensionsUsed": [],
+    }
+    document = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    document += b" " * ((4 - len(document) % 4) % 4)
+    total = 12 + 8 + len(document) + 8 + len(binary)
+    out = bytearray()
+    out += b"glTF" + struct.pack("<II", 2, total)
+    out += struct.pack("<I", len(document)) + b"JSON" + document
+    out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
+    return bytes(out)
 
 
 def build(metallic: float = 1.0, roughness: float = 0.12, base: float = 0.92) -> bytes:

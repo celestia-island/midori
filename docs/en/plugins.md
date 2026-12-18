@@ -118,7 +118,7 @@ that list: the boundary is a fact rather than a convention.
 
 ## The official set
 
-Eight plugins own twenty-one kinds.
+Eight plugins own twenty-two kinds.
 
 | Plugin | Kinds | What it interprets |
 | --- | --- | --- |
@@ -126,7 +126,7 @@ Eight plugins own twenty-one kinds.
 | `midori-shape` | `shape.rect` | A filled axis-aligned rectangle, as a Bevy sprite. |
 | `midori-model` | `model.gltf` | A glTF asset in world space, tinted or drawn as authored — and one of the file's own animation clips, played against the scene clock. |
 | `midori-light` | eight `light.*` kinds | Lamps the scene places itself. |
-| `midori-anim` | `anim.track`, `anim.vector`, `anim.rotation`, `anim.fsm` | Keyframes on one axis, on all three at once, or a whole orientation (slerped) — linear, smooth (three.js's cubic spline) or discrete; a timeline of named states. |
+| `midori-anim` | `anim.track`, `anim.vector`, `anim.rotation`, `anim.morph`, `anim.fsm` | Keyframes on one axis, on all three at once, a whole orientation (slerped), or a morph target's weight — linear, smooth (three.js's cubic spline) or discrete; a timeline of named states. |
 | `midori-sound` | `sound.bus`, `sound.wav` | A named group of sounds; a WAV from a moment. |
 | `midori-physics` | `physics.world`, `physics.body` | Gravity and step length; a shape with a mass. |
 | `midori-particles` | `particles.field` | A particle field that thins out when frames are late. |

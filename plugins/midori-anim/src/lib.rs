@@ -1261,6 +1261,192 @@ pub fn blend_rotations(contributions: &[(Quaternion, f64)]) -> Option<Quaternion
     }
     out.map(normalise)
 }
+/// The configuration of an `anim.morph`: the weights of a model's morph
+/// targets, keyframed.
+///
+/// three.js calls this a `NumberKeyframeTrack` driving
+/// `mesh.morphTargetInfluences`: one number per target, each 0..1, where the
+/// pose is the base shape plus each target's offset scaled by its weight.
+///
+/// ```toml
+/// [[nodes]]
+/// id = "grow"
+/// kind = "anim.morph"
+/// [nodes.config]
+/// target = "shape"
+/// target_name = "tall"
+/// keys = [[0.0, 0.0], [1.0, 1.0]]
+/// ```
+///
+/// The weight is written into the `MorphWeights` component bevy_gltf puts on
+/// the mesh's entity, which is a DESCENDANT of the model node — the same
+/// subtree the animation player lives in (see `model` plugin's
+/// `play_model_animations`, which found that the hard way).
+///
+/// `target_name` names the morph target; `index` is the fallback for a file
+/// whose targets have no names. Naming is what a document should do: an index
+/// is a position in a list the file's author can reorder.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MorphConfig {
+    /// The model node whose morph targets move.
+    pub target: String,
+    /// The morph target's name in the glTF (its `extras.targetNames` entry).
+    #[serde(default)]
+    pub target_name: Option<String>,
+    /// Which target to drive, by position, when the file gives no names.
+    #[serde(default)]
+    pub index: Option<usize>,
+    /// Which clock the keyframe times use.
+    #[serde(default)]
+    pub clock: TrackClock,
+    /// How the weight is read between two keys.
+    #[serde(default)]
+    pub interpolation: Interpolation,
+    /// The keyframes: `[seconds, weight]`, in time order.
+    pub keys: Vec<[f64; 2]>,
+    /// What happens after the last key.
+    #[serde(default)]
+    pub mode: Mode,
+    /// How much this track counts beside another driving the same target.
+    #[serde(default = "unity")]
+    pub weight: f64,
+    /// The state of a machine this track only plays in.
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+impl MorphConfig {
+    /// Checks what the document can be wrong about.
+    pub fn check(&self, node: &SceneNode) -> Result<(), MountError> {
+        if self.keys.is_empty() {
+            return Err(MountError::config(
+                node,
+                "`keys` needs at least one keyframe",
+            ));
+        }
+        if self.keys.len() > 4_096 {
+            return Err(MountError::config(
+                node,
+                format!(
+                    "`keys` holds {} keyframes; a track carries at most 4096",
+                    self.keys.len()
+                ),
+            ));
+        }
+        let mut previous = f64::NEG_INFINITY;
+        for [when, value] in &self.keys {
+            if !when.is_finite() || !value.is_finite() {
+                return Err(MountError::config(
+                    node,
+                    "every keyframe has to be a finite time and a finite weight, `[seconds, weight]`",
+                ));
+            }
+            if *when < previous {
+                return Err(MountError::config(
+                    node,
+                    format!("`keys` are out of order: {when} s comes after {previous} s"),
+                ));
+            }
+            previous = *when;
+        }
+        if self.target.trim().is_empty() {
+            return Err(MountError::config(
+                node,
+                "`target` names the model whose morph targets move",
+            ));
+        }
+        if self.target == node.id {
+            return Err(MountError::config(
+                node,
+                "a track cannot drive itself: `target` names the model whose morph targets move, not the track",
+            ));
+        }
+        // One target per track: a track that named both would be two answers
+        // for "which target does this key drive".
+        if self.target_name.is_some() && self.index.is_some() {
+            return Err(MountError::config(
+                node,
+                "a track drives one target: write `target_name` or `index`, not both",
+            ));
+        }
+        if self.target_name.is_none() && self.index.is_none() {
+            return Err(MountError::config(
+                node,
+                "a track has to say which target it drives: write `target_name` (the glTF's own name) or `index`",
+            ));
+        }
+        if let Some(name) = &self.target_name
+            && name.trim().is_empty()
+        {
+            return Err(MountError::config(
+                node,
+                "`target_name` names a morph target, and a name has letters",
+            ));
+        }
+        if !self.weight.is_finite() || self.weight < 0.0 {
+            return Err(MountError::config(
+                node,
+                format!("`weight` is {0}, and a weight is zero or more", self.weight),
+            ));
+        }
+        if let Some(state) = &self.state
+            && state.trim().is_empty()
+        {
+            return Err(MountError::config(
+                node,
+                "`state` names a state of the machine, and a state has a name",
+            ));
+        }
+        // A morph weight is a share of the target (0..=1 in glTF); a key
+        // outside that is a document bug the loader would clamp silently.
+        for [when, value] in &self.keys {
+            if !(0.0..=1.0).contains(value) {
+                return Err(MountError::config(
+                    node,
+                    format!(
+                        "keyframed weight at {when} s is {value}, and a morph weight is from 0 to 1"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a mounted morph track knows.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct MorphTrack {
+    /// The model node whose morph targets move.
+    pub target: String,
+    /// The target's name, when the document named one.
+    pub target_name: Option<String>,
+    /// Its position in the mesh's list, when the document gave one.
+    pub index: Option<usize>,
+    /// Which clock its keyframe times use.
+    pub clock: TrackClock,
+    /// How the weight is read between two keys.
+    pub interpolation: Interpolation,
+    /// The keyframes.
+    pub keys: Vec<[f64; 2]>,
+    /// What happens after the last one.
+    pub mode: Mode,
+    /// How much this track counts beside another on the same target.
+    pub weight: f64,
+    /// The state it only plays in, when it has one.
+    pub state: Option<String>,
+}
+
+impl MorphTrack {
+    /// The weight this track holds at `t`, read through the scalar curve.
+    ///
+    /// Literally the same function an `anim.track` uses, so the first-round
+    /// ending rule, the seam, the step function and the NaN behaviour are the
+    /// ones already pinned rather than a second implementation.
+    pub fn value_at(&self, t: f64) -> f64 {
+        at_time_with(&self.keys, self.mode, self.interpolation, t)
+    }
+}
 /// The plugin: `anim.track`.
 pub struct AnimPlugin {
     manifest: PluginManifest,
@@ -1580,6 +1766,75 @@ impl ScenePlugin for AnimPlugin {
                 });
                 Ok(())
             }
+            "anim.morph" => {
+                let config = parse_config::<MorphConfig>(node)?;
+                config.check(node)?;
+                // The model has to be mounted already — a morph track with no
+                // model is a track that would never move anything, and the
+                // other kinds all refuse that by name.
+                let found = ctx.world_scope(|world| {
+                    world
+                        .query::<&SceneNodeRef>()
+                        .iter(world)
+                        .any(|reference| reference.id == config.target)
+                });
+                if !found {
+                    return Err(MountError::config(
+                        node,
+                        format!(
+                            "`target` names `{}`, which is not mounted yet: write the track after the model it morphs",
+                            config.target
+                        ),
+                    ));
+                }
+                if let Some(name) = &config.state {
+                    let known = ctx.world_scope(|world| {
+                        world
+                            .query::<&Machine>()
+                            .iter(world)
+                            .any(|machine| machine.keys.iter().any(|(state, _)| state == name))
+                    });
+                    if !known {
+                        return Err(MountError::config(
+                            node,
+                            format!(
+                                "`state` names `{name}`, which no machine in the scene has yet: write the `anim.fsm` above the tracks that use it"
+                            ),
+                        ));
+                    }
+                }
+                // Two morph tracks on one target and one name are two
+                // answers for one number, the same collision the scalar kinds
+                // refuse.
+                let clashing = ctx.world_scope(|world| {
+                    world.query::<&MorphTrack>().iter(world).any(|track| {
+                        track.target == config.target
+                            && track.target_name == config.target_name
+                            && track.index == config.index
+                    })
+                });
+                if clashing {
+                    return Err(MountError::config(
+                        node,
+                        format!(
+                            "`{}` already has a morph track on that target: one target is one answer",
+                            config.target,
+                        ),
+                    ));
+                }
+                ctx.insert(MorphTrack {
+                    target: config.target,
+                    target_name: config.target_name,
+                    index: config.index,
+                    clock: config.clock,
+                    interpolation: config.interpolation,
+                    keys: config.keys,
+                    mode: config.mode,
+                    weight: config.weight,
+                    state: config.state,
+                });
+                Ok(())
+            }
             other => Err(MountError::config(
                 node,
                 format!("kind `{other}` is declared by this plugin but not implemented"),
@@ -1616,6 +1871,12 @@ impl ScenePlugin for AnimPlugin {
                 let _ = ctx;
                 Ok(Refreshed::NeedsMount)
             }
+            "anim.morph" => {
+                let config = parse_config::<MorphConfig>(now)?;
+                config.check(now)?;
+                let _ = ctx;
+                Ok(Refreshed::NeedsMount)
+            }
             "anim.fsm" => {
                 let config = parse_config::<MachineConfig>(now)?;
                 config.check(now)?;
@@ -1635,6 +1896,27 @@ impl ScenePlugin for AnimPlugin {
     }
 }
 
+/// The entity in a model node's subtree that carries the `MorphWeights`,
+/// if any. bevy_gltf puts it on the glTF mesh's node, which is a
+/// descendant of the model node — the same shape the animation player has,
+/// and the same reason the walk goes down (see `model`'s player lookup).
+fn morph_in_subtree(
+    model: &Entity,
+    children: &Query<&bevy::ecs::hierarchy::Children>,
+    morphs: &Query<&mut bevy::mesh::morph::MorphWeights>,
+) -> Option<Entity> {
+    let mut frontier: Vec<Entity> = children.get(*model).ok()?.iter().copied().collect();
+    while let Some(candidate) = frontier.pop() {
+        if morphs.contains(candidate) {
+            return Some(candidate);
+        }
+        if let Ok(found) = children.get(candidate) {
+            frontier.extend(found.iter().copied());
+        }
+    }
+    None
+}
+
 /// The three queries the tick reads. Named rather than written out: three
 /// kinds do not own a transform, and spelling the exclusion list inline turns
 /// a signature into a paragraph.
@@ -1644,21 +1926,36 @@ type NotATrackNode = (Without<Track>, Without<VectorTrack>, Without<RotationTrac
 ///
 /// The clock is the scene's own, not the wall's: a still of second three is the
 /// picture of second three however long the renderer took to get there.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn move_along_the_clock(
     clock: Res<SceneClock>,
     frames: Res<SceneFrame>,
-    // The two track kinds share one accumulator, so they are one parameter:
-    // ParamSet keeps clippy's argument count honest without a second system
-    // whose writes would race this one's.
-    mut curves: ParamSet<(Query<&Track>, Query<&VectorTrack>, Query<&RotationTrack>)>,
+    // Four track kinds in one ParamSet: a named alias would need the query
+    // lifetimes spelled out, and a second system is a second writer racing
+    // this one. The parameter count is why the allow above names both lints.
+    mut curves: ParamSet<(
+        Query<&Track>,
+        Query<&VectorTrack>,
+        Query<&RotationTrack>,
+        Query<&MorphTrack>,
+    )>,
     machines: Query<&Machine>,
     nodes: Query<(&SceneNodeRef, Entity)>,
     // A node that carries any track kind owns no transform of its own: another
     // track must not be able to write it by naming it as its target.
     mut transforms: Query<&mut Transform, NotATrackNode>,
+    // A model's own subtree: the `MorphWeights` and the mesh's target names
+    // live down there, and a morph track reaches them by walking.
+    children: Query<&bevy::ecs::hierarchy::Children>,
+    mut morphs: Query<&mut bevy::mesh::morph::MorphWeights>,
+    meshes: Option<Res<bevy::asset::Assets<bevy::mesh::Mesh>>>,
     mut commands: Commands,
 ) {
-    if curves.p0().is_empty() && curves.p1().is_empty() && curves.p2().is_empty() {
+    if curves.p0().is_empty()
+        && curves.p1().is_empty()
+        && curves.p2().is_empty()
+        && curves.p3().is_empty()
+    {
         return;
     }
     // One machine per scene: a second one would make "which state are we in" a
@@ -1765,6 +2062,38 @@ fn move_along_the_clock(
             .or_default()
             .push((track.value_at(at), weight));
     }
+    // A morph weight is one number on one mesh target: several tracks on one
+    // target are blended by weight like any two scalars, and the answer is
+    // written into the `MorphWeights` component bevy_gltf put on the mesh entity
+    // — which is a DESCENDANT of the model node, the same subtree the animation
+    // player lives in.
+    let mut morph_wanted: BTreeMap<(Entity, String), Vec<(f64, f64)>> = BTreeMap::new();
+    for track in curves.p3().iter() {
+        let Some(&target) = by_id.get(track.target.as_str()) else {
+            continue;
+        };
+        let by_state = match &track.state {
+            None => 1.0,
+            Some(name) => f64::from(states.get(name).copied().unwrap_or(0.0)),
+        };
+        let weight = track.weight * by_state;
+        if weight <= 0.0 {
+            continue;
+        }
+        let at = match track.clock {
+            TrackClock::Scene => clock.seconds,
+            TrackClock::Frame => frames.number,
+        };
+        let name = track
+            .target_name
+            .clone()
+            .or_else(|| track.index.map(|index| format!("#{index}")))
+            .unwrap_or_default();
+        morph_wanted
+            .entry((target, name))
+            .or_default()
+            .push((track.value_at(at), weight));
+    }
     // Material wishes go to a separate component per node; the transform
     // loop below must not see them.
     for ((target, property), axes) in wanted.iter() {
@@ -1864,6 +2193,56 @@ fn move_along_the_clock(
         if let Some(q) = blend_rotations(&contributions) {
             transform.rotation =
                 bevy::math::Quat::from_xyzw(q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32);
+        }
+    }
+    // Morph weights go onto the mesh entity bevy_gltf marked: a model node's
+    // subtree carries the `MorphWeights`, and the target's name indexes it
+    // through the mesh's own `morph_target_names` (or the document's index).
+    // A write that cannot find its target is skipped, not guessed: a track
+    // that names a morph target the file does not have is a document error
+    // the mount could not see (the names come from the loaded mesh).
+    if !morph_wanted.is_empty() {
+        let mut targets: BTreeMap<(Entity, String), f64> = BTreeMap::new();
+        for ((target, name), contributions) in morph_wanted.iter() {
+            let Some(value) = blend(contributions) else {
+                continue;
+            };
+            targets.insert((*target, name.clone()), value);
+        }
+        let mut wrote: BTreeMap<Entity, Vec<(String, f64)>> = BTreeMap::new();
+        for ((target, name), value) in targets {
+            wrote.entry(target).or_default().push((name, value));
+        }
+        for (model, wishes) in wrote {
+            for wish in wishes {
+                let Some(morph_entity) = morph_in_subtree(&model, &children, &morphs) else {
+                    continue;
+                };
+                let Ok(mut weights) = morphs.get_mut(morph_entity) else {
+                    continue;
+                };
+                // The name is an index into the mesh's own `morph_target_names`,
+                // which bevy_gltf read from the file's `extras.targetNames`; the
+                // mesh handle is the one `MorphWeights` was built with.
+                let slot = match wish.0.strip_prefix('#') {
+                    Some(index) => index.parse::<usize>().ok(),
+                    None => meshes
+                        .as_deref()
+                        .and_then(|meshes| {
+                            weights
+                                .first_mesh()
+                                .and_then(|handle| meshes.get(handle))
+                                .and_then(|mesh| mesh.morph_target_names())
+                        })
+                        .and_then(|names| names.iter().position(|candidate| *candidate == wish.0)),
+                };
+                let Some(slot) = slot else {
+                    continue;
+                };
+                if let Some(weight) = weights.weights_mut().get_mut(slot) {
+                    *weight = wish.1 as f32;
+                }
+            }
         }
     }
     // Two tracks on one node (a tint and an opacity) are two wishes; fold them
@@ -4443,6 +4822,175 @@ mod tests {
     }
 
     #[test]
+    fn a_morph_track_reads_its_weight_off_the_scalar_curve() {
+        // A morph weight is one number, so it is read through `at_time_with` —
+        // the same function an `anim.track` uses, which is where the ending
+        // rule, the seam and the step function come from.
+        let track = MorphTrack {
+            target: "shape".into(),
+            target_name: Some("tall".into()),
+            index: None,
+            clock: TrackClock::Scene,
+            interpolation: Interpolation::Linear,
+            keys: vec![[0.0, 0.0], [1.0, 1.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        };
+        assert!((track.value_at(0.0) - 0.0).abs() < 1e-9);
+        assert!((track.value_at(0.5) - 0.5).abs() < 1e-9);
+        assert!((track.value_at(1.0) - 1.0).abs() < 1e-9);
+        // `once` holds after the last key.
+        assert!((track.value_at(9.0) - 1.0).abs() < 1e-9);
+        // and `loop` repeats it.
+        let looping = MorphTrack {
+            mode: Mode::Loop,
+            ..track.clone()
+        };
+        assert!((looping.value_at(1.5) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_morph_document_mounts_and_its_wires_are_read_from_the_document() {
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"shape\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"gait\"\nkind = \"anim.fsm\"\n[nodes.config]\n",
+            "keys = [[\"walk\", 0.0], [\"run\", 2.0]]\nfade = 1.0\n\n",
+            "[[nodes]]\nid = \"grow\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"shape\"\ntarget_name = \"tall\"\nclock = \"frame\"\n",
+            "interpolation = \"discrete\"\nmode = \"ping-pong\"\nweight = 0.25\n",
+            "state = \"walk\"\nkeys = [[0.0, 0.0], [2.0, 1.0]]\n",
+        ));
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        let track = world.get::<MorphTrack>(mount.nodes["grow"]).unwrap();
+        assert_eq!(track.target, "shape");
+        assert_eq!(track.target_name.as_deref(), Some("tall"));
+        assert_eq!(track.clock, TrackClock::Frame);
+        assert_eq!(track.interpolation, Interpolation::Discrete);
+        assert_eq!(
+            track.mode,
+            Mode::PingPong,
+            "mode is the document's, not the default"
+        );
+        assert_eq!(track.weight, 0.25, "weight is the document's, not 1.0");
+        assert_eq!(track.state.as_deref(), Some("walk"));
+    }
+
+    #[test]
+    fn what_a_morph_document_can_be_wrong_about_is_refused_by_name() {
+        for (config, expected) in [
+            (
+                "keys = []\ntarget = \"probe\"\ntarget_name = \"tall\"",
+                "at least one keyframe",
+            ),
+            (
+                "keys = [[1.0, 0.0], [0.0, 1.0]]\ntarget = \"probe\"\ntarget_name = \"tall\"",
+                "out of order",
+            ),
+            (
+                "keys = [[0.0, nan]]\ntarget = \"probe\"\ntarget_name = \"tall\"",
+                "a finite weight",
+            ),
+            (
+                "keys = [[0.0, 2.0]]\ntarget = \"probe\"\ntarget_name = \"tall\"",
+                "a morph weight is from 0 to 1",
+            ),
+            (
+                "keys = [[0.0, 0.0]]\ntarget = \"\"\ntarget_name = \"tall\"",
+                "whose morph targets move",
+            ),
+            (
+                "keys = [[0.0, 0.0]]\ntarget = \"grow\"\ntarget_name = \"tall\"",
+                "cannot drive itself",
+            ),
+            (
+                "keys = [[0.0, 0.0]]\ntarget = \"probe\"",
+                "has to say which target it drives",
+            ),
+            (
+                "keys = [[0.0, 0.0]]\ntarget = \"probe\"\ntarget_name = \"tall\"\nindex = 0",
+                "or `index`, not both",
+            ),
+            (
+                "keys = [[0.0, 0.0]]\ntarget = \"probe\"\ntarget_name = \"  \"",
+                "a name has letters",
+            ),
+            (
+                "keys = [[0.0, 0.0]]\ntarget = \"probe\"\ntarget_name = \"tall\"\nweight = -1.0",
+                "a weight is zero or more",
+            ),
+            (
+                "keys = [[0.0, 0.0]]\ntarget = \"probe\"\ntarget_name = \"tall\"\nstate = \"  \"",
+                "a state has a name",
+            ),
+        ] {
+            let parsed = scene(&format!(
+                concat!(
+                    "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+                    "[[nodes]]\nid = \"grow\"\nkind = \"anim.morph\"\n[nodes.config]\n{}\n",
+                ),
+                config
+            ));
+            let (_, mount) = mounted(&parsed);
+            assert_eq!(mount.issues.len(), 1, "{config}: {:?}", mount.issues);
+            let message = mount.issues[0].to_string();
+            assert!(message.contains(expected), "{config}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_morph_track_written_above_its_target_is_refused() {
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n",
+            "[[nodes]]\nid = \"grow\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"tall\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("write the track after the model it morphs"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn two_morph_tracks_on_one_target_are_refused_but_two_targets_are_not() {
+        // One target is one answer; two targets on one model are two answers
+        // to two different questions.
+        let same = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"tall\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"tall\"\nkeys = [[0.0, 1.0]]\n",
+        ));
+        let (_, mount) = mounted(&same);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        assert!(
+            mount.issues[0]
+                .to_string()
+                .contains("one target is one answer"),
+            "{:?}",
+            mount.issues[0]
+        );
+        let different = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"tall\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"probe\"\ntarget_name = \"wide\"\nkeys = [[0.0, 1.0]]\n",
+        ));
+        let (_, mount) = mounted(&different);
+        assert!(
+            mount.is_clean(),
+            "two targets may both animate: {:?}",
+            mount.issues
+        );
+    }
+    #[test]
     fn the_manifest_is_valid_and_the_code_implements_what_it_declares() {
         let plugin = AnimPlugin::new();
         plugin.manifest().validate().unwrap();
@@ -4455,11 +5003,18 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            ["anim.track", "anim.vector", "anim.rotation", "anim.fsm"]
+            [
+                "anim.track",
+                "anim.vector",
+                "anim.rotation",
+                "anim.morph",
+                "anim.fsm"
+            ]
         );
         assert!(plugin.owns("anim.track"));
         assert!(plugin.owns("anim.vector"));
         assert!(plugin.owns("anim.rotation"));
+        assert!(plugin.owns("anim.morph"));
         assert!(plugin.owns("anim.fsm"));
     }
 }
