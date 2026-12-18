@@ -18,7 +18,7 @@ processus.
 pub const PROTOCOL_REVISION: &str = "2026-07-28";
 ```
 
-Cette ligne dans `crates/midori-mcp/src/lib.rs` est la source unique de vérité du
+Cette ligne dans `packages/midori-mcp/src/lib.rs` est la source unique de vérité du
 protocole : passer à une révision plus récente est un changement de cette ligne et
 une vérification de ce que le journal des changements dit avoir bougé. Les bancs
 d'essai sous `tools/` et les spécifications de session sous `scenes/mcp/` portent la

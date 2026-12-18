@@ -12,13 +12,13 @@
 | `midori-cli` | 参数解析与退出码；逻辑在 `src/lib.rs` | 拥有渲染行为 |
 | `midori-mcp` | 动词与 wire 适配器 | 知道帧或窗口 |
 | `midori-audio` | 音频主时钟与视频定速器 | 依赖设备 |
-| `plugins/*` | 官方类型 | 依赖引擎、CLI、场景 crate，或者彼此 |
+| `packages/*` | 官方类型 | 依赖引擎、CLI、场景 crate，或者彼此 |
 
 `midori-scene` 依赖 `serde`、`thiserror` 和 `toml`，别的什么都不依赖。这就是为什么
 信封可以在任何地方被解析和检查——一个构建脚本、一条内容管线、一个浏览器——也是为什么
 「一个场景是一份配置文档」是 crate 图的一个性质，而不是一个愿景。
 
-`plugins/*` 依赖 `midori-plugin` 和 Bevy，外加契约的配置类型所建立在其上的那些 crate。
+`packages/*` 依赖 `midori-plugin` 和 Bevy，外加契约的配置类型所建立在其上的那些 crate。
 根 crate 的测试用 TOML 解析器读每个插件的清单，对这份清单之外的任何东西都失败，所以一个
 去够引擎的插件是一条红的测试，而不是一条评审意见。
 

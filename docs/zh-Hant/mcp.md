@@ -15,7 +15,7 @@
 pub const PROTOCOL_REVISION: &str = "2026-07-28";
 ```
 
-`crates/midori-mcp/src/lib.rs` 裡的這一行是協定的唯一真實來源：換到較新的修訂
+`packages/midori-mcp/src/lib.rs` 裡的這一行是協定的唯一真實來源：換到較新的修訂
 就是改這一行，並核對變更日誌說哪些東西動了。`tools/` 下的測試框架與 `scenes/mcp/`
 下的工作階段規格，各自在自己的常數裡帶著同一個日期，因為它們是從伺服器外面跟它
 說話的。

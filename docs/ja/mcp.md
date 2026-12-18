@@ -16,7 +16,7 @@
 pub const PROTOCOL_REVISION: &str = "2026-07-28";
 ```
 
-`crates/midori-mcp/src/lib.rs` のこの 1 行が、プロトコルの唯一の情報源です。
+`packages/midori-mcp/src/lib.rs` のこの 1 行が、プロトコルの唯一の情報源です。
 新しいリビジョンへ進むことは、この行の変更と、changelog が何を動かしたと言っているかの
 確認です。`tools/` の下のテストハーネスと `scenes/mcp/` の下のセッション仕様は、同じ
 日付を自前の定数に持っています。サーバーの外からサーバーと話すからです。

@@ -1,7 +1,7 @@
 # La ligne de commande
 
-Le binaire est `midori`. Il analyse les arguments dans `crates/midori-cli/src/main.rs`
-et fait tout le reste dans `crates/midori-cli/src/lib.rs`, où il est testable sans
+Le binaire est `midori`. Il analyse les arguments dans `packages/midori-cli/src/main.rs`
+et fait tout le reste dans `packages/midori-cli/src/lib.rs`, où il est testable sans
 affichage.
 Les onze sous-commandes se répartissent en quatre groupes.
 

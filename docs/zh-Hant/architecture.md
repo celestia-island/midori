@@ -13,13 +13,13 @@
 | `midori-cli` | 參數剖析與結束代碼；邏輯在 `src/lib.rs` | 擁有算繪行為 |
 | `midori-mcp` | 動詞與 wire 配接器 | 知道影格或視窗 |
 | `midori-audio` | 音訊主時鐘與影片步調器 | 依賴任何裝置 |
-| `plugins/*` | 官方類別 | 依賴引擎、CLI、場景 crate 或彼此 |
+| `packages/*` | 官方類別 | 依賴引擎、CLI、場景 crate 或彼此 |
 
 `midori-scene` 依賴 `serde`、`thiserror` 與 `toml`，其他一概不依賴。這就是為什麼
 封套可以在任何地方被剖析與檢查——建置腳本、內容管線、瀏覽器——也是為什麼
 「場景是一份設定文件」是 crate 圖的一項性質，而不是一個願望。
 
-`plugins/*` 依賴 `midori-plugin` 與 Bevy，再加上契約的設定型別所建立在的 crate。
+`packages/*` 依賴 `midori-plugin` 與 Bevy，再加上契約的設定型別所建立在的 crate。
 根 crate 的測試用 TOML 剖析器讀取每個外掛的資訊清單，凡在這份清單之外就失敗，
 所以一個伸手去碰引擎的外掛是一個紅的測試，而不是一則審查意見。
 

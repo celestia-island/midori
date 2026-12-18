@@ -113,7 +113,7 @@ An official plugin depends on `midori-plugin` and Bevy, plus the crates the
 contract's own config types are built on — `serde`, `thiserror`, and, for the
 physics plugin whose job is to run a physics engine, `rapier3d`. It may not
 depend on the engine, the CLI, the scene crate, or another plugin. The root
-crate's tests read every `plugins/*/Cargo.toml` with a TOML parser and enforce
+crate's tests read every `packages/*/Cargo.toml` with a TOML parser and enforce
 that list: the boundary is a fact rather than a convention.
 
 ## The official set

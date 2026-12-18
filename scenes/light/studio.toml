@@ -9,7 +9,7 @@
 # placing no other light, the sphere is black.
 #
 # The environment is declared on the node and put on the camera by the plugin
-# (see `plugins/midori-light/src/lib.rs`, `project_environments`). Its
+# (see `packages/midori-light/src/lib.rs`, `project_environments`). Its
 # `intensity` is in cd/m² and scales with the camera's exposure, which this
 # scene sets to 1.0. A tone curve is named because the board's own picture has
 # one; it is not what makes the exposure count (measured: under

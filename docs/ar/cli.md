@@ -1,7 +1,7 @@
 # سطر الأوامر
 
-الملف التنفيذي هو `midori`. يحلّل الوسائط في `crates/midori-cli/src/main.rs` ويفعل
-كل شيء آخر في `crates/midori-cli/src/lib.rs`، حيث يمكن اختباره بلا شاشة. والأوامر
+الملف التنفيذي هو `midori`. يحلّل الوسائط في `packages/midori-cli/src/main.rs` ويفعل
+كل شيء آخر في `packages/midori-cli/src/lib.rs`، حيث يمكن اختباره بلا شاشة. والأوامر
 الفرعية الأحد عشر تنقسم إلى أربع مجموعات.
 
 أيُّ الأوامر يحتاج إلى ماذا، بصراحة. `validate` و`plugins` و`timebase` و`physics` و`play`

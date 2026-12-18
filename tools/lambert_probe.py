@@ -702,7 +702,7 @@ def selftest() -> int:
     # The rendered numbers pin the *result*; this pins the recipe, because no
     # pixel in this lane would move if `basic.wesl` lost its `/ PI` — it would
     # only be wrong. (lambert-mode-r1: deleting it left every selftest green.)
-    shader = Path(__file__).resolve().parent.parent / "plugins/midori-model/basic.wesl"
+    shader = Path(__file__).resolve().parent.parent / "packages/midori-model/basic.wesl"
     expect(shader.is_file(), "basic.wesl is where the Lambert mode lives")
     if shader.is_file():
         text = shader.read_text(encoding="utf-8")
@@ -773,7 +773,7 @@ def selftest() -> int:
     # The point lamp's conversion lives in the light plugin: candela in the
     # document, lumens on Bevy's wire, and the range a first version wrote as
     # zero — which made the lamp affect nothing at all.
-    light_source = Path(__file__).resolve().parent.parent / "plugins/midori-light/src/lib.rs"
+    light_source = Path(__file__).resolve().parent.parent / "packages/midori-light/src/lib.rs"
     expect(light_source.is_file(), "the light plugin is where the point lamp lives")
     if light_source.is_file():
         text = light_source.read_text(encoding="utf-8")
@@ -827,7 +827,7 @@ def selftest() -> int:
             expect(centre == MEASURED[f"midori_{mode}_doublesided"],
                    f"the {mode} double-sided frame reads {centre} and the tool says {MEASURED[f'midori_{mode}_doublesided']}")
             expect(centre > 0, f"the {mode} back face is DRAWN (not culled) and lit")
-    basic_rs = Path(__file__).resolve().parent.parent / "plugins/midori-model/src/basic.rs"
+    basic_rs = Path(__file__).resolve().parent.parent / "packages/midori-model/src/basic.rs"
     if basic_rs.is_file():
         rust = basic_rs.read_text(encoding="utf-8")
         expect("#[bind_group_data(BasicMaterialKey)]" in rust, "the material carries a pipeline key for double-sidedness")
@@ -844,7 +844,7 @@ def selftest() -> int:
             centre = int(np.array(Image.open(hemi_png).convert("RGB"))[32, 32][0])
             expect(centre == MEASURED[f"midori_hemi_{tilt}"],
                    f"the hemisphere '{tilt}' frame reads {centre} and the tool says {MEASURED[f'midori_hemi_{tilt}']}")
-    shader = Path(__file__).resolve().parent.parent / "plugins/midori-model/basic.wesl"
+    shader = Path(__file__).resolve().parent.parent / "packages/midori-model/basic.wesl"
     expect(shader.is_file(), "basic.wesl is where the lit modes live")
     if shader.is_file():
         wesl = shader.read_text(encoding="utf-8")
@@ -873,7 +873,7 @@ def selftest() -> int:
                "both placed loops (diffuse and specular) read the lamp's shadow")
         expect("clustered_lights.data" in wesl and "PLACED_SHADOWS_ENABLED_BIT" in wesl,
                "the lamp is found in Bevy's cluster data and read only when it casts")
-    light_rs = Path(__file__).resolve().parent.parent / "plugins/midori-light/src/lib.rs"
+    light_rs = Path(__file__).resolve().parent.parent / "packages/midori-light/src/lib.rs"
     if light_rs.is_file():
         light = light_rs.read_text(encoding="utf-8")
         expect("shadow_maps_enabled: config.shadows," in light and light.count("shadows: config.shadows,") == 2,
@@ -902,7 +902,7 @@ def selftest() -> int:
         # Field order IS the wire layout: the Rust struct lists the hemisphere
         # fields last, so must the WGSL struct — a copy that put them after
         # base_color read 187 at every tilt.
-        rust = (Path(__file__).resolve().parent.parent / "plugins/midori-model/src/basic.rs").read_text(encoding="utf-8")
+        rust = (Path(__file__).resolve().parent.parent / "packages/midori-model/src/basic.rs").read_text(encoding="utf-8")
         names = ("base_color", "mode", "emissive", "specular", "shininess", "hemi_sky", "hemi_ground", "hemi_dir", "headlight", "n_placed", "placed")
         rust_pos = [rust.find(f"pub {name}:") for name in names]
         wgsl_struct = wesl.split("struct BasicUniform {", 1)[1].split("};", 1)[0]
@@ -953,7 +953,7 @@ def selftest() -> int:
                f"the committed dark twin reads {int(dark[64, 64][0])} and the tool says {MEASURED['dark_twin_red']}")
         expect(int((dark.max(2) > 3).sum()) == MEASURED["dark_twin_nonblack"],
                f"the committed dark twin has {int((dark.max(2) > 3).sum())} lit px and the tool says {MEASURED['dark_twin_nonblack']}")
-    model_source = Path(__file__).resolve().parent.parent / "plugins/midori-model/src/lib.rs"
+    model_source = Path(__file__).resolve().parent.parent / "packages/midori-model/src/lib.rs"
     expect(model_source.is_file(), "the model plugin is where the dress bakes the lamps")
     if model_source.is_file():
         text = model_source.read_text(encoding="utf-8")
@@ -963,7 +963,7 @@ def selftest() -> int:
         dark_scene = (POINT_PROBE / "probe-lambert-refused-dark.toml").read_text(encoding="utf-8")
         expect('lights = "scene"' in dark_scene and "lambert = true" in dark_scene,
                "the dark twin really is the lamp alone under a lambert request")
-    light_source = Path(__file__).resolve().parent.parent / "plugins/midori-light/src/lib.rs"
+    light_source = Path(__file__).resolve().parent.parent / "packages/midori-light/src/lib.rs"
     if light_source.is_file():
         lsrc = light_source.read_text(encoding="utf-8")
         expect(lsrc.count("PlacedLight {") == 2, "both mount_point and mount_spot carry the three.js-unit component (a lost edit once left them out)")

@@ -1,7 +1,7 @@
 # 명령줄
 
-바이너리는 `midori`다. 인자는 `crates/midori-cli/src/main.rs`에서 분석하고 나머지 모든
-일은 `crates/midori-cli/src/lib.rs`에서 하며, 그곳은 디스플레이 없이도 테스트할 수 있다.
+바이너리는 `midori`다. 인자는 `packages/midori-cli/src/main.rs`에서 분석하고 나머지 모든
+일은 `packages/midori-cli/src/lib.rs`에서 하며, 그곳은 디스플레이 없이도 테스트할 수 있다.
 열한 개의 서브커맨드는 네 묶음으로 나뉜다.
 
 어떤 명령이 무엇을 필요로 하는지 분명히 적는다. `validate`, `plugins`, `timebase`,

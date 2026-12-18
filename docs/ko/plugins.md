@@ -106,7 +106,7 @@ space = "interface"
 공식 플러그인은 `midori-plugin`과 Bevy, 그리고 계약 자체의 config 타입이 기대는
 크레이트들에 의존한다 — `serde`, `thiserror`, 그리고 물리 엔진을 돌리는 것이 일인 물리
 플러그인의 경우 `rapier3d`. 엔진, CLI, 장면 크레이트, 다른 플러그인에는 의존할 수 없다.
-루트 크레이트의 테스트가 모든 `plugins/*/Cargo.toml`을 TOML 파서로 읽어 그 목록을
+루트 크레이트의 테스트가 모든 `packages/*/Cargo.toml`을 TOML 파서로 읽어 그 목록을
 강제한다: 경계는 관례가 아니라 사실이다.
 
 ## 공식 집합

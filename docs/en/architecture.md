@@ -13,14 +13,14 @@ may know the layers below it and nothing above.
 | `midori-cli` | Argument parsing and exit codes; logic in `src/lib.rs` | Own rendering behaviour |
 | `midori-mcp` | The verbs and the wire adapter | Know about frames or windows |
 | `midori-audio` | The audio master clock and the video pacer | Depend on a device |
-| `plugins/*` | The official kinds | Depend on the engine, the CLI, the scene crate, or each other |
+| `packages/*` | The official kinds | Depend on the engine, the CLI, the scene crate, or each other |
 
 `midori-scene` depends on `serde`, `thiserror` and `toml` and on nothing else.
 That is why the envelope can be parsed and checked anywhere — a build script, a
 content pipeline, a browser — and why "a scene is a configuration document" is a
 property of the crate graph and not an aspiration.
 
-`plugins/*` depend on `midori-plugin` and Bevy, plus the crates the contract's
+`packages/*` depend on `midori-plugin` and Bevy, plus the crates the contract's
 config types are built on. The root crate's tests read every plugin's manifest
 with a TOML parser and fail on anything outside that list, so a plugin that
 reaches for the engine is a red test rather than a review comment.

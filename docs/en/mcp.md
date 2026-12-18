@@ -16,7 +16,7 @@ every rule there is tested without a process.
 pub const PROTOCOL_REVISION: &str = "2026-07-28";
 ```
 
-That line in `crates/midori-mcp/src/lib.rs` is the protocol's single source of
+That line in `packages/midori-mcp/src/lib.rs` is the protocol's single source of
 truth: moving to a newer revision is a change to it and a check of what the
 changelog says moved. The test harnesses under `tools/` and the session specs
 under `scenes/mcp/` carry the same date in their own constants, because they

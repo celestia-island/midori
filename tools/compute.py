@@ -4,7 +4,7 @@
 M2 asks for GPU compute "projected at tiers". The projection lives in two
 places, and this lane guards both halves of it:
 
-- **The binary** (`crates/midori-compute`) asks the GPU a question in three
+- **The binary** (`packages/midori-compute`) asks the GPU a question in three
   tiers — the whole, the halves, the first quarter — and writes what it
   answered next to what the CPU says. This lane runs it here and refuses
   anything but a clean report: every tier answered, every tier agrees.

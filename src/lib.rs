@@ -83,9 +83,9 @@ mod tests {
     /// `#[cfg(test)]` marker, and the CLI is where the official plugins are
     /// assembled, so both are out of scope by definition.
     const KIND_AGNOSTIC_SOURCES: [&str; 3] = [
-        "crates/midori-scene/src",
-        "crates/midori-plugin/src",
-        "crates/midori-engine/src",
+        "packages/midori-scene/src",
+        "packages/midori-plugin/src",
+        "packages/midori-engine/src",
     ];
 
     /// What a plugin may depend on: the contract and Bevy, plus the two
@@ -1050,7 +1050,7 @@ mod tests {
         // Known positive: the real registry file has its production items
         // one after another and its two test-only items at the end.
         let text = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/midori-plugin/src/plugin.rs"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/midori-plugin/src/plugin.rs"),
         )
         .unwrap();
         let items = top_level_items(&text);
@@ -1474,7 +1474,7 @@ mod tests {
         // always readable. Every source file of this repository is both.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
-        for dir in ["src", "crates", "plugins"] {
+        for dir in ["src", "packages"] {
             files.extend(rust_files(&root.join(dir)));
         }
         files.sort();
@@ -1496,11 +1496,13 @@ mod tests {
 
     #[test]
     fn official_plugins_depend_on_the_contract_and_nothing_in_the_engine() {
-        let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&plugins)
+        let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages");
+        // A plugin is a package that carries an akivili manifest — the other
+        // packages (engine, CLI, scene envelope) are not plugins.
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&packages)
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.is_dir())
+            .filter(|path| path.is_dir() && path.join("akivili.plugin.toml").exists())
             .collect();
         found.sort();
         // A new plugin is a decision; the count is what makes one visible here.

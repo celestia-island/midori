@@ -14,7 +14,7 @@
 pub const PROTOCOL_REVISION: &str = "2026-07-28";
 ```
 
-`crates/midori-mcp/src/lib.rs` 里的那一行是协议的唯一真相来源：换到更新的修订就是改这一行，
+`packages/midori-mcp/src/lib.rs` 里的那一行是协议的唯一真相来源：换到更新的修订就是改这一行，
 再加上核对变更日志说挪了什么。`tools/` 下的测试装置和 `scenes/mcp/` 下的会话规格在各自的
 常量里带着同一个日期，因为它们在服务器之外对它说话。
 
