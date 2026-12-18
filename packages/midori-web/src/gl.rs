@@ -298,7 +298,7 @@ pub mod recorder {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::scene;
@@ -359,11 +359,9 @@ mod tests {
         let program = Program::link(&r).unwrap();
         let frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
         draw_frame(&r, &program, &frame, &[]);
-        let vp_line = r
-            .log()
-            .into_iter()
-            .find(|l| l.starts_with("uniformMatrix"))
-            .expect("one matrix is set before any draw");
+        let Some(vp_line) = r.log().into_iter().find(|l| l.starts_with("uniformMatrix")) else {
+            panic!("no matrix was set: the frame drew nothing");
+        };
         let want = crate::math::Mat4(frame.projection)
             .mul(&crate::math::Mat4(frame.view))
             .to_columns();

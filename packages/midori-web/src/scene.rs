@@ -309,6 +309,29 @@ mod tests {
         assert!((crate::math::dot(sun.direction, sun.direction) - 1.0).abs() < 1e-5);
     }
 
+    // `ModelConfig` spells a model's colour `color`; the first cut read `tint` /
+    // `base_color` — keys that config's `deny_unknown_fields` refuses, so no
+    // document could ever write them and every model came out the fallback grey.
+    // The fix landed without a witness (the seam seat put `tint` back and every
+    // test stayed green); this is the witness.
+    #[test]
+    fn a_model_s_color_is_read_from_the_key_the_document_can_write() {
+        let text = concat!(
+            "schema = 1\nid = \"tinted\"\n[window]\nwidth = 64\nheight = 64\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\n",
+            "asset = \"cube.glb\"\ncolor = \"#ff0000\"\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let f = frame(&doc, 0.0, &no_tracks);
+        assert_eq!(f.draws.len(), 1);
+        // #ff0000 is sRGB (1, 0, 0); linear keeps the red channel at 1.
+        assert_eq!(f.draws[0].base_color, [1.0, 0.0, 0.0, 1.0]);
+        // And a model with no `color` is the fallback, not the document's.
+        let plain = text.replace("color = \"#ff0000\"\n", "");
+        let doc = SceneDocument::from_text(&plain).unwrap();
+        let f = frame(&doc, 0.0, &no_tracks);
+        assert_eq!(f.draws[0].base_color, [0.8, 0.8, 0.8, 1.0]);
+    }
     #[test]
     fn a_track_s_position_replaces_the_model_s_translation() {
         let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
