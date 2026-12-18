@@ -103,7 +103,7 @@ crate——`serde`、`thiserror`，以及物理插件用的 `rapier3d`，因为�
 
 ## 官方插件集
 
-八个插件拥有十九种类型。
+八个插件拥有二十种类型。
 
 | 插件 | 类型 | 它解释什么 |
 | --- | --- | --- |
@@ -111,7 +111,7 @@ crate——`serde`、`thiserror`，以及物理插件用的 `rapier3d`，因为�
 | `midori-shape` | `shape.rect` | 一个填充的轴对齐矩形，作为 Bevy sprite。 |
 | `midori-model` | `model.gltf` | 世界空间里的一件 glTF 资产，着色，或按原样绘制。 |
 | `midori-light` | 八种 `light.*` 类型 | 由场景自己放置的灯。 |
-| `midori-anim` | `anim.track`、`anim.fsm` | 单个轴上的关键帧 —— 线性、平滑（three.js 的三次样条）或离散；一条具名状态的时间线。 |
+| `midori-anim` | `anim.track`、`anim.vector`、`anim.fsm` | 单个轴或三轴同时的关键帧 —— 线性、平滑（three.js 的三次样条）或离散；一条具名状态的时间线。 |
 | `midori-sound` | `sound.bus`、`sound.wav` | 一组具名的声音；一段取自某个时刻的 WAV。 |
 | `midori-physics` | `physics.world`、`physics.body` | 重力与步长；一个带质量的形状。 |
 | `midori-particles` | `particles.field` | 一个在帧来晚时变稀的粒子场。 |

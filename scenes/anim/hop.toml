@@ -1,0 +1,47 @@
+# A cube that hops, and the scene that proves the hop is one curve.
+#
+# `sway.toml` and `ease.toml` next door move a cube along ONE axis with an
+# `anim.track`. This one moves it along two at once with an `anim.vector`: the
+# same four seconds, but the path leaves the ground and comes back down,
+# because the three keys are *not* points on one line — the middle one is up in
+# the air. A line through three collinear keys stays a line however the curve
+# is read; a hop needs a key that is not on it.
+#
+# The point of the kind is not that three axes move together — two scalar
+# tracks do that too — but that they carry **one weight**: the axes in one
+# vector always take the same share of the mix. Split them into scalars and
+# each can be weighted on its own, which is a pose nobody asked for.
+schema = 1
+id = "hop"
+
+[window]
+title = "midori — hop"
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.2, 5.4]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "glider"
+kind = "model.gltf"
+[nodes.transform]
+x = -1.5
+y = -1.0
+[nodes.config]
+asset = "cube.glb"
+color = "#f0b429"
+
+[[nodes]]
+id = "hopping"
+kind = "anim.vector"
+[nodes.config]
+target = "glider"
+property = "position"
+keys = [[0.0, [-1.5, -1.0, 0.0]], [2.0, [0.0, 1.5, 0.0]], [4.0, [1.5, -1.0, 0.0]]]
+interpolation = "smooth"
+mode = "once"

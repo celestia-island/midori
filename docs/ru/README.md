@@ -78,8 +78,8 @@ justify = "center"
 | Среда исполнения | `midori-engine` (связывание с Bevy), `midori-cli` (бинарник `midori`), `midori-audio` (аудиочасы), `midori-mcp` (протокол уровня объектов) |
 | Официальные плагины | `midori-ui`, `midori-shape`, `midori-model`, `midori-light`, `midori-anim`, `midori-sound`, `midori-physics`, `midori-particles` |
 
-Восемь плагинов интерпретируют девятнадцать видов узлов: `ui.node`, `ui.text`,
-`shape.rect`, `model.gltf`, восемь видов `light.*`, `anim.track`, `anim.fsm`,
+Восемь плагинов интерпретируют двадцать видов узлов: `ui.node`, `ui.text`,
+`shape.rect`, `model.gltf`, восемь видов `light.*`, `anim.track`, `anim.vector`, `anim.fsm`,
 `sound.wav`, `sound.bus`, `physics.world`, `physics.body` и `particles.field`.
 
 ## Быстрый старт

@@ -76,7 +76,7 @@
 use std::collections::BTreeMap;
 
 use bevy::app::App;
-use bevy::ecs::prelude::{Commands, Component, Entity, Query, Res, Without};
+use bevy::ecs::prelude::{Commands, Component, Entity, ParamSet, Query, Res, Without};
 use bevy::transform::prelude::Transform;
 use midori_plugin::{
     MaterialWish, MountCtx, MountError, PluginManifest, RefreshCtx, Refreshed, SceneNode,
@@ -749,6 +749,174 @@ pub struct Track {
     pub state: Option<String>,
 }
 
+/// The configuration of an `anim.vector`: three axes on one clock.
+///
+/// three.js calls this a `VectorKeyframeTrack` — one time list and a value list
+/// three wide. The document shape here is a keyframe whose value is the triple,
+/// because a scene is a document read by people:
+///
+/// ```toml
+/// [[nodes]]
+/// id = "sweep"
+/// kind = "anim.vector"
+/// [nodes.config]
+/// target = "probe"
+/// property = "position"
+/// interpolation = "smooth"
+/// keys = [[0.0, [-1.5, 0.0, 0.0]], [2.0, [1.5, 1.0, 0.0]]]
+/// ```
+///
+/// # Why this is a separate kind and not a wider `anim.track`
+///
+/// A vector track writes **all three axes in one weight**. Two `anim.track`s on
+/// x and y are two independent weights: split the axes into scalars and each can
+/// be weighted on its own, which is a pose nobody asked for. One track holds
+/// them together. (`blend` normalises, so a lone vector at weight 0.5 reads its
+/// keys' full value — the weight is a share of the mix, not a scale on the
+/// pose; what the type guarantees is that the three axes take the same share.)
+/// three.js's own reason for the type is the same: one track, one interpolant,
+/// three samples per key.
+///
+/// A scalar `anim.track` and a vector `anim.vector` on the same node and
+/// property are refused at mount, because there is no reading of "the x axis
+/// says 1 and the vector says 2" that is not a coin toss.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorConfig {
+    /// The node whose transform moves.
+    pub target: String,
+    /// Which part of its transform moves.
+    #[serde(default)]
+    pub property: Property,
+    /// Which clock the keyframe times use.
+    #[serde(default)]
+    pub clock: TrackClock,
+    /// How the curve reads between two of those keys.
+    #[serde(default)]
+    pub interpolation: Interpolation,
+    /// The keyframes, as `[seconds, [x, y, z]]` triples, in time order.
+    pub keys: Vec<(f64, [f64; 3])>,
+    /// What happens after the last key.
+    #[serde(default)]
+    pub mode: Mode,
+    /// How much this track counts when another moves the same node.
+    #[serde(default = "unity")]
+    pub weight: f64,
+    /// The state of a machine this track only plays in.
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+impl VectorConfig {
+    /// Checks what the document can be wrong about, without looking at the
+    /// world: keyframes, order, and a target that is not the track itself.
+    pub fn check(&self, node: &SceneNode) -> Result<(), MountError> {
+        if self.keys.is_empty() {
+            return Err(MountError::config(
+                node,
+                "`keys` needs at least one keyframe",
+            ));
+        }
+        if self.keys.len() > 4_096 {
+            return Err(MountError::config(
+                node,
+                format!(
+                    "`keys` holds {} keyframes; a track carries at most 4096",
+                    self.keys.len()
+                ),
+            ));
+        }
+        let mut previous = f64::NEG_INFINITY;
+        for (when, value) in &self.keys {
+            if !when.is_finite() || value.iter().any(|part| !part.is_finite()) {
+                return Err(MountError::config(
+                    node,
+                    "every keyframe has to be a finite time and three finite numbers, `[seconds, [x, y, z]]`",
+                ));
+            }
+            if *when < previous {
+                return Err(MountError::config(
+                    node,
+                    format!("`keys` are out of order: {when} s comes after {previous} s"),
+                ));
+            }
+            previous = *when;
+        }
+        if self.target.trim().is_empty() {
+            return Err(MountError::config(
+                node,
+                "`target` names the node whose transform moves",
+            ));
+        }
+        if !self.weight.is_finite() || self.weight < 0.0 {
+            return Err(MountError::config(
+                node,
+                format!("`weight` is {0}, and a weight is zero or more", self.weight),
+            ));
+        }
+        if let Some(state) = &self.state
+            && state.trim().is_empty()
+        {
+            return Err(MountError::config(
+                node,
+                "`state` names a state of the machine, and a state has a name",
+            ));
+        }
+        if self.target == node.id {
+            return Err(MountError::config(
+                node,
+                "a track cannot move itself: `target` names the node whose transform moves, not the track",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What a mounted vector track knows: which entity it moves, which property, and
+/// its three-wide keys.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct VectorTrack {
+    /// The node whose transform moves, named by the document.
+    pub target: String,
+    /// Which part of its transform moves.
+    pub property: Property,
+    /// Which clock its keyframe times use.
+    pub clock: TrackClock,
+    /// How the curve reads between two keys.
+    pub interpolation: Interpolation,
+    /// The keyframes.
+    pub keys: Vec<(f64, [f64; 3])>,
+    /// What happens after the last one.
+    pub mode: Mode,
+    /// How much this track counts when another moves the same node.
+    pub weight: f64,
+    /// The state it only plays in, when it has one.
+    pub state: Option<String>,
+}
+
+impl VectorTrack {
+    /// The triple this track holds at `t`.
+    ///
+    /// Each axis is read through the same curve a scalar `anim.track` uses —
+    /// literally the same function, so the first-round ending rule, the seam,
+    /// the step function and the NaN behaviour are the ones already pinned by
+    /// the scalar tests rather than a second implementation that would have to
+    /// be kept in step. three.js does the same thing one level down: a
+    /// `VectorKeyframeTrack` runs one `CubicInterpolant` with a sample size of
+    /// three, which is exactly three scalar curves sharing one time list.
+    pub fn value_at(&self, t: f64) -> [f64; 3] {
+        let axis = |index: usize| {
+            let scalar: Vec<[f64; 2]> = self
+                .keys
+                .iter()
+                .map(|(when, value)| [*when, value[index]])
+                .collect();
+            at_time_with(&scalar, self.mode, self.interpolation, t)
+        };
+        [axis(0), axis(1), axis(2)]
+    }
+}
+
 /// The plugin: `anim.track`.
 pub struct AnimPlugin {
     manifest: PluginManifest,
@@ -844,11 +1012,99 @@ impl ScenePlugin for AnimPlugin {
                         ),
                     ));
                 }
+                // The same collision seen from the other side: a vector already
+                // mounted on this node and property makes this scalar a second
+                // answer, and document order does not pick between them.
+                let clashing = ctx.world_scope(|world| {
+                    world.query::<&VectorTrack>().iter(world).any(|track| {
+                        track.target == config.target && track.property == config.property
+                    })
+                });
+                if clashing {
+                    return Err(MountError::config(
+                        node,
+                        format!(
+                            "`{}` already has an `anim.vector` on {:?}: a scalar axis and a vector cannot share one property — they would each be a second answer for it",
+                            config.target, config.property,
+                        ),
+                    ));
+                }
                 ctx.insert(Track {
                     target: config.target,
                     property: config.property,
                     clock: config.clock,
                     axis: config.axis,
+                    interpolation: config.interpolation,
+                    keys: config.keys,
+                    mode: config.mode,
+                    weight: config.weight,
+                    state: config.state,
+                });
+                Ok(())
+            }
+            "anim.vector" => {
+                let config = parse_config::<VectorConfig>(node)?;
+                config.check(node)?;
+                // A vector track and a scalar track may never share a node and a
+                // property: there is no reading of "the x axis says 1 and the
+                // vector says 2" that is not a coin toss, and document order is
+                // not a tie-breaker. That has to be checked in BOTH directions —
+                // this arm sees a scalar mounted above it, and the scalar arm
+                // below sees this vector — because the dispatcher mounts nodes
+                // one at a time and whichever arrives second is the only one
+                // that can see the first. Checked here for the earlier scalar;
+                // the scalar arm checks for an earlier vector.
+                let clashing = ctx.world_scope(|world| {
+                    world.query::<&Track>().iter(world).any(|track| {
+                        track.target == config.target && track.property == config.property
+                    })
+                });
+                if clashing {
+                    return Err(MountError::config(
+                        node,
+                        format!(
+                            "`{}` already has an `anim.track` on {:?}: a scalar axis and a vector cannot share one property — they would each be a second answer for it",
+                            config.target, config.property,
+                        ),
+                    ));
+                }
+                // The machine and the target have to be there already, for the
+                // same reasons the scalar track enforces them.
+                if let Some(name) = &config.state {
+                    let known = ctx.world_scope(|world| {
+                        world
+                            .query::<&Machine>()
+                            .iter(world)
+                            .any(|machine| machine.keys.iter().any(|(state, _)| state == name))
+                    });
+                    if !known {
+                        return Err(MountError::config(
+                            node,
+                            format!(
+                                "`state` names `{name}`, which no machine in the scene has yet: write the `anim.fsm` above the tracks that use it"
+                            ),
+                        ));
+                    }
+                }
+                let found = ctx.world_scope(|world| {
+                    world
+                        .query::<&SceneNodeRef>()
+                        .iter(world)
+                        .any(|reference| reference.id == config.target)
+                });
+                if !found {
+                    return Err(MountError::config(
+                        node,
+                        format!(
+                            "`target` names `{}`, which is not mounted yet: write the track after the node it moves",
+                            config.target
+                        ),
+                    ));
+                }
+                ctx.insert(VectorTrack {
+                    target: config.target,
+                    property: config.property,
+                    clock: config.clock,
                     interpolation: config.interpolation,
                     keys: config.keys,
                     mode: config.mode,
@@ -881,6 +1137,12 @@ impl ScenePlugin for AnimPlugin {
                 let _ = ctx;
                 Ok(Refreshed::NeedsMount)
             }
+            "anim.vector" => {
+                let config = parse_config::<VectorConfig>(now)?;
+                config.check(now)?;
+                let _ = ctx;
+                Ok(Refreshed::NeedsMount)
+            }
             "anim.fsm" => {
                 let config = parse_config::<MachineConfig>(now)?;
                 config.check(now)?;
@@ -907,13 +1169,18 @@ impl ScenePlugin for AnimPlugin {
 fn move_along_the_clock(
     clock: Res<SceneClock>,
     frames: Res<SceneFrame>,
-    tracks: Query<&Track>,
+    // The two track kinds share one accumulator, so they are one parameter:
+    // ParamSet keeps clippy's argument count honest without a second system
+    // whose writes would race this one's.
+    mut curves: ParamSet<(Query<&Track>, Query<&VectorTrack>)>,
     machines: Query<&Machine>,
     nodes: Query<(&SceneNodeRef, Entity)>,
-    mut transforms: Query<&mut Transform, Without<Track>>,
+    // Both track kinds own no transform: a node that carries either must not be
+    // written by another track that happens to name it as its target.
+    mut transforms: Query<&mut Transform, (Without<Track>, Without<VectorTrack>)>,
     mut commands: Commands,
 ) {
-    if tracks.is_empty() {
+    if curves.p0().is_empty() && curves.p1().is_empty() {
         return;
     }
     // One machine per scene: a second one would make "which state are we in" a
@@ -939,7 +1206,7 @@ fn move_along_the_clock(
     let mut wanted: BTreeMap<(Entity, Property), AxisContributions> = BTreeMap::new();
     // Material wishes, gathered the same way and written after the loop.
     let mut material_wishes: Vec<(Entity, MaterialWish)> = Vec::new();
-    for track in tracks.iter() {
+    for track in curves.p0().iter() {
         let Some(&target) = by_id.get(track.target.as_str()) else {
             // A target that unmounted (an edit removed it) leaves its track
             // with nothing to move; the write gate refuses such an edit, so
@@ -967,6 +1234,32 @@ fn move_along_the_clock(
             Axis::Y => slot[1].push((value, weight)),
             Axis::Z => slot[2].push((value, weight)),
         }
+    }
+    // A vector track writes all three axes from one reading, so it contributes
+    // one weight to each of them — the same weight, which is the whole point of
+    // the type. (`blend` normalises, so the weight is a share of the mix rather
+    // than a scale: the axes move together, and that is what one track buys.)
+    for track in curves.p1().iter() {
+        let Some(&target) = by_id.get(track.target.as_str()) else {
+            continue;
+        };
+        let by_state = match &track.state {
+            None => 1.0,
+            Some(name) => f64::from(states.get(name).copied().unwrap_or(0.0)),
+        };
+        let weight = track.weight * by_state;
+        if weight <= 0.0 {
+            continue;
+        }
+        let at = match track.clock {
+            TrackClock::Scene => clock.seconds,
+            TrackClock::Frame => frames.number,
+        };
+        let [x, y, z] = track.value_at(at);
+        let slot = wanted.entry((target, track.property)).or_default();
+        slot[0].push((x, weight));
+        slot[1].push((y, weight));
+        slot[2].push((z, weight));
     }
     // Material wishes go to a separate component per node; the transform
     // loop below must not see them.
@@ -1899,6 +2192,57 @@ mod tests {
     }
 
     #[test]
+    fn a_scalar_document_with_too_many_keys_is_refused() {
+        // The same memory guard on the scalar kind: deleting it accepts a
+        // document that would allocate whatever it asked for. Measured: that
+        // guard had no test on either kind before this PR's vector lane found
+        // the vector half; the scalar half followed it.
+        let mut config = String::from("target = \"cube\"\nkeys = [");
+        for index in 0..4_097 {
+            if index > 0 {
+                config.push_str(", ");
+            }
+            config.push_str(&format!("[{index}.0, 0.0]"));
+        }
+        config.push(']');
+        let parsed = scene(&format!(
+            concat!(
+                "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n",
+                "[[nodes]]\nid = \"track\"\nkind = \"anim.track\"\n[nodes.config]\n{}\n",
+            ),
+            config
+        ));
+        let (_, mount) = mounted(&parsed);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(message.contains("at most 4096"), "{message}");
+    }
+    #[test]
+    fn the_scalar_wires_are_read_from_the_document_not_from_the_defaults() {
+        // The same three wires the vector arm pins, for the scalar kind: a
+        // mount that stopped forwarding `mode`, `weight` or `state` left every
+        // test green (measured by the mutation lane on the vector side, and
+        // the scalar arm had the same shape from before this PR).
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"cube\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"gait\"\nkind = \"anim.fsm\"\n[nodes.config]\n",
+            "keys = [[\"walk\", 0.0], [\"run\", 2.0]]\nfade = 1.0\n\n",
+            "[[nodes]]\nid = \"sway\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"cube\"\naxis = \"x\"\nmode = \"ping-pong\"\n",
+            "weight = 0.25\nstate = \"walk\"\nkeys = [[0.0, 0.0], [1.0, 1.0]]\n",
+        ));
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        let track = world.get::<Track>(mount.nodes["sway"]).unwrap();
+        assert_eq!(
+            track.mode,
+            Mode::PingPong,
+            "mode is the document's, not the default"
+        );
+        assert_eq!(track.weight, 0.25, "weight is the document's, not 1.0");
+        assert_eq!(track.state.as_deref(), Some("walk"));
+    }
+    #[test]
     fn the_document_selects_the_interpolation_and_the_tick_reads_it() {
         // Two wires carry the field and neither is visible from `at_time_with`:
         // the document's value has to reach the `Track` component at mount, and
@@ -2202,6 +2546,591 @@ mod tests {
         }
     }
 
+    /// The keys every vector test below uses: three keys, three components.
+    ///
+    /// three.js's `VectorKeyframeTrack` takes flat values, so the reference
+    /// script's `[0, 10, 20,  5, 0, -5,  1, 2, 3]` is these three triples —
+    /// key 0 is `[0, 10, 20]`, key 1 is `[5, 0, -5]`, key 2 is `[1, 2, 3]`.
+    fn vector_keys() -> Vec<(f64, [f64; 3])> {
+        vec![
+            (0.0, [0.0, 10.0, 20.0]),
+            (1.0, [5.0, 0.0, -5.0]),
+            (3.0, [1.0, 2.0, 3.0]),
+        ]
+    }
+
+    fn vector_track(interpolation: Interpolation, mode: Mode) -> VectorTrack {
+        VectorTrack {
+            target: "probe".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            interpolation,
+            keys: vector_keys(),
+            mode,
+            weight: 1.0,
+            state: None,
+        }
+    }
+
+    /// Every axis of a reading, against the library's own three-wide buffer.
+    fn assert_vector(got: [f64; 3], want: [f64; 3], t: f64, what: &str) {
+        for (axis, (got, want)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "{what} at {t} s axis {axis}: midori {got}, three.js {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vector_track_reads_three_axes_off_one_clock() {
+        // three@0.185.1's `VectorKeyframeTrack` over those keys, read through
+        // `createInterpolant` with a three-wide buffer.
+        let track = vector_track(Interpolation::Linear, Mode::Once);
+        for (t, want) in [
+            (0.5, [2.5, 5.0, 7.5]),
+            (1.5, [4.0, 0.5, -3.0]),
+            (2.5, [2.0, 1.5, 1.0]),
+        ] {
+            assert_vector(track.value_at(t), want, t, "linear");
+        }
+        // The ends are the keys themselves, as `once` says.
+        assert_vector(track.value_at(-1.0), [0.0, 10.0, 20.0], -1.0, "before");
+        assert_vector(track.value_at(9.0), [1.0, 2.0, 3.0], 9.0, "after");
+    }
+
+    #[test]
+    fn a_smooth_vector_track_is_three_curves_sharing_one_ending_pair() {
+        // Each axis is a cubic through that axis's own values, and all three
+        // share the ending pair the mode and round pick — a one-shot's
+        // `{ZeroSlope, ZeroSlope}`. Values from three@0.185.1's
+        // `VectorKeyframeTrack` with `InterpolateSmooth` and that pair.
+        let track = vector_track(Interpolation::Smooth, Mode::Once);
+        for (t, want) in [
+            (0.25, [0.710_937_5, 8.648_437_5, 16.585_937_5]),
+            (0.5, [2.312_5, 5.562_5, 8.812_5]),
+            (1.5, [4.890_625, -1.0, -6.890_625]),
+            (2.5, [2.046_875, 1.125, 0.203_125]),
+        ] {
+            assert_vector(track.value_at(t), want, t, "smooth/once");
+        }
+    }
+
+    #[test]
+    fn a_looping_vector_track_obeys_the_first_round_rule_too() {
+        // The per-axis decision is the same one `at_time_with` makes, so the
+        // first round of a repeat starts flat here as well. Values from the
+        // library with `{ZeroSlope, WrapAround}` (first round).
+        let track = vector_track(Interpolation::Smooth, Mode::Loop);
+        for (t, want) in [
+            (0.25, [0.710_937_5, 8.648_437_5, 16.585_937_5]),
+            (0.5, [2.312_5, 5.562_5, 8.812_5]),
+            (2.5, [1.484_375, 1.406_25, 1.328_125]),
+        ] {
+            assert_vector(track.value_at(t), want, t, "smooth/loop first round");
+        }
+    }
+
+    #[test]
+    fn a_discrete_vector_track_holds_all_three_axes_of_one_key() {
+        // A step function steps all three axes at once: three scalars read
+        // separately would step at the same instants, but the point of the
+        // type is that one key is read and its triple handed over.
+        let track = vector_track(Interpolation::Discrete, Mode::Once);
+        for (t, want) in [
+            (0.5, [0.0, 10.0, 20.0]),
+            (1.5, [5.0, 0.0, -5.0]),
+            (3.0, [1.0, 2.0, 3.0]),
+        ] {
+            assert_vector(track.value_at(t), want, t, "discrete");
+        }
+    }
+
+    #[test]
+    fn a_vector_track_writes_all_three_axes_from_one_reading() {
+        // The reason the type exists: one weight for the whole triple. Two
+        // scalar tracks would carry two independent weights, and the axes of a
+        // pose would then take different shares of the mix.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let cube = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(9.0, 9.0, 9.0),
+                SceneNodeRef {
+                    id: "probe".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        // The vector at weight 0.5 beside the scalar at weight 1. `blend`
+        // normalises, so what half a weight buys is a share of the mean — the
+        // axis the vector owns is pulled towards the scalar's value by the
+        // scalar's larger share, not halved.
+        let mut track = vector_track(Interpolation::Linear, Mode::Once);
+        track.weight = 0.5;
+        // A scalar track on the same node at full weight: the two are a
+        // weighted mean per axis, so y is the mean of the vector's 5 at half
+        // weight and the scalar's 20 at full weight.
+        app.world_mut().spawn(track);
+        app.world_mut().spawn(Track {
+            target: "probe".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::Y,
+            interpolation: Interpolation::Linear,
+            keys: vec![[0.0, 20.0], [1.0, 20.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let transform = app.world().get::<Transform>(cube).unwrap();
+        // x and z: the vector alone — a lone contributor's share is everything,
+        // whatever its weight says.
+        assert!(
+            (transform.translation.x - 2.5).abs() < 1e-5,
+            "x is {}",
+            transform.translation.x
+        );
+        let want = (5.0 * 0.5 + 20.0) / 1.5;
+        assert!(
+            (transform.translation.y - want).abs() < 1e-5,
+            "y is {} where the weights say {want}",
+            transform.translation.y
+        );
+        assert!(
+            (transform.translation.z - 7.5).abs() < 1e-5,
+            "z is {}",
+            transform.translation.z
+        );
+    }
+
+    #[test]
+    fn a_document_spells_a_vector_track_and_it_mounts() {
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"sweep\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\ninterpolation = \"smooth\"\n",
+            "keys = [[0.0, [-1.5, 0.0, 0.0]], [2.0, [1.5, 1.0, 0.0]]]\n",
+        ));
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        let track = world.get::<VectorTrack>(mount.nodes["sweep"]).unwrap();
+        assert_eq!(track.target, "probe");
+        assert_eq!(track.property, Property::Position);
+        assert_eq!(track.interpolation, Interpolation::Smooth);
+        assert_eq!(track.keys[0], (0.0, [-1.5, 0.0, 0.0]));
+        assert_eq!(track.keys[1], (2.0, [1.5, 1.0, 0.0]));
+        assert_eq!(track.mode, Mode::Once);
+        assert_eq!(track.weight, 1.0);
+    }
+
+    #[test]
+    fn a_vector_document_with_too_many_keys_is_refused() {
+        // The cap is a memory guard (4096 keys per track): deleting it accepts
+        // a document that would allocate whatever it asked for. This pins the
+        // vector kind's copy of the guard; the scalar kind's is the test above.
+        let mut config = String::from("target = \"probe\"\nkeys = [");
+        for index in 0..4_097 {
+            if index > 0 {
+                config.push_str(", ");
+            }
+            config.push_str(&format!("[{index}.0, [0.0, 0.0, 0.0]]"));
+        }
+        config.push(']');
+        let parsed = scene(&format!(
+            concat!(
+                "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+                "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n{}\n",
+            ),
+            config
+        ));
+        let (_, mount) = mounted(&parsed);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(message.contains("at most 4096"), "{message}");
+    }
+
+    #[test]
+    fn a_vector_before_a_scalar_on_different_properties_does_not_clash() {
+        // The other arm's negative half. The scalar arm is the one that runs
+        // when a vector is already mounted, and its `property` condition is
+        // what lets a vector on scale sit beside a scalar on position — the
+        // mutation lane showed that condition had no test on that side:
+        // deleting it left every assertion green while this document became
+        // an illegal one.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"growth\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n\n",
+            "[[nodes]]\nid = \"movement\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"position\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert!(
+            mount.is_clean(),
+            "a vector on scale beside a scalar on position is legal: {:?}",
+            mount.issues
+        );
+    }
+    #[test]
+    fn the_vector_wires_are_read_from_the_document_not_from_the_defaults() {
+        // Every field falls back to its default in serde, so a mount that
+        // stopped forwarding one would still compile and still mount — the
+        // lane measured exactly that: dropping `mode`, `weight` or `state`
+        // left every test green because the only document this suite parsed
+        // spelled none of them. This document spells all three at non-default
+        // values.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"gait\"\nkind = \"anim.fsm\"\n[nodes.config]\n",
+            "keys = [[\"walk\", 0.0], [\"run\", 2.0]]\nfade = 1.0\n\n",
+            "[[nodes]]\nid = \"sweep\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nclock = \"frame\"\n",
+            "interpolation = \"discrete\"\nmode = \"ping-pong\"\nweight = 0.25\n",
+            "state = \"walk\"\nkeys = [[0.0, [1.0, 2.0, 3.0]], [2.0, [4.0, 5.0, 6.0]]]\n",
+        ));
+        let (world, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+        let track = world.get::<VectorTrack>(mount.nodes["sweep"]).unwrap();
+        assert_eq!(track.property, Property::Scale);
+        assert_eq!(track.clock, TrackClock::Frame);
+        assert_eq!(track.interpolation, Interpolation::Discrete);
+        assert_eq!(
+            track.mode,
+            Mode::PingPong,
+            "mode is the document's, not the default"
+        );
+        assert_eq!(track.weight, 0.25, "weight is the document's, not 1.0");
+        assert_eq!(track.state.as_deref(), Some("walk"));
+    }
+
+    #[test]
+    fn a_vector_written_above_its_target_is_refused_like_a_scalar_one() {
+        // The shape `a_track_written_above_its_target_is_refused_and_says_why`
+        // pins for the scalar kind, for the vector kind: mounting order is a
+        // document fact, and a track that silently never moves anything has to
+        // say so instead.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n",
+            "[[nodes]]\nid = \"sweep\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n\n",
+            "[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("write the track after the node it moves"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn two_vector_tracks_on_two_properties_of_one_node_both_apply() {
+        // The collision refusal is about ONE property, not about the node: a
+        // vector moving position and another moving scale are not two answers
+        // for the same question.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"move\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"position\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n\n",
+            "[[nodes]]\nid = \"grow\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert!(mount.is_clean(), "{:?}", mount.issues);
+    }
+
+    #[test]
+    fn two_vector_tracks_on_one_property_are_a_weighted_mean_not_a_second_answer() {
+        // Two vectors on one property are NOT refused: unlike a scalar beside
+        // a vector, two vectors answer the same question in the same shape and
+        // blend by weight like any two tracks. The tick test below checks the
+        // mean is built from all three axes of each.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let cube = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(9.0, 9.0, 9.0),
+                SceneNodeRef {
+                    id: "probe".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        // One reads (2.5, 5.0, 7.5) at 0.5 s, the other (0, 0, 0), at weights
+        // 1 and 3: the mean is a quarter of the first.
+        let mut first = vector_track(Interpolation::Linear, Mode::Once);
+        first.weight = 1.0;
+        let mut second = vector_track(Interpolation::Linear, Mode::Once);
+        second.weight = 3.0;
+        second.keys = vec![
+            (0.0, [0.0, 0.0, 0.0]),
+            (1.0, [0.0, 0.0, 0.0]),
+            (3.0, [0.0, 0.0, 0.0]),
+        ];
+        app.world_mut().spawn(first);
+        app.world_mut().spawn(second);
+        app.update();
+        let transform = app.world().get::<Transform>(cube).unwrap();
+        for (axis, got, want) in [
+            ("x", transform.translation.x, 2.5 / 4.0),
+            ("y", transform.translation.y, 5.0 / 4.0),
+            ("z", transform.translation.z, 7.5 / 4.0),
+        ] {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "{axis} is {got}: two vectors at weights 1 and 3 mean a quarter of the first"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vector_naming_a_state_plays_only_in_it() {
+        // The state wire, end to end: a machine with two states, a vector held
+        // in `walk` and a second one in `run` — at 0 s the first is at full
+        // strength, at 3 s the second is, and half way through the fade both
+        // are half.
+        let make = |at: f64| {
+            let mut app = bevy::app::App::new();
+            app.insert_resource(SceneClock::at(at))
+                .insert_resource(SceneFrame::at(0.0))
+                .add_systems(bevy::app::Update, move_along_the_clock);
+            let cube = app
+                .world_mut()
+                .spawn((
+                    Transform::from_xyz(9.0, 9.0, 9.0),
+                    SceneNodeRef {
+                        id: "probe".into(),
+                        kind: "block.thing".into(),
+                        plugin: "blocks".into(),
+                    },
+                ))
+                .id();
+            app.world_mut().spawn(Machine {
+                keys: vec![("walk".into(), 0.0), ("run".into(), 2.0)],
+                fade: 1.0,
+            });
+            let mut walk = vector_track(Interpolation::Linear, Mode::Once);
+            walk.keys = vec![(0.0, [1.0, 0.0, 0.0]), (1.0, [1.0, 0.0, 0.0])];
+            walk.state = Some("walk".into());
+            let mut run = vector_track(Interpolation::Linear, Mode::Once);
+            run.keys = vec![(0.0, [0.0, 4.0, 0.0]), (1.0, [0.0, 4.0, 0.0])];
+            run.state = Some("run".into());
+            app.world_mut().spawn(walk);
+            app.world_mut().spawn(run);
+            app.update();
+            let t = app.world().get::<Transform>(cube).unwrap();
+            (t.translation.x, t.translation.y)
+        };
+        let (x, y) = make(0.0);
+        assert!(
+            (x - 1.0).abs() < 1e-5 && y.abs() < 1e-5,
+            "at 0 s walking: {x}, {y}"
+        );
+        let (x, y) = make(3.0);
+        assert!(
+            x.abs() < 1e-5 && (y - 4.0).abs() < 1e-5,
+            "at 3 s running: {x}, {y}"
+        );
+        // Mid-fade the two states are at half each: the walk track says x=1
+        // and the run track says y=4, and each is read at half a share — so
+        // the mean is half of each, which is what a cross-fade is.
+        let (x, y) = make(2.5);
+        assert!((x - 0.5).abs() < 1e-5, "x half way into the fade: {x}");
+        assert!((y - 2.0).abs() < 1e-5, "y half way into the fade: {y}");
+    }
+    #[test]
+    fn a_track_naming_another_track_as_its_target_writes_nothing() {
+        // Track nodes carry a Transform like every mounted world node, so a
+        // track whose target is another track's id would write to it — a
+        // track quietly moving a track's own transform is a bug nobody would
+        // find by reading the scene. Both kinds are excluded from the
+        // transform query; the mutation lane showed that exclusion had no
+        // test, so reverting it left every assertion green.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        // The victim: a vector track entity, given a transform to see whether
+        // anything writes it.
+        let victim = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(7.0, 7.0, 7.0),
+                SceneNodeRef {
+                    id: "hopping".into(),
+                    kind: "anim.vector".into(),
+                    plugin: "midori-anim".into(),
+                },
+                vector_track(Interpolation::Linear, Mode::Once),
+            ))
+            .id();
+        // A scalar track that names it.
+        app.world_mut().spawn(Track {
+            target: "hopping".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::X,
+            interpolation: Interpolation::Linear,
+            keys: vec![[0.0, 0.0], [1.0, 100.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let transform = app.world().get::<Transform>(victim).unwrap();
+        assert_eq!(
+            transform.translation.x, 7.0,
+            "a track entity has to keep the transform the dispatcher set"
+        );
+    }
+    #[test]
+    fn a_scalar_and_a_vector_on_different_properties_do_not_clash() {
+        // The refusal is about ONE property, not about the node: a scalar
+        // moving position and a vector moving scale are two answers to two
+        // different questions. This is the vector arm's half (a vector mounted
+        // after the scalar); the scalar arm's half — which runs when the
+        // vector comes first — is `a_vector_before_a_scalar_on_different_
+        // properties_does_not_clash` above. Both are needed: a check that lost
+        // its property condition in one arm passed every test until each arm
+        // had its own negative case.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"movement\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"position\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"growth\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert!(
+            mount.is_clean(),
+            "different properties may both animate: {:?}",
+            mount.issues
+        );
+        // The mirror: same property IS the collision, whichever kind comes
+        // second. Both directions are covered by the two tests around this
+        // one; what this adds is the negative half that makes a dropped
+        // property condition fail.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"movement\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"growth\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nproperty = \"scale\"\nkeys = [[0.0, [1.0, 1.0, 1.0]]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(
+            mount.issues.len(),
+            1,
+            "same property is the collision: {:?}",
+            mount.issues
+        );
+    }
+    #[test]
+    fn a_vector_track_beside_a_scalar_one_on_the_same_property_is_refused() {
+        // Two answers for one property is not an answer: refused by name
+        // rather than resolved by document order.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"scalar\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(message.contains("already has an `anim.track`"), "{message}");
+    }
+
+    #[test]
+    fn a_scalar_track_below_a_vector_one_is_refused_too() {
+        // The collision has two orders and the dispatcher mounts one node at a
+        // time, so whichever arrives second is the only one that can see the
+        // first. A check written on one side alone lets the other order
+        // through — measured on the first cut of this kind: `validate` said 0
+        // issue(s) for the vector-first order and the tick blended the two
+        // into a pose neither asked for.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n\n",
+            "[[nodes]]\nid = \"scalar\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(
+            message.contains("already has an `anim.vector`"),
+            "{message}"
+        );
+        // And the other order still refuses, so the pair is symmetric.
+        let text = scene(concat!(
+            "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+            "[[nodes]]\nid = \"scalar\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"probe\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"probe\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]\n",
+        ));
+        let (_, mount) = mounted(&text);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(message.contains("already has an `anim.track`"), "{message}");
+    }
+    #[test]
+    fn what_a_vector_document_can_be_wrong_about_is_refused_by_name() {
+        for (config, expected) in [
+            ("target = \"probe\"\nkeys = []", "at least one keyframe"),
+            (
+                "target = \"probe\"\nkeys = [[1.0, [0.0, 0.0, 0.0]], [0.0, [1.0, 1.0, 1.0]]]",
+                "out of order",
+            ),
+            (
+                "target = \"probe\"\nkeys = [[0.0, [0.0, nan, 0.0]]]",
+                "three finite numbers",
+            ),
+            (
+                "target = \"\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]",
+                "whose transform moves",
+            ),
+            (
+                "target = \"vector\"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]",
+                "cannot move itself",
+            ),
+            (
+                "target = \"probe\"\nstate = \"  \"\nkeys = [[0.0, [0.0, 0.0, 0.0]]]",
+                "a state has a name",
+            ),
+            ("keys = [[0.0, [0.0, 0.0, 0.0]]]", "missing field `target`"),
+            (
+                "target = \"probe\"\nweight = -1.0\nkeys = [[0.0, [0.0, 0.0, 0.0]]]",
+                "a weight is zero or more",
+            ),
+        ] {
+            let parsed = scene(&format!(
+                concat!(
+                    "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+                    "[[nodes]]\nid = \"vector\"\nkind = \"anim.vector\"\n[nodes.config]\n{}\n",
+                ),
+                config
+            ));
+            let (_, mount) = mounted(&parsed);
+            assert_eq!(mount.issues.len(), 1, "{config}: {:?}", mount.issues);
+            let message = mount.issues[0].to_string();
+            assert!(message.contains(expected), "{config}: {message}");
+        }
+    }
     #[test]
     fn two_tracks_on_two_axes_of_one_node_both_apply() {
         let text = scene(
@@ -2309,8 +3238,9 @@ mod tests {
             .iter()
             .map(|k| k.kind.as_str())
             .collect();
-        assert_eq!(kinds, ["anim.track", "anim.fsm"]);
+        assert_eq!(kinds, ["anim.track", "anim.vector", "anim.fsm"]);
         assert!(plugin.owns("anim.track"));
+        assert!(plugin.owns("anim.vector"));
         assert!(plugin.owns("anim.fsm"));
     }
 }

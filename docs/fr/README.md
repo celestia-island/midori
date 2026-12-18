@@ -79,8 +79,8 @@ greffon ne peut jamais masquer l'enveloppe.
 | Exécution | `midori-engine` (câblage Bevy), `midori-cli` (le binaire `midori`), `midori-audio` (horloge audio), `midori-mcp` (protocole au niveau objet) |
 | Greffons officiels | `midori-ui`, `midori-shape`, `midori-model`, `midori-light`, `midori-anim`, `midori-sound`, `midori-physics`, `midori-particles` |
 
-Huit greffons interprètent dix-neuf genres de nœuds : `ui.node`, `ui.text`,
-`shape.rect`, `model.gltf`, les huit genres `light.*`, `anim.track`, `anim.fsm`,
+Huit greffons interprètent vingt genres de nœuds : `ui.node`, `ui.text`,
+`shape.rect`, `model.gltf`, les huit genres `light.*`, `anim.track`, `anim.vector`, `anim.fsm`,
 `sound.wav`, `sound.bus`, `physics.world`, `physics.body` et `particles.field`.
 
 ## Démarrage rapide

@@ -114,7 +114,7 @@ TOML パーサーで読み、この一覧を強制します。境界は慣習で
 
 ## 公式の一式
 
-8 つのプラグインが 19 種類の種別を所有します。
+8 つのプラグインが 20 種類の種別を所有します。
 
 | プラグイン | 種別 | 解釈するもの |
 | --- | --- | --- |
@@ -122,7 +122,7 @@ TOML パーサーで読み、この一覧を強制します。境界は慣習で
 | `midori-shape` | `shape.rect` | 塗りつぶした軸平行の矩形。Bevy のスプライトとして。 |
 | `midori-model` | `model.gltf` | ワールド空間の glTF アセット。色を付けるか、書かれたとおりに描きます。 |
 | `midori-light` | 8 つの `light.*` 種別 | シーンが自分で置くランプ。 |
-| `midori-anim` | `anim.track`, `anim.fsm` | 1 つの軸のキーフレーム — 線形・スムーズ（three.js の三次スプライン）・離散。名前を付けた状態のタイムライン。 |
+| `midori-anim` | `anim.track`, `anim.vector`, `anim.fsm` | 1 つの軸、または 3 軸同時のキーフレーム — 線形・スムーズ（three.js の三次スプライン）・離散。名前を付けた状態のタイムライン。 |
 | `midori-sound` | `sound.bus`, `sound.wav` | 名前を付けたサウンドのまとまり。ある時点からの WAV。 |
 | `midori-physics` | `physics.world`, `physics.body` | 重力とステップ幅。質量を持つ形状。 |
 | `midori-particles` | `particles.field` | フレームが遅れると間引かれるパーティクルの場。 |

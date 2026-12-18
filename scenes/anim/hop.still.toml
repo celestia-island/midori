@@ -1,0 +1,40 @@
+# What the rendered `hop.toml` must contain — a cube on TWO axes at once.
+#
+# The track is an `anim.vector` over three keys that are NOT on one line:
+# `[[0, [-1.5,-1,0]], [2, [0,1.5,0]], [4, [1.5,-1,0]]]` with
+# `interpolation = "smooth"`. At one second three.js says x = -0.9375 and
+# y = 0.25 (measured through `VectorKeyframeTrack` with `{ZeroSlope,
+# ZeroSlope}`, a one-shot).
+#
+# Two assertions, each of which fails for the linear reading of the same
+# document: the cube is where the eased curve puts it (x 178..284), not where
+# the straight reading does (x 197..299) — 17 px apart on the centroids at
+# this instant.
+at = 1.0
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Left of where the straight line would already have taken it (its left edge
+# is at 197): only the eased curve is still here.
+[[samples]]
+name = "the cube, held back by the spline"
+at = [190, 180]
+color = "#f0b429"
+
+# And inside where the eased cube stops (its right edge is at 284): a linear
+# track paints this, an eased one does not.
+[[samples]]
+name = "where a straight line would already be, now empty"
+at = [291, 180]
+color = "#0b1020"
+
+[[counts]]
+name = "the cube, on the eased hop"
+color = "#f0b429"
+at_least = 6000
+at_most = 16000
