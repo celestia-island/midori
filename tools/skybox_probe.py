@@ -208,20 +208,20 @@ def selftest() -> int:
                    f"{kind} {name} centre is within the horizon blend")
     # The recipe: three.js's mapping verbatim in the shader, the mirror in the
     # resample, the sphere that carries it, and no Bevy Skybox.
-    wesl = (ROOT / "plugins/midori-model/basic.wesl").read_text(encoding="utf-8")
+    wesl = (ROOT / "packages/midori-model/basic.wesl").read_text(encoding="utf-8")
     expect("atan2(dir.z, dir.x) / (2.0 * PI) + 0.5" in wesl, "the sky's u is three.js's equirectUv")
     expect("asin(clamp(dir.y, -1.0, 1.0)) / PI + 0.5" in wesl, "and its v")
     expect("vec2<f32>(sky_uv.x, 1.0 - sky_uv.y)" in wesl, "with Bevy's top-left uv origin (three.js's texture is flipY'd)")
     expect("normalize(vertex.world_position.xyz - view.world_position)" in wesl, "the direction is fragment - camera")
-    expect("material.mode == 4u" in wesl and "pub const SKYBOX: u32 = 4;" in (ROOT / "plugins/midori-model/src/basic.rs").read_text(encoding="utf-8"),
+    expect("material.mode == 4u" in wesl and "pub const SKYBOX: u32 = 4;" in (ROOT / "packages/midori-model/src/basic.rs").read_text(encoding="utf-8"),
            "the sky is the fourth mode")
-    engine = (ROOT / "crates/midori-engine/src/skybox.rs").read_text(encoding="utf-8")
+    engine = (ROOT / "packages/midori-engine/src/skybox.rs").read_text(encoding="utf-8")
     expect("midori_plugin::{SceneImage, faces_to_equirect}" in engine or "faces_to_equirect" in engine,
            "the skybox resamples through the contract crate's faces_to_equirect (one function for the sky and the environment)")
-    plugin = (ROOT / "crates/midori-plugin/src/lib.rs").read_text(encoding="utf-8")
+    plugin = (ROOT / "packages/midori-plugin/src/lib.rs").read_text(encoding="utf-8")
     expect("let (x, y, z) = (-x, y, z);" in plugin, "the resample mirrors a file cube in x as WebGLBackground does")
     expect("SkyboxRequest" in engine and "bevy::core_pipeline::Skybox" not in engine, "the engine hands over an equirect image, not Bevy's Skybox node")
-    sky = (ROOT / "plugins/midori-model/src/sky.rs").read_text(encoding="utf-8")
+    sky = (ROOT / "packages/midori-model/src/sky.rs").read_text(encoding="utf-8")
     expect("NotShadowCaster" in sky, "the sky sphere casts no shadow")
     expect("BasicMaterial::skybox(" in sky, "and wears the sky material")
     expect("camera.translation()" in sky, "and follows the camera")

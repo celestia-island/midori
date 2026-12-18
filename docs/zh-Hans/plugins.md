@@ -99,7 +99,7 @@ space = "interface"
 一个官方插件依赖 `midori-plugin` 和 Bevy，外加契约自己的配置类型所建立在其上的那些
 crate——`serde`、`thiserror`，以及物理插件用的 `rapier3d`，因为它的职责就是跑一个
 物理引擎。它不得依赖引擎、CLI、场景 crate 或者另一个插件。根 crate 的测试用 TOML
-解析器读每一份 `plugins/*/Cargo.toml` 并强制这份清单：边界是事实，而不是约定。
+解析器读每一份 `packages/*/Cargo.toml` 并强制这份清单：边界是事实，而不是约定。
 
 ## 官方插件集
 

@@ -1,7 +1,7 @@
 # 命令行
 
-可执行文件是 `midori`。它在 `crates/midori-cli/src/main.rs` 里解析参数，其余一切都在
-`crates/midori-cli/src/lib.rs` 里做，好在那里可以没有显示器地测试。
+可执行文件是 `midori`。它在 `packages/midori-cli/src/main.rs` 里解析参数，其余一切都在
+`packages/midori-cli/src/lib.rs` 里做，好在那里可以没有显示器地测试。
 十一个子命令分成四组。
 
 哪些命令需要什么，直说。`validate`、`plugins`、`timebase`、`physics`、`play` 和

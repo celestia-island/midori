@@ -1,8 +1,8 @@
 # La línea de comandos
 
 El binario es `midori`. Analiza los argumentos en
-`crates/midori-cli/src/main.rs` y hace todo lo demás en
-`crates/midori-cli/src/lib.rs`, donde se puede probar sin pantalla. Los once
+`packages/midori-cli/src/main.rs` y hace todo lo demás en
+`packages/midori-cli/src/lib.rs`, donde se puede probar sin pantalla. Los once
 subcomandos se reparten en cuatro grupos.
 
 Qué necesita cada comando, sin rodeos. `validate`, `plugins`, `timebase`,

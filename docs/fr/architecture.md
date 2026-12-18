@@ -13,7 +13,7 @@ Chaque couche peut connaître les couches en dessous d'elle et rien au-dessus.
 | `midori-cli` | L'analyse des arguments et les codes de sortie ; la logique dans `src/lib.rs` | Posséder le comportement de rendu |
 | `midori-mcp` | Les verbes et l'adaptateur de flux | Connaître les images ou les fenêtres |
 | `midori-audio` | L'horloge audio maîtresse et le cadenceur vidéo | S'appuyer sur un périphérique |
-| `plugins/*` | Les genres officiels | S'appuyer sur le moteur, la CLI, le crate de scène, ou les uns sur les autres |
+| `packages/*` | Les genres officiels | S'appuyer sur le moteur, la CLI, le crate de scène, ou les uns sur les autres |
 
 `midori-scene` s'appuie sur `serde`, `thiserror` et `toml` et sur rien d'autre.
 C'est pourquoi l'enveloppe peut être analysée et vérifiée n'importe où — un script
@@ -21,7 +21,7 @@ de construction, une chaîne de contenu, un navigateur — et pourquoi « une sc
 un document de configuration » est une propriété du graphe de crates et non une
 aspiration.
 
-`plugins/*` s'appuient sur `midori-plugin` et Bevy, plus les crates sur lesquels
+`packages/*` s'appuient sur `midori-plugin` et Bevy, plus les crates sur lesquels
 les types de configuration du contrat sont bâtis. Les tests du crate racine lisent
 le manifeste de chaque greffon avec un analyseur TOML et échouent sur tout ce qui
 sort de cette liste, si bien qu'un greffon qui veut atteindre le moteur est un test

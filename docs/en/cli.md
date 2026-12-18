@@ -1,7 +1,7 @@
 # The command line
 
-The binary is `midori`. It parses arguments in `crates/midori-cli/src/main.rs` and
-does everything else in `crates/midori-cli/src/lib.rs`, where it can be tested
+The binary is `midori`. It parses arguments in `packages/midori-cli/src/main.rs` and
+does everything else in `packages/midori-cli/src/lib.rs`, where it can be tested
 without a display.
 The eleven subcommands fall into four groups.
 

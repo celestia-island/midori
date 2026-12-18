@@ -188,7 +188,7 @@ def selftest() -> int:
             if kind in MIDORI:
                 expect([int(v) for v in np.array(Image.open(png).convert("RGB"))[128, 150]] == MIDORI[kind],
                        f"the committed {kind} chrome centre reads MIDORI's recorded value")
-    light = (ROOT / "plugins/midori-light/src/lib.rs").read_text(encoding="utf-8")
+    light = (ROOT / "packages/midori-light/src/lib.rs").read_text(encoding="utf-8")
     light_squashed = " ".join(light.split())
     expect("4 => [s, -t, -1.0], // the face Bevy reads for +Z holds −z" in light_squashed
            and "_ => [-s, -t, 1.0], // and the one it reads for −Z holds +z" in light_squashed,
@@ -199,8 +199,8 @@ def selftest() -> int:
     expect("PendingEnvironment" in light and "finish_environments.before(project_environments)" in light,
            "the cube is mounted once the image is in, before the cameras take it")
     expect("midori_plugin::SceneImage(handle.clone())" in light, "and the still waits for the image")
-    basic = (ROOT / "plugins/midori-model/src/basic.rs").read_text(encoding="utf-8")
-    wesl_path = ROOT / "plugins/midori-model/basic.wesl"
+    basic = (ROOT / "packages/midori-model/src/basic.rs").read_text(encoding="utf-8")
+    wesl_path = ROOT / "packages/midori-model/basic.wesl"
     if wesl_path.is_file():
         wesl = wesl_path.read_text(encoding="utf-8")
         expect("if (material.mode == 5u) {" in wesl and "rgb = material.base_color.rgb * env.rgb;" in wesl,
@@ -208,7 +208,7 @@ def selftest() -> int:
         expect("let reflected = reflect(-v_env, n_env);" in wesl, "the reflection vector is three.js's reflect(-viewDir, normal)")
     expect("pub const ENVMAP: u32 = 5;" in basic and "pub fn envmap(environment: Handle<Image>) -> Self" in basic,
            "the material speaks the reflection mode")
-    model = (ROOT / "plugins/midori-model/src/lib.rs").read_text(encoding="utf-8")
+    model = (ROOT / "packages/midori-model/src/lib.rs").read_text(encoding="utf-8")
     expect("pub envmap: Option<EnvmapSpec>," in model and "pub struct ModelEnvmap(pub EnvmapSpec);" in model,
            "`envmap = true` is a document option on a model node (or a { mips } table: a hand-made chain, round 61)")
     expect("fn compose_envmap_mips(" in model and "midori_plugin::image_with_chain(data, width, height, levels)" in model,

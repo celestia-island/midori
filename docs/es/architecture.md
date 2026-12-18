@@ -14,7 +14,7 @@ encima.
 | `midori-cli` | El análisis de argumentos y los códigos de salida; la lógica en `src/lib.rs` | Poseer el comportamiento de renderizado |
 | `midori-mcp` | Los verbos y el adaptador de mensajes | Saber de fotogramas o ventanas |
 | `midori-audio` | El reloj maestro de audio y el marcador de ritmo de vídeo | Depender de un dispositivo |
-| `plugins/*` | Las clases oficiales | Depender del motor, de la CLI, del crate de escena o de otro plugin |
+| `packages/*` | Las clases oficiales | Depender del motor, de la CLI, del crate de escena o de otro plugin |
 
 `midori-scene` depende de `serde`, `thiserror` y `toml` y de nada más. Por eso
 la envoltura se puede analizar y comprobar en cualquier sitio — un script de
@@ -22,7 +22,7 @@ compilación, una tubería de contenido, un navegador — y por eso "una escena 
 un documento de configuración" es una propiedad del grafo de crates y no una
 aspiración.
 
-`plugins/*` dependen de `midori-plugin` y de Bevy, más los crates sobre los que
+`packages/*` dependen de `midori-plugin` y de Bevy, más los crates sobre los que
 se construyen los tipos de configuración del contrato. Las pruebas del crate
 raíz leen el manifiesto de cada plugin con un analizador de TOML y fallan ante
 cualquier cosa fuera de esa lista, así que un plugin que echa mano del motor es

@@ -17,7 +17,7 @@ hace E/S por su cuenta, así que cada regla de allí se prueba sin un proceso.
 pub const PROTOCOL_REVISION: &str = "2026-07-28";
 ```
 
-Esa línea en `crates/midori-mcp/src/lib.rs` es la única fuente de verdad del
+Esa línea en `packages/midori-mcp/src/lib.rs` es la única fuente de verdad del
 protocolo: pasar a una revisión más nueva es un cambio en ella y una
 comprobación de qué dice el registro de cambios que se movió. Los arneses de
 prueba bajo `tools/` y las especificaciones de sesión bajo `scenes/mcp/` llevan

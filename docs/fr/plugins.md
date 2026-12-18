@@ -120,7 +120,7 @@ lesquels les types de configuration du contrat sont bâtis — `serde`, `thiserr
 et, pour le greffon physique dont le travail est de faire tourner un moteur
 physique, `rapier3d`. Il ne peut pas s'appuyer sur le moteur, la CLI, le crate de
 scène, ni un autre greffon. Les tests du crate racine lisent chaque
-`plugins/*/Cargo.toml` avec un analyseur TOML et font respecter cette liste : la
+`packages/*/Cargo.toml` avec un analyseur TOML et font respecter cette liste : la
 frontière est un fait plutôt qu'une convention.
 
 ## L'ensemble officiel

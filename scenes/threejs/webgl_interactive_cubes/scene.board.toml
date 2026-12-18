@@ -7,7 +7,7 @@
 #
 # midori draws `scene.toml`, which says the same thing as data:
 # `hover = [0.0, 0.0, 1.0, 0.0, 0.0]` — pointer at the centre, hover colour
-# red. `plugins/midori-model` casts the same ray Bevy's mesh picking uses
+# red. `packages/midori-model` casts the same ray Bevy's mesh picking uses
 # (triangle exact, `RayCastVisibility::Any` because three.js's `intersect()`
 # tests only `layers` and never `visible`), takes the nearest mesh, and
 # redresses only that mesh with `emissive` set. `basic.wesl` adds emissive

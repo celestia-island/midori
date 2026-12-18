@@ -205,18 +205,18 @@ def selftest() -> int:
             y = np.array(Image.open(imine).convert("RGB")).astype(float)
             mad = float(np.abs(x - y).mean())
             expect(mad < 1.0, f"the {kind} cut reads three.js's frame (MAD {mad:.4f}, at most 1.0)")
-    wesl_path = ROOT / "plugins/midori-model/basic.wesl"
+    wesl_path = ROOT / "packages/midori-model/basic.wesl"
     if wesl_path.is_file():
         wesl = wesl_path.read_text(encoding="utf-8")
         expect("dot(vertex.world_position.xyz, c.xyz) + c.w < 0.0" in wesl
                and "discard;" in wesl and "material.clip_intersection > 0.5" in wesl,
                "the fragment discards per plane before shading, combined by clip_intersection")
-    basic = (ROOT / "plugins/midori-model/src/basic.rs").read_text(encoding="utf-8")
+    basic = (ROOT / "packages/midori-model/src/basic.rs").read_text(encoding="utf-8")
     expect("pub clips: [LinearRgba; 4]," in basic and "pub clip_intersection: f32," in basic,
            "the uniform carries up to four planes and their combine rule")
     expect("pub fn with_clips(mut self, planes: Option<(&[[f32; 4]], bool)>) -> Self {" in basic,
            "the dress names the planes through a builder")
-    model = (ROOT / "plugins/midori-model/src/lib.rs").read_text(encoding="utf-8")
+    model = (ROOT / "packages/midori-model/src/lib.rs").read_text(encoding="utf-8")
     expect("pub clip: Option<ClipSpec>," in model and "pub struct ModelClip(pub ClipSpec);" in model,
            "`clip` is a document option on a model node (one plane, or planes + intersection)")
     expect(model.count("with_clips(") == 4, "every conversion path folds the planes in")

@@ -117,7 +117,7 @@ Un plugin oficial depende de `midori-plugin` y de Bevy, más los crates sobre lo
 que se construyen los tipos de configuración del propio contrato — `serde`,
 `thiserror` y, para el plugin de física cuyo trabajo es ejecutar un motor de
 física, `rapier3d`. No puede depender del motor, de la CLI, del crate de escena
-ni de otro plugin. Las pruebas del crate raíz leen cada `plugins/*/Cargo.toml`
+ni de otro plugin. Las pruebas del crate raíz leen cada `packages/*/Cargo.toml`
 con un analizador de TOML y hacen cumplir esa lista: la frontera es un hecho, no
 una convención.
 

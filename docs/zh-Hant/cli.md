@@ -1,7 +1,7 @@
 # 命令列
 
-這個二進位檔是 `midori`。它在 `crates/midori-cli/src/main.rs` 剖析參數，其他一切
-都在 `crates/midori-cli/src/lib.rs` 裡做，在那裡不需要顯示器就能測試。
+這個二進位檔是 `midori`。它在 `packages/midori-cli/src/main.rs` 剖析參數，其他一切
+都在 `packages/midori-cli/src/lib.rs` 裡做，在那裡不需要顯示器就能測試。
 十一個子命令分成四組。
 
 哪些命令需要什麼，直接說。`validate`、`plugins`、`timebase`、`physics`、`play`

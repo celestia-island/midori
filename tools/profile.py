@@ -518,7 +518,7 @@ def selftest() -> int:
         # the Rust, pull out the whole string literal it logs, and require
         # it to be exactly the module prefix plus BASIC_PATH: same line on
         # both sides, not merely overlap.
-        rust = (ROOT / "plugins/midori-model/src/lib.rs").read_text(encoding="utf-8")
+        rust = (ROOT / "packages/midori-model/src/lib.rs").read_text(encoding="utf-8")
         logged = re.findall(r'"(midori-model: an unlit opaque textured mesh[^"]*)"', rust)
         expect(
             logged == ["midori-model: " + BASIC_PATH],

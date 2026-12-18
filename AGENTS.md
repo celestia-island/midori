@@ -23,7 +23,7 @@
 | `midori-plugin` | Manifest, registry, `ScenePlugin` trait, dispatcher | Mention an official kind anywhere |
 | `midori-engine` | Bevy wiring: mount the tree, spawn cameras, expose the report | Contain kind-specific logic |
 | `midori-cli` | Argument parsing and exit codes; the logic lives in `src/lib.rs` | Own rendering behaviour |
-| `plugins/*` | Official kinds | Depend on the engine, the CLI, the scene crate, or each other |
+| `packages/*` | Official kinds | Depend on the engine, the CLI, the scene crate, or each other |
 
 Both middle rows are enforced mechanically by tests in the root crate. If you
 find yourself needing an exception, the design is wrong, not the test.
@@ -37,7 +37,7 @@ configuration and plugin configuration can never shadow the envelope.
 A kind declares a `space` in its manifest, defaulting to `world`. World nodes
 are placed by `[nodes.transform]` and inherit from their parent. Interface nodes
 are placed by layout. The dispatcher decides the attachment from the space alone;
-the rules live in the module documentation of `crates/midori-plugin/src/mount.rs`.
+the rules live in the module documentation of `packages/midori-plugin/src/mount.rs`.
 An interface node whose parent is not an interface is promoted to a UI root, and
 a world node nested inside an interface is refused.
 

@@ -16,7 +16,7 @@
 pub const PROTOCOL_REVISION: &str = "2026-07-28";
 ```
 
-`crates/midori-mcp/src/lib.rs`의 그 한 줄이 프로토콜의 단일 진실 공급원이다: 더 새
+`packages/midori-mcp/src/lib.rs`의 그 한 줄이 프로토콜의 단일 진실 공급원이다: 더 새
 리비전으로 옮기는 일은 그 줄을 바꾸고 체인지로그가 무엇이 움직였다고 말하는지 확인하는
 일이다.
 `tools/` 아래의 테스트 하네스와 `scenes/mcp/` 아래의 세션 명세는 자기 상수에 같은

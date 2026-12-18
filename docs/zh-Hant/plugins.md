@@ -100,7 +100,7 @@ slug；`summary` 是給列表用的一句話，不得為空；`space` 是 `world
 官方外掛依賴 `midori-plugin` 與 Bevy，再加上契約自己的設定型別所建立在的 crate
 ——`serde`、`thiserror`，以及 `rapier3d`，後者是給那個工作就是跑一個物理引擎的
 物理外掛用的。它不得依賴引擎、CLI、場景 crate 或另一個外掛。根 crate 的測試用 TOML 剖析器讀取
-每一個 `plugins/*/Cargo.toml` 並強制這份清單：界線是事實，而不是慣例。
+每一個 `packages/*/Cargo.toml` 並強制這份清單：界線是事實，而不是慣例。
 
 ## 官方那一組
 

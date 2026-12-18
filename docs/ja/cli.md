@@ -1,7 +1,7 @@
 # コマンドライン
 
-バイナリは `midori` です。引数の解析は `crates/midori-cli/src/main.rs` で行い、それ以外の
-すべては `crates/midori-cli/src/lib.rs` で行います。そこならディスプレイ無しでテスト
+バイナリは `midori` です。引数の解析は `packages/midori-cli/src/main.rs` で行い、それ以外の
+すべては `packages/midori-cli/src/lib.rs` で行います。そこならディスプレイ無しでテスト
 できます。11 のサブコマンドは 4 つの組に分かれます。
 
 どのコマンドが何を必要とするかを、そのまま書きます。`validate`、`plugins`、`timebase`、
