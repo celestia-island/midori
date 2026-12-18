@@ -1,0 +1,63 @@
+# Two animated models, each playing its own clip.
+#
+# The A4 bug was in how the player is found: bevy_gltf mounts the
+# `AnimationPlayer` on the glTF scene's own root, and that root is spawned
+# INTO the model node's subtree — so the player is a descendant. The first cut
+# walked UP the parents, found nothing, and fell back to the model node itself,
+# where the player query fails and the clip is skipped: the animation never
+# played at all. Two models in one scene is what makes the difference
+# visible — each has to reach its own player, or one model's clip drives the
+# other's skeleton.
+schema = 1
+id = "anim-clips"
+
+[window]
+width = 900
+height = 560
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 1.6, -4.2]
+look_at = [0.0, 0.9, 0.0]
+tonemapping = "none"
+exposure = 1.0
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 5.0
+y = 10.0
+z = 7.5
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "walker"
+kind = "model.gltf"
+[nodes.transform]
+x = -1.2
+rotate = [0.0, 3.14159, 0.0]
+[nodes.config]
+asset = "Soldier.glb"
+native = true
+animation = "Walk"
+
+[[nodes]]
+id = "runner"
+kind = "model.gltf"
+[nodes.transform]
+x = 1.2
+rotate = [0.0, 3.14159, 0.0]
+[nodes.config]
+asset = "Soldier.glb"
+native = true
+animation = "Run"
+animation_weight = 0.5
+# Half weight: a lone clip still reads whole (bevy's mixer normalises a
+# single action, as three.js does), so the picture is the pose and not half
+# of it. The key is here so the field has a document that spells it.

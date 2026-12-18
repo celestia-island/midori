@@ -117,7 +117,7 @@ space = "interface"
 | --- | --- | --- |
 | `midori-ui` | `ui.node`, `ui.text` | 인터페이스 공간의 플렉스박스 컨테이너와 텍스트 런. |
 | `midori-shape` | `shape.rect` | 축에 정렬된 채워진 사각형, Bevy 스프라이트로서. |
-| `midori-model` | `model.gltf` | 월드 공간의 glTF 자산, 색을 입히거나 저자가 만든 그대로. |
+| `midori-model` | `model.gltf` | 월드 공간의 glTF 자산, 색을 입히거나 저자가 만든 그대로 — 파일 자체의 애니메이션 클립도 장면 시계에 맞춰 재생한다. |
 | `midori-light` | 여덟 가지 `light.*` 종류 | 장면이 스스로 놓는 조명. |
 | `midori-anim` | `anim.track`, `anim.vector`, `anim.rotation`, `anim.fsm` | 한 축 또는 세 축 동시의 키프레임 — 선형, 스무스(three.js의 3차 스플라인), 이산; 이름 붙은 상태들의 타임라인. |
 | `midori-sound` | `sound.bus`, `sound.wav` | 이름 붙은 소리 묶음; 특정 시점의 WAV. |

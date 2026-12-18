@@ -129,7 +129,7 @@ Ocho plugins poseen veintiuna clases.
 | --- | --- | --- |
 | `midori-ui` | `ui.node`, `ui.text` | Contenedores flexbox y tramos de texto, en el espacio de interfaz. |
 | `midori-shape` | `shape.rect` | Un rectángulo relleno alineado a los ejes, como un sprite de Bevy. |
-| `midori-model` | `model.gltf` | Un activo glTF en espacio de mundo, tintado o dibujado tal como lo dejó su autor. |
+| `midori-model` | `model.gltf` | Un activo glTF en espacio de mundo, tintado o dibujado tal como lo dejó su autor; un clip de animación del propio archivo también se reproduce con el reloj de la escena. |
 | `midori-light` | ocho clases `light.*` | Lámparas que la escena coloca ella misma. |
 | `midori-anim` | `anim.track`, `anim.vector`, `anim.rotation`, `anim.fsm` | Fotogramas clave en un eje o en los tres a la vez — lineales, suaves (la spline cúbica de three.js) o discretos; una línea de tiempo de estados con nombre. |
 | `midori-sound` | `sound.bus`, `sound.wav` | Un grupo de sonidos con nombre; un WAV desde un momento. |

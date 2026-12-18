@@ -112,7 +112,7 @@ space = "interface"
 | --- | --- | --- |
 | `midori-ui` | `ui.node`, `ui.text` | حاويات Flexbox ومقاطع نص، في فضاء الواجهة. |
 | `midori-shape` | `shape.rect` | مستطيل مملوء محاذٍ للمحاور، كسبرايت في Bevy. |
-| `midori-model` | `model.gltf` | أصل glTF في فضاء العالم، ملوَّن أو مرسوم كما هو مؤلَّف. |
+| `midori-model` | `model.gltf` | أصل glTF في فضاء العالم، ملوَّن أو مرسوم كما هو مؤلَّف، ومقطع رسوم متحركة من الملف نفسه يُشغَّل أيضًا على ساعة المشهد. |
 | `midori-light` | ثمانية أنواع `light.*` | مصابيح يضعها المشهد بنفسه. |
 | `midori-anim` | `anim.track`, `anim.vector`, `anim.rotation`, `anim.fsm` | إطارات مفتاحية على محور واحد أو على المحاور الثلاثة معًا — خطية أو ناعمة (المنحنى التكعيبي في three.js) أو منفصلة؛ خط زمني من حالات مسمّاة. |
 | `midori-sound` | `sound.bus`, `sound.wav` | مجموعة أصوات مسمّاة؛ ملف WAV عند لحظة. |

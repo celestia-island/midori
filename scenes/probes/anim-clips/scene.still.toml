@@ -1,0 +1,59 @@
+# What the rendered two-model clip scene must contain.
+#
+# The A4 bug: `play_model_animations` looked for the player UP the parents and,
+# finding none, fell back to the model node itself — where the player query
+# fails and the clip is skipped. The animation never played at all. bevy_gltf
+# mounts the player on the glTF scene's own root and that root is spawned INTO
+# the model node's subtree, so the player is a DESCENDANT.
+#
+# Two models in one scene is what makes the bug visible: each has to reach its
+# own player. Both soldiers are drawn at t = 0.6 (measured: left 16,043 pixels
+# at x 213..317, right 19,032 at x 578..699).
+#
+# The two shoulder samples are what makes the difference between PLAYING and
+# STANDING visible: a soldier at its bind pose has its shoulders up where the
+# walking pose has already brought them down, and the column at x = 248 is
+# background in the animated frame and the soldier's shoulder in the still
+# one — so a scene whose animation stopped playing fails these two samples
+# while everything else about it still looks right (measured: the animated
+# frame and the same scene with the player lookup reverted differ by 24,930
+# pixels, all of them in the two figures).
+at = 0.6
+
+size = [900, 560]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# Both soldiers draw — one is not enough to catch the bug: with the old
+# fallback whichever player came first would have driven both models, and a
+# single-model scene looks right either way.
+[[samples]]
+name = "the left soldier"
+at = [259, 269]
+color = "#ffffff"
+
+[[samples]]
+name = "the right soldier"
+at = [635, 264]
+color = "#ffffff"
+
+# The shoulder gap: empty while the clip plays, a soldier's shoulder when it
+# does not. This is the pair that tells "animated" from "drawn".
+[[samples]]
+name = "the left soldier's shoulder has come down"
+at = [248, 136]
+color = "#0b1020"
+
+[[samples]]
+name = "and so has the right one's"
+at = [656, 140]
+color = "#0b1020"
+
+[[counts]]
+name = "both soldiers"
+color = "#ffffff"
+at_least = 30000
+at_most = 45000

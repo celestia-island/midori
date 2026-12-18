@@ -124,7 +124,7 @@ Eight plugins own twenty-one kinds.
 | --- | --- | --- |
 | `midori-ui` | `ui.node`, `ui.text` | Flexbox containers and text runs, in the interface space. |
 | `midori-shape` | `shape.rect` | A filled axis-aligned rectangle, as a Bevy sprite. |
-| `midori-model` | `model.gltf` | A glTF asset in world space, tinted or drawn as authored. |
+| `midori-model` | `model.gltf` | A glTF asset in world space, tinted or drawn as authored — and one of the file's own animation clips, played against the scene clock. |
 | `midori-light` | eight `light.*` kinds | Lamps the scene places itself. |
 | `midori-anim` | `anim.track`, `anim.vector`, `anim.rotation`, `anim.fsm` | Keyframes on one axis, on all three at once, or a whole orientation (slerped) — linear, smooth (three.js's cubic spline) or discrete; a timeline of named states. |
 | `midori-sound` | `sound.bus`, `sound.wav` | A named group of sounds; a WAV from a moment. |
