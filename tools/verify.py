@@ -213,10 +213,11 @@ def lanes() -> list[Lane]:
         # span (one eighth of the way; pixel centroid 110.95), which is not
         # where the straight line is (centroid 150.25).
         "scenes/anim/ease.toml",
-        # The arc: an `anim.vector` moving the cube on two axes from one
-        # clock. Its own still pins where a two-axis eased curve puts it
-        # (x 175..278), which is not where the linear reading does (x 201..299).
-        "scenes/anim/arc.toml",
+        # The hop: an `anim.vector` moving the cube on two axes at once, from
+        # a middle key that is off the line — a path that stays a hop and never
+        # becomes a straight line. Its own still pins where the eased curve
+        # puts the cube, which is not where the linear reading does.
+        "scenes/anim/hop.toml",
         "scenes/particles/dense.toml",
         "scenes/physics/balls.toml",
         # The chest board's spec: it exists to guard `native`, and a spec nothing
