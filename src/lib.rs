@@ -963,6 +963,7 @@ mod tests {
             kinds,
             [
                 ("anim.fsm", "midori-anim"),
+                ("anim.rotation", "midori-anim"),
                 ("anim.track", "midori-anim"),
                 ("anim.vector", "midori-anim"),
                 ("light.ambient", "midori-light"),

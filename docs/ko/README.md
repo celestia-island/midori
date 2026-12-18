@@ -77,8 +77,8 @@ justify = "center"
 | 런타임 | `midori-engine`(Bevy 배선), `midori-cli`(`midori` 바이너리), `midori-audio`(오디오 클럭), `midori-mcp`(객체 수준 프로토콜) |
 | 공식 플러그인 | `midori-ui`, `midori-shape`, `midori-model`, `midori-light`, `midori-anim`, `midori-sound`, `midori-physics`, `midori-particles` |
 
-여덟 개 플러그인이 스무 가지 노드 종류를 해석한다: `ui.node`, `ui.text`, `shape.rect`,
-`model.gltf`, 여덟 가지 `light.*` 종류, `anim.track`, `anim.vector`, `anim.fsm`, `sound.wav`, `sound.bus`,
+여덟 개 플러그인이 스물한 가지 노드 종류를 해석한다: `ui.node`, `ui.text`, `shape.rect`,
+`model.gltf`, 여덟 가지 `light.*` 종류, `anim.track`, `anim.vector`, `anim.rotation`, `anim.fsm`, `sound.wav`, `sound.bus`,
 `physics.world`, `physics.body`, `particles.field`.
 
 ## 빠른 시작

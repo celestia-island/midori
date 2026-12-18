@@ -111,7 +111,7 @@ space = "interface"
 
 ## 공식 집합
 
-여덟 개 플러그인이 스무 가지 종류를 소유한다.
+여덟 개 플러그인이 스물한 가지 종류를 소유한다.
 
 | 플러그인 | 종류 | 해석하는 것 |
 | --- | --- | --- |
@@ -119,7 +119,7 @@ space = "interface"
 | `midori-shape` | `shape.rect` | 축에 정렬된 채워진 사각형, Bevy 스프라이트로서. |
 | `midori-model` | `model.gltf` | 월드 공간의 glTF 자산, 색을 입히거나 저자가 만든 그대로. |
 | `midori-light` | 여덟 가지 `light.*` 종류 | 장면이 스스로 놓는 조명. |
-| `midori-anim` | `anim.track`, `anim.vector`, `anim.fsm` | 한 축 또는 세 축 동시의 키프레임 — 선형, 스무스(three.js의 3차 스플라인), 이산; 이름 붙은 상태들의 타임라인. |
+| `midori-anim` | `anim.track`, `anim.vector`, `anim.rotation`, `anim.fsm` | 한 축 또는 세 축 동시의 키프레임 — 선형, 스무스(three.js의 3차 스플라인), 이산; 이름 붙은 상태들의 타임라인. |
 | `midori-sound` | `sound.bus`, `sound.wav` | 이름 붙은 소리 묶음; 특정 시점의 WAV. |
 | `midori-physics` | `physics.world`, `physics.body` | 중력과 스텝 길이; 질량을 가진 형상. |
 | `midori-particles` | `particles.field` | 프레임이 늦으면 성겨지는 파티클 필드. |

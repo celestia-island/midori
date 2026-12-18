@@ -3038,7 +3038,7 @@ background = "#1f2937"
         );
         assert_eq!(
             lines[3],
-            "✗ node `title`: no plugin provides kind `ui.missing` (available: anim.fsm, anim.track, anim.vector, light.ambient, light.directional, light.environment, light.headlight, light.hemisphere, light.point, light.rect, light.spot, model.gltf, particles.field, physics.body, physics.world, shape.rect, sound.bus, sound.wav, ui.node, ui.text)"
+            "✗ node `title`: no plugin provides kind `ui.missing` (available: anim.fsm, anim.rotation, anim.track, anim.vector, light.ambient, light.directional, light.environment, light.headlight, light.hemisphere, light.point, light.rect, light.spot, model.gltf, particles.field, physics.body, physics.world, shape.rect, sound.bus, sound.wav, ui.node, ui.text)"
         );
         assert_eq!(lines[4], "1 issue(s)");
     }
@@ -3120,9 +3120,10 @@ intensity = 500.0
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "8 plugin(s)");
-        assert_eq!(lines.len(), 21, "{text}");
+        assert_eq!(lines.len(), 22, "{text}");
         for (line, (kind, plugin)) in lines[1..].iter().zip([
             ("anim.fsm", "midori-anim"),
+            ("anim.rotation", "midori-anim"),
             ("anim.track", "midori-anim"),
             ("anim.vector", "midori-anim"),
             ("light.ambient", "midori-light"),

@@ -29,5 +29,9 @@ kind = "anim.vector"
 summary = "Keyframes on all three axes of one property at once, from one weight."
 
 [[scene.kinds]]
+kind = "anim.rotation"
+summary = "Keyframed orientation, slerped between keys."
+
+[[scene.kinds]]
 kind = "anim.fsm"
 summary = "A timeline of named states with a cross-fade, which tracks can play in."
