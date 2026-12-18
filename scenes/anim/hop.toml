@@ -42,6 +42,6 @@ kind = "anim.vector"
 [nodes.config]
 target = "glider"
 property = "position"
-keys = [[0.0, [-1.5, -1.0, 0.0]], [2.0, [0.0, 1.5, 0.0]], [4.0, [1.5, -1.0, 0.0]]]
+keys = [[0.0, -1.5, -1.0, 0.0], [2.0, 0.0, 1.5, 0.0], [4.0, 1.5, -1.0, 0.0]]
 interpolation = "smooth"
 mode = "once"
