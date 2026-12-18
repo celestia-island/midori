@@ -6,7 +6,7 @@
 # on screen — its corners point at the viewer's left and right. At t = 0 it is
 # axis-aligned and at its NARROWEST.
 #
-# Measured on this scene (`#a371f7`, tolerance 12):
+# Measured on this scene (`#a371f7`, tolerance 12 — check_still defaults to 6, and these hold at both):
 #   t = 0.0  x 271..368 (98 px wide)
 #   t = 0.5  x 265..380 (116 px)
 #   t = 1.0  x 257..382 (126 px)   <- the 45-degree pose

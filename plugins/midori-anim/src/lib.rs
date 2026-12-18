@@ -991,7 +991,7 @@ impl RotationConfig {
         if self.interpolation == Interpolation::Smooth {
             return Err(MountError::config(
                 node,
-                "a rotation track cannot be `smooth`: three.js supports slerp and step for a quaternion track and falls back to slerp for the rest, so write `linear` (slerp) or `discrete`",
+                "a rotation track cannot be `smooth`: three.js warns `unsupported interpolation for quaternion keyframe track` for a smooth quaternion track and silently uses slerp, so write `linear` (slerp) or `discrete` instead of asking for a spline you would not get",
             ));
         }
         Ok(())
@@ -1069,8 +1069,8 @@ impl RotationTrack {
     /// span between the two keys that bracket the clock is then slerped. The
     /// slerp itself is three.js's `Quaternion.slerpFlat`: the shorter arc
     /// (`dot < 0` flips the second key), true spherical interpolation while
-    /// the angle is large enough to divide by its sine, and a normalised lerp
-    /// below `0.9995` where `sin(theta)` is too small to trust.
+    /// the angle is large enough to divide by its sine (`dot < 0.9995`), and a
+    /// normalised lerp above it, where `sin(theta)` is too small to trust.
     pub fn value_at(&self, t: f64) -> Quaternion {
         match self.keys.len() {
             0 => [0.0, 0.0, 0.0, 1.0],
@@ -1151,10 +1151,12 @@ impl RotationTrack {
 ///
 /// Kept term for term: the `dot < 0` flip takes the shorter arc (a rotation
 /// from `q` to `-q` is the same rotation, but the long way round is a
-/// different animation), and below `0.9995` the sine of the angle is small
-/// enough that `sin(t*theta)/sin(theta)` loses its precision, so the library
-/// lerps and renormalises instead. The threshold is not a taste call: it is
-/// where the two formulas stop agreeing to float precision.
+/// different animation), and above `0.9995` — the small-angle side — the sine
+/// of the angle is small enough that `sin(t*theta)/sin(theta)` loses its
+/// precision, so the library lerps and renormalises instead. (The branch is
+/// `if dot < 0.9995 { slerp } else { lerp }`: the threshold guards the small
+/// side, not the large one.) It is not a taste call: it is where the two
+/// formulas stop agreeing to float precision.
 pub fn slerp(a: Quaternion, b: Quaternion, t: f64) -> Quaternion {
     let mut b = b;
     let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
@@ -1186,12 +1188,37 @@ pub fn slerp(a: Quaternion, b: Quaternion, t: f64) -> Quaternion {
 }
 
 /// A quaternion scaled to unit length, falling back to the identity when the
-/// input has no length to scale (a document cannot write one — `check` refuses
-/// a zero key — but slerp's own arithmetic can produce one from canceling keys).
+/// input has no length to scale.
+///
+/// The length is taken by first dividing through by the largest component, so
+/// a document that writes components near the top of the f64 range cannot make
+/// the squares overflow: `q*q` is infinite for `1e200` and the raw length check
+/// would then quietly answer the identity, silently turning a 180-degree
+/// orientation into no rotation at all (measured: `[1e200, 0, 0, 0]` — a real
+/// document can write it, all four components finite).
 pub fn normalise(q: Quaternion) -> Quaternion {
-    let length = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let biggest = q.iter().fold(0.0f64, |seen, part| seen.max(part.abs()));
+    if biggest <= 0.0 || !biggest.is_finite() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let scaled = [
+        q[0] / biggest,
+        q[1] / biggest,
+        q[2] / biggest,
+        q[3] / biggest,
+    ];
+    let length = (scaled[0] * scaled[0]
+        + scaled[1] * scaled[1]
+        + scaled[2] * scaled[2]
+        + scaled[3] * scaled[3])
+        .sqrt();
     if length > 0.0 && length.is_finite() {
-        [q[0] / length, q[1] / length, q[2] / length, q[3] / length]
+        [
+            scaled[0] / length,
+            scaled[1] / length,
+            scaled[2] / length,
+            scaled[3] / length,
+        ]
     } else {
         [0.0, 0.0, 0.0, 1.0]
     }
@@ -1206,13 +1233,26 @@ pub fn normalise(q: Quaternion) -> Quaternion {
 /// quaternion and turn the picture by an angle nobody asked for, which is the
 /// whole reason a rotation is not a vector.
 pub fn blend_rotations(contributions: &[(Quaternion, f64)]) -> Option<Quaternion> {
+    // The same overflow guard `blend` carries (`lib.rs`'s m23 note): two weights
+    // at the top of the f64 range make `total` infinite, and `weight / inf` is
+    // zero — the second contribution would be silently dropped and the mix
+    // would come out as the first one. `blend` answers None there rather than a
+    // wrong number, and this has to agree with it or two kinds of track would
+    // treat the same weights differently.
     let mut total = 0.0;
     let mut out: Option<Quaternion> = None;
     for (q, weight) in contributions {
         if !weight.is_finite() || *weight <= 0.0 {
             continue;
         }
-        total += weight;
+        // Weights are normalised before use, as `blend` does: `q * weight` is
+        // not taken anywhere here, but `mix = weight / total` is the same
+        // arithmetic and the same hazard.
+        let scaled = *weight;
+        if (total + scaled).is_infinite() {
+            return None;
+        }
+        total += scaled;
         let mix = weight / total;
         out = Some(match out {
             None => *q,
@@ -1333,10 +1373,23 @@ impl ScenePlugin for AnimPlugin {
                     vector || rotation
                 });
                 if clashing {
+                    // Two things can refuse a scalar here and they are not the
+                    // same kind: saying `anim.vector` when the answer is
+                    // `anim.rotation` sends the reader looking for a node that
+                    // is not in the scene (measured on the real binary).
+                    let other = ctx.world_scope(|world| {
+                        if world.query::<&VectorTrack>().iter(world).any(|track| {
+                            track.target == config.target && track.property == config.property
+                        }) {
+                            "anim.vector"
+                        } else {
+                            "anim.rotation"
+                        }
+                    });
                     return Err(MountError::config(
                         node,
                         format!(
-                            "`{}` already has an `anim.vector` on {:?}: a scalar axis and a vector cannot share one property — they would each be a second answer for it",
+                            "`{}` already has an `{other}` on {:?}: one property is one answer, and a scalar axis cannot share it with a whole-orientation track",
                             config.target, config.property,
                         ),
                     ));
@@ -1378,10 +1431,19 @@ impl ScenePlugin for AnimPlugin {
                     scalar || rotation
                 });
                 if clashing {
+                    let other = ctx.world_scope(|world| {
+                        if world.query::<&Track>().iter(world).any(|track| {
+                            track.target == config.target && track.property == config.property
+                        }) {
+                            "anim.track"
+                        } else {
+                            "anim.rotation"
+                        }
+                    });
                     return Err(MountError::config(
                         node,
                         format!(
-                            "`{}` already has an `anim.track` on {:?}: a scalar axis and a vector cannot share one property — they would each be a second answer for it",
+                            "`{}` already has an `{other}` on {:?}: one property is one answer, and a vector cannot share it with a whole-orientation track",
                             config.target, config.property,
                         ),
                     ));
@@ -3597,6 +3659,11 @@ mod tests {
         ]
     }
 
+    /// sin(45) = cos(45) = FRAC_1_SQRT_2, which is what a quarter turn writes.
+    fn bao_half() -> f32 {
+        std::f64::consts::FRAC_1_SQRT_2 as f32
+    }
+
     fn rotation_track(interpolation: Interpolation, mode: Mode) -> RotationTrack {
         RotationTrack {
             target: "probe".into(),
@@ -3751,6 +3818,14 @@ mod tests {
         // three.js's `PropertyMixer` slerps each later contribution in by
         // `weight / accumulated_weight`. Two tracks at equal weight therefore
         // land half way round, and the result is still a unit quaternion.
+        //
+        // Equal weights are the one case where slerp and a normalised lerp
+        // agree exactly (at t = 0.5 the two formulas are the same number), so
+        // the equal-weight case alone cannot tell the two mixings apart — the
+        // mutation lane swapped slerp for a component lerp and every assertion
+        // stayed green. The unequal weights below are three.js's own answers
+        // from `PropertyMixer` (`slerp(b, w_b / (w_a + w_b))`), where the two
+        // differ in the fourth decimal.
         let half: Quaternion = [
             0.0,
             std::f64::consts::FRAC_1_SQRT_2,
@@ -3769,10 +3844,53 @@ mod tests {
             (length - 1.0).abs() < 1e-9,
             "a mixed rotation stays a unit one"
         );
+        // Unequal weights: three.js's `PropertyMixer` for weights 1 and 3 gives
+        // a three-quarter turn; the slerp and the lerp disagree there.
+        let heavy = blend_rotations(&[([0.0, 0.0, 0.0, 1.0], 1.0), (half, 3.0)]).unwrap();
+        assert_quat(
+            heavy,
+            [0.0, 0.555_570_2, 0.0, 0.831_469_6],
+            0.0,
+            "1 against 3 slerps three quarters of the way",
+        );
+        let light = blend_rotations(&[([0.0, 0.0, 0.0, 1.0], 3.0), (half, 1.0)]).unwrap();
+        assert_quat(
+            light,
+            [0.0, 0.195_090_3, 0.0, 0.980_785_3],
+            0.0,
+            "3 against 1 slerps a quarter of the way",
+        );
+        // And the slerp is NOT the component mean at those weights: a mean of
+        // 1 and 3 gives the same numbers as an equal one, which is why the
+        // equal-weight case alone proves nothing.
+        let mean = [
+            (0.0 * 1.0 + half[0] * 3.0) / 4.0,
+            (0.0 * 1.0 + half[1] * 3.0) / 4.0,
+            (0.0 * 1.0 + half[2] * 3.0) / 4.0,
+            (1.0 * 1.0 + half[3] * 3.0) / 4.0,
+        ];
+        let mut mean = mean;
+        let length = (mean.iter().map(|v| v * v).sum::<f64>()).sqrt();
+        for part in mean.iter_mut() {
+            *part /= length;
+        }
+        let apart: f64 = (0..4).map(|i| (heavy[i] - mean[i]).abs()).sum();
+        assert!(
+            apart > 0.001,
+            "the 1:3 mix has to differ from the normalised weighted mean, got {heavy:?} vs {mean:?}"
+        );
         // A weight-zero contribution is skipped, and nothing at all is no answer.
         let one = blend_rotations(&[([0.0, 0.0, 0.0, 1.0], 1.0), (half, 0.0)]).unwrap();
         assert_quat(one, [0.0, 0.0, 0.0, 1.0], 0.0, "zero weight is skipped");
         assert_eq!(blend_rotations(&[]), None);
+        // The same overflow guard `blend` carries: two weights at the top of
+        // the f64 range make the total infinite and the second contribution
+        // would be dropped. `blend` answers None there, so this has to too.
+        assert_eq!(
+            blend_rotations(&[([0.0, 0.0, 0.0, 1.0], 1.0e308), (half, 1.0e308)]),
+            None,
+            "a total that overflows is no answer, as in `blend`"
+        );
         // The component mean would shorten this pair; slerp keeps it unit.
         assert!(
             (blend_rotations(&[([0.0, 0.0, 0.0, 1.0], 1.0), (half, 1.0)]).unwrap()[3]) < 0.99,
@@ -3808,6 +3926,212 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_rotation_document_with_too_many_keys_is_refused() {
+        // The memory guard on this kind: the scalar and vector kinds have the
+        // same test, and this one was missing from the parameterised table.
+        let mut config = String::from("target = \"probe\"\nkeys = [");
+        for index in 0..4_097 {
+            if index > 0 {
+                config.push_str(", ");
+            }
+            config.push_str(&format!("[{index}.0, [0.0, 0.0, 0.0, 1.0]]"));
+        }
+        config.push(']');
+        let parsed = scene(&format!(
+            concat!(
+                "schema = 1\nid = \"t\"\n\n[[nodes]]\nid = \"probe\"\nkind = \"block.thing\"\n\n",
+                "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n{}\n",
+            ),
+            config
+        ));
+        let (_, mount) = mounted(&parsed);
+        assert_eq!(mount.issues.len(), 1, "{:?}", mount.issues);
+        let message = mount.issues[0].to_string();
+        assert!(message.contains("at most 4096"), "{message}");
+    }
+
+    #[test]
+    fn a_rotation_node_is_not_a_transform_target_for_another_track() {
+        // `NotATrackNode` excludes all three kinds, but the only victim the
+        // existing test builds is a vector track entity — a rotation track
+        // entity is what this kind adds to the exclusion and it was untested.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let victim = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(7.0, 7.0, 7.0),
+                SceneNodeRef {
+                    id: "turning".into(),
+                    kind: "anim.rotation".into(),
+                    plugin: "midori-anim".into(),
+                },
+                rotation_track(Interpolation::Linear, Mode::Once),
+            ))
+            .id();
+        app.world_mut().spawn(Track {
+            target: "turning".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::X,
+            interpolation: Interpolation::Linear,
+            keys: vec![[0.0, 0.0], [1.0, 100.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let transform = app.world().get::<Transform>(victim).unwrap();
+        assert_eq!(
+            transform.translation.x, 7.0,
+            "a rotation track entity has to keep the transform the dispatcher set"
+        );
+    }
+    #[test]
+    fn the_rotation_tick_reads_clock_state_and_weight_from_the_track() {
+        // The mount tests pin that the component carries the document's values;
+        // these pin that the TICK uses them. The mutation lane put the defaults
+        // back into the tick and every assertion stayed green.
+        let spawn = |clock: f64, frame: f64, track: RotationTrack| {
+            let mut app = bevy::app::App::new();
+            app.insert_resource(SceneClock::at(clock))
+                .insert_resource(SceneFrame::at(frame))
+                .add_systems(bevy::app::Update, move_along_the_clock);
+            let cube = app
+                .world_mut()
+                .spawn((
+                    Transform::default(),
+                    SceneNodeRef {
+                        id: "probe".into(),
+                        kind: "block.thing".into(),
+                        plugin: "blocks".into(),
+                    },
+                ))
+                .id();
+            app.world_mut().spawn(track);
+            app.update();
+            app.world().get::<Transform>(cube).unwrap().rotation
+        };
+
+        // clock: a frame-clock track reads the frame counter, not the seconds.
+        let mut by_frame = rotation_track(Interpolation::Linear, Mode::Once);
+        by_frame.clock = TrackClock::Frame;
+        let rotation = spawn(0.5, 1.0, by_frame);
+        let want = bevy::math::Quat::from_xyzw(0.0, bao_half(), 0.0, bao_half());
+        assert!(
+            (rotation.y - want.y).abs() < 1e-5,
+            "a frame-clock track at frame 1 sits at the second key: {rotation:?}"
+        );
+
+        // weight: half a weight beside a full one means the slerp lands a
+        // quarter of the way, not half way.
+        let mut lighter = rotation_track(Interpolation::Linear, Mode::Once);
+        lighter.weight = 1.0;
+        lighter.keys = vec![
+            (
+                0.0,
+                [
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                ],
+            ),
+            (
+                1.0,
+                [
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                ],
+            ),
+        ];
+        let mut heavier = rotation_track(Interpolation::Linear, Mode::Once);
+        heavier.weight = 3.0;
+        heavier.keys = vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 0.0, 1.0])];
+        let mut both = bevy::app::App::new();
+        both.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let mixed = both
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                SceneNodeRef {
+                    id: "probe".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        both.world_mut().spawn(lighter);
+        both.world_mut().spawn(heavier);
+        both.update();
+        let rotation = both.world().get::<Transform>(mixed).unwrap().rotation;
+        // three.js: 1 against 3 slerps a quarter of the way from the first to
+        // the second; the identity is the heavy one, so the answer is the
+        // quarter turn (0, 0.1950903, 0, 0.9807853) — weights matter.
+        assert!(
+            (rotation.y - 0.195_090_3).abs() < 1e-4,
+            "a 1:3 mix is a quarter turn, not a half: {rotation:?}"
+        );
+
+        // state: a track naming a state plays only while that state is playing.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.0))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        let cube = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                SceneNodeRef {
+                    id: "probe".into(),
+                    kind: "block.thing".into(),
+                    plugin: "blocks".into(),
+                },
+            ))
+            .id();
+        app.world_mut().spawn(Machine {
+            keys: vec![("walk".into(), 0.0), ("run".into(), 2.0)],
+            fade: 1.0,
+        });
+        let mut walking = rotation_track(Interpolation::Linear, Mode::Once);
+        walking.keys = vec![
+            (
+                0.0,
+                [
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                ],
+            ),
+            (
+                1.0,
+                [
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                ],
+            ),
+        ];
+        walking.state = Some("run".into());
+        app.world_mut().spawn(walking);
+        app.update();
+        // The scene is in `walk` at t = 0 and this track only plays in `run`:
+        // the node keeps its identity.
+        let rotation = app.world().get::<Transform>(cube).unwrap().rotation;
+        assert!(
+            rotation.y.abs() < 1e-5,
+            "a track held in another state must not turn the node: {rotation:?}"
+        );
+    }
     #[test]
     fn a_rotation_track_writes_the_tick_its_slerped_orientation() {
         // End to end: the tick system turns the node to the slerped pose, and
