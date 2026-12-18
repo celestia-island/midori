@@ -74,18 +74,21 @@ def tree(crate: str) -> list[str]:
 
 
 def forbidden_in(lines: list[str]) -> list[str]:
-    """The package names in `lines` whose head is in `FORBIDDEN`.
+    """The package names in `lines` whose head is in `FORBIDDEN`, and every
+    member of a forbidden FAMILY.
 
     A tree line is `name vX.Y.Z (source)` or `name vX.Y.Z (*)`; the head
-    before ` v` is the package name, and the match is exact on that head so
-    `bevy_math` (which is forbidden only through `bevy`) is not caught by a
-    prefix — but `bevy_math` cannot be reached without `bevy` here, and the
-    engine-free crates are also checked for a real build below.
+    before ` v` is the package name. `bevy` is matched as a family: a
+    closure that reaches `bevy_math` has reached the engine's version pin
+    even though no bindgen follows it, and the first cut of this gate let
+    exactly that through on the claim that `bevy_math` cannot be reached
+    without `bevy` — measured false (`bevy_math`, `bevy_platform` and
+    `bevy_reflect` each build clean on wasip2 and each passed the gate).
     """
     hits = []
     for line in lines:
         head = line.split(" v", 1)[0].strip()
-        if head in FORBIDDEN:
+        if head in FORBIDDEN or (head.startswith("bevy") and head != "bevy"):
             hits.append(head)
     return sorted(set(hits))
 
@@ -155,6 +158,12 @@ def selftest() -> tuple[int, str]:
     for name in FORBIDDEN:
         dirty = clean + [f"{name} v0.2.130 (registry+https://github.com/rust-lang/crates.io-index)"]
         expect(forbidden_in(dirty) == [name], f"{name} is caught")
+    # The bevy FAMILY, not just the engine's own name: the adversarial seat
+    # reached `bevy_math`, `bevy_platform` and `bevy_reflect` on wasip2
+    # with a clean bindgen closure, and each passed this gate.
+    for cousin in ("bevy_math", "bevy_platform", "bevy_reflect", "bevy_ecs"):
+        dirty = clean + [f"{cousin} v0.20.1 (registry+https://github.com/rust-lang/crates.io-index)"]
+        expect(cousin in forbidden_in(dirty), f"{cousin} is the bevy family and is caught")
     # And an empty ENGINE_FREE is a refusal, never a pass.
     global ENGINE_FREE
     expect(len(ENGINE_FREE) >= 2, "ENGINE_FREE names the engine-free crates")
