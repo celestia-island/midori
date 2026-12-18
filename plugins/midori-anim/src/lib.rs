@@ -1121,8 +1121,13 @@ impl RotationTrack {
                 let (t1, q1) = self.keys[high];
                 let length = t1 - t0;
                 if length <= 0.0 || when.is_nan() {
-                    // Two keys at one instant (or a clock that is not a number):
-                    // the later key is the answer, as in the scalar kind.
+                    // Two keys at one instant: the later one wins, as in the
+                    // scalar kind. A clock that is not a number is a different
+                    // answer here — the scalar kind returns NaN and the caller
+                    // sees a number that is not one, while an orientation has
+                    // to be a unit quaternion or the node's transform is
+                    // poisoned for the rest of the run. The bracketing key is
+                    // the closest thing to an answer there is.
                     return q1;
                 }
                 match self.interpolation {
@@ -3698,6 +3703,24 @@ mod tests {
         );
         let pong = rotation_track(Interpolation::Linear, Mode::PingPong);
         assert_quat(pong.value_at(4.0), once.value_at(2.0), 4.0, "ping-pong");
+    }
+
+    #[test]
+    fn a_non_finite_rotation_clock_still_answers_an_orientation() {
+        // The scalar kind returns NaN for a NaN clock and its test asserts
+        // that. A rotation cannot: a NaN quaternion poisons the node's
+        // transform for the rest of the run, so this kind answers with the key
+        // that brackets the clock. Different answer, same reason — there is no
+        // number to give.
+        let track = rotation_track(Interpolation::Linear, Mode::Loop);
+        for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let q = track.value_at(t);
+            let length = (q.iter().map(|v| v * v).sum::<f64>()).sqrt();
+            assert!(
+                (length - 1.0).abs() < 1e-9,
+                "at {t} the track answered {q:?}, which is not a unit quaternion"
+            );
+        }
     }
 
     #[test]
