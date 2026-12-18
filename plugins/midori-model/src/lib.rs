@@ -99,6 +99,7 @@ use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::prelude::{Added, Changed, Commands, Component, Query, Res, ResMut, Resource, With};
 use bevy::ecs::schedule::IntoScheduleConfigs;
+use bevy::ecs::system::ParamSet;
 use bevy::ecs::system::SystemParam;
 use bevy::ecs::world::World;
 use bevy::gltf::GltfAssetLabel;
@@ -217,6 +218,15 @@ pub struct ModelConfig {
     /// (three.js's `mixer.clipAction(name)`). Left out, nothing plays.
     #[serde(default)]
     pub animation: Option<String>,
+    /// How much the played clip counts, 0..1 (three.js's
+    /// `clipAction(name).setEffectiveWeight(w)`). One clip alone at weight 0.5
+    /// still plays whole — `play_model_animations` starts exactly one node per
+    /// model, so the weight is a share of a mix that has one member; it exists
+    /// so a document that cross-fades later does not have to change shape, and
+    /// so a weight of zero can hold the pose as three.js's
+    /// `setEffectiveWeight(0)` does.
+    #[serde(default = "full_weight")]
+    pub animation_weight: f64,
     /// Show a `[[cameras]]` entry's image on every mesh of this model, unlit —
     /// the screen that displays what an offscreen camera sees. The name is
     /// the entry's `id`; the image is whatever that camera last drew. A glTF
@@ -315,6 +325,8 @@ pub struct ModelNoShadowCast;
 pub struct ModelAnimation {
     /// The clip's name in the glTF (Idle / Walk / Run).
     pub clip: String,
+    /// How much this clip counts, 0..1.
+    pub weight: f64,
     /// The file's asset path: if the Gltf asset was unloaded (bevy's
     /// dependency tracker drops it when the WorldAsset loader drops its
     /// handle), the play system re-issues `load::<Gltf>` from here each
@@ -802,6 +814,11 @@ fn unit_scale() -> f32 {
     1.0
 }
 
+/// A clip at full strength, the default for .
+fn full_weight() -> f64 {
+    1.0
+}
+
 impl ModelConfig {
     /// The file this configuration names, resolved against `root`.
     pub fn path(&self, root: &Path) -> PathBuf {
@@ -967,6 +984,7 @@ impl ModelConfig {
             if let Some(source) = source {
                 ctx.insert(ModelAnimation {
                     clip: clip.clone(),
+                    weight: self.animation_weight,
                     path: named.clone(),
                 });
                 ctx.insert(midori_plugin::SceneGltfSource(source));
@@ -2812,6 +2830,36 @@ fn advance_ghosts(
 /// a still at `--at N` holds the clip's first N seconds and a profile
 /// advances with the scene — the anim.track philosophy carried over.
 #[allow(clippy::too_many_arguments)]
+/// The `AnimationPlayer` inside this model node's subtree, if there is one.
+///
+/// bevy_gltf mounts the player on the glTF scene's own root, and that root is
+/// spawned INTO the model node's subtree (the model slot holds the
+/// `WorldAssetRoot`). The player is therefore a DESCENDANT of the model node,
+/// and a scene with two animated models has two players — each must be
+/// reached only from its own model, or one model's clip would drive the
+/// other's skeleton. Extracted from the system so a test can build the
+/// hierarchy and ask who would be found (the first cut walked upwards, found
+/// nothing, and fell back to the model node itself: `players.get_mut` then
+/// failed and the clip was skipped, so the animation never played at all).
+fn player_in_subtree(
+    model: bevy::ecs::entity::Entity,
+    children: &Query<&bevy::ecs::hierarchy::Children>,
+    players: &Query<&bevy::animation::AnimationPlayer>,
+) -> Option<bevy::ecs::entity::Entity> {
+    let mut frontier: Vec<bevy::ecs::entity::Entity> =
+        children.get(model).ok()?.iter().copied().collect();
+    while let Some(candidate) = frontier.pop() {
+        if players.contains(candidate) {
+            return Some(candidate);
+        }
+        if let Ok(found) = children.get(candidate) {
+            frontier.extend(found.iter().copied());
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn play_model_animations(
     mut commands: Commands,
     mut graphs: ResMut<ModelAnimationGraphs>,
@@ -2819,8 +2867,18 @@ fn play_model_animations(
     gltfs: Option<Res<bevy::asset::Assets<bevy::gltf::Gltf>>>,
     clock: Option<Res<midori_plugin::SceneClock>>,
     marked: Query<(bevy::ecs::entity::Entity, &ModelAnimation)>,
-    mut players: Query<&mut bevy::animation::AnimationPlayer>,
-    parents: Query<&bevy::ecs::hierarchy::ChildOf>,
+    // The lookup asks only whether an entity HAS a player, which needs a
+    // read-only query — and a writable one beside it would be B0001 (the same
+    // component borrowed both ways). A ParamSet keeps the pair disjoint; the
+    // walk borrows the read-only half, the play borrows the writable one.
+    mut players: ParamSet<(
+        Query<&bevy::animation::AnimationPlayer>,
+        Query<&mut bevy::animation::AnimationPlayer>,
+    )>,
+    // The model's asset is spawned INTO its subtree, so the player bevy_gltf
+    // mounts on the glTF scene root is a descendant — the walk needs the
+    // hierarchy, not the parent links.
+    children: Query<&bevy::ecs::hierarchy::Children>,
     server: Option<Res<bevy::asset::AssetServer>>,
 ) {
     let (Some(graph_assets), Some(gltfs), Some(clock), Some(server)) = (
@@ -2851,28 +2909,30 @@ fn play_model_animations(
             let _ = server.load::<bevy::gltf::Gltf>(mark.path.clone());
             continue;
         };
-        // bevy_gltf mounts the player on the glTF scene's root, which is an
-        // ANCESTOR of the model node (the model node hangs under it) — so the
-        // walk goes UP first, then falls back to any player in the world.
-        let mut player_entity = None;
-        let mut up = Some(entity);
-        while let Some(current) = up {
-            if players.contains(current) {
-                player_entity = Some(current);
-                break;
-            }
-            up = parents.get(current).ok().map(|child_of| child_of.parent());
-        }
-        let player_entity = match player_entity {
-            Some(found) => found,
-            // the fallback: this scene's one animated model — a world with
-            // several animated models would need the player addressed by
-            // name, which the document cannot spell yet (recorded)
-            None => players
-                .iter()
-                .next()
-                .map(|_| *player_entity.iter().next().unwrap_or(&entity))
-                .unwrap_or(entity),
+        // bevy_gltf mounts the player on the glTF scene's own root, and that
+        // root is spawned INTO the model node's subtree (the model slot holds
+        // the `WorldAssetRoot`). So the player is a DESCENDANT, not an
+        // ancestor — the first cut of this walked up and never looked down,
+        // and when the walk found nothing it fell back to the model node
+        // itself, where `players.get_mut` fails and the clip is skipped: the
+        // animation never played at all. Found by the A4 lane: with a
+        // two-model scene each model has its own player, and the first cut
+        // would have handed both to whichever player came first.
+        //
+        // The subtree walk is bounded by the model's own node: a player that
+        // belongs to another model must never be reached, which is the whole
+        // point of the change (a world with two animated models used to hand
+        // both to whichever player came first). `Children` is the canonical
+        // hierarchy and the model slot's children are the asset's.
+        //
+        // The world-asset spawn is asynchronous: on the frames before the
+        // scene lands the subtree is empty and the model has no player yet,
+        // so there is simply nothing to do this frame — the system runs every
+        // frame and the clip starts as soon as the asset does. (The first cut
+        // answered the model node itself here, where `players.get_mut` fails
+        // and the clip was skipped: the animation never played at all.)
+        let Some(player_entity) = player_in_subtree(entity, &children, &players.p0()) else {
+            continue;
         };
 
         // fold the clip into a graph once per clip
@@ -2888,7 +2948,11 @@ fn play_model_animations(
                 graph_handle.clone(),
             ));
 
-        let Ok(mut player) = players.get_mut(player_entity) else {
+        // Bind the ParamSet borrow to a local:  returns a fresh
+        // guard each call, and holding a reference into a temporary would drop
+        // it at the end of the statement.
+        let mut write_players = players.p1();
+        let Ok(mut player) = write_players.get_mut(player_entity) else {
             continue;
         };
         // the pose is the clip at the scene clock's seconds: start once, then
@@ -2903,6 +2967,11 @@ fn play_model_animations(
         player.pause_all();
         for (_, active) in player.playing_animations_mut() {
             active.seek_to(clock.seconds as f32);
+            // three.js's `setEffectiveWeight`: the share this clip takes of the
+            // pose. One clip at weight 0.5 reads whole in three.js too (its
+            // mixer normalises a single action), and a weight of zero holds the
+            // pose rather than stopping — same here.
+            active.set_weight(mark.weight as f32);
         }
     }
 }
@@ -2922,6 +2991,7 @@ mod tests {
             material: None,
             shadow_cast: None,
             animation: None,
+            animation_weight: 1.0,
             accent: None,
             offset: None,
             lambert: false,
@@ -3055,6 +3125,89 @@ mod tests {
     /// `refresh` and every lane stayed green: the importer's turns are a quarter
     /// turn of an axis-aligned cube, which the picture cannot show. So the
     /// rotation is asserted where it actually lives — the slot's `Transform`.
+    #[test]
+    fn the_player_is_found_in_the_models_own_subtree_and_nowhere_else() {
+        // bevy_gltf mounts the player on the glTF scene's root, which is a
+        // DESCENDANT of the model node (the slot holds the WorldAssetRoot).
+        // The first cut walked UP from the model and never looked down; when
+        // it found nothing it fell back to the model node itself, where the
+        // player query fails and the clip is skipped — so the animation never
+        // played. Two models each carry their own player, and each must find
+        // only its own.
+        let mut world = bevy::ecs::world::World::new();
+        let make_model = |world: &mut bevy::ecs::world::World| {
+            world
+                .spawn_empty()
+                .with_children(|model| {
+                    model.spawn(ModelSlot).with_children(|slot| {
+                        // the glTF scene root, where bevy_gltf puts the player
+                        slot.spawn(bevy::animation::AnimationPlayer::default());
+                    });
+                })
+                .id()
+        };
+        let left = make_model(&mut world);
+        let right = make_model(&mut world);
+        // the player the model node itself carries is NOT one of them: the
+        // node has none, and a lookup must not answer it
+        assert!(
+            world
+                .get::<bevy::animation::AnimationPlayer>(left)
+                .is_none(),
+            "the model node carries no player of its own"
+        );
+
+        // The real function, through the real queries: a test against a
+        // second implementation of the same walk would prove nothing about
+        // the one the system runs (and did not — the mutation lane put the
+        // old fallback back and stayed green). `SystemState` builds the
+        // queries the system would have.
+        let mut children_state = bevy::ecs::system::SystemState::<
+            Query<&bevy::ecs::hierarchy::Children>,
+        >::new(&mut world);
+        let mut players_state = bevy::ecs::system::SystemState::<
+            Query<&bevy::animation::AnimationPlayer>,
+        >::new(&mut world);
+        let children = children_state.get(&world).unwrap();
+        let players = players_state.get(&world).unwrap();
+        let (found_left, found_right) = (
+            player_in_subtree(left, &children, &players),
+            player_in_subtree(right, &children, &players),
+        );
+        // The answer has to be the ENTITY THAT CARRIES THE PLAYER, not merely
+        // something. The first cut answered the model node itself (an entity
+        // with no player), and `is_some()` was happy with that — the mutation
+        // lane put the fallback back and the test stayed green.
+        for (label, found) in [("left", found_left), ("right", found_right)] {
+            let Some(found) = found else {
+                panic!("the {label} model found no player");
+            };
+            assert!(
+                world
+                    .get::<bevy::animation::AnimationPlayer>(found)
+                    .is_some(),
+                "the {label} answer has to carry a player, got {found:?}"
+            );
+        }
+        assert!(found_left.is_some(), "the left model finds its own player");
+        assert!(found_right.is_some(), "and so does the right one");
+        assert_ne!(
+            found_left, found_right,
+            "two models must not share one player: {:?} vs {:?}",
+            found_left, found_right
+        );
+        // and a model with no player in its subtree answers None rather than
+        // anything from elsewhere in the world
+        let bare = world.spawn_empty().id();
+        {
+            let children = children_state.get(&world).unwrap();
+            let players = players_state.get(&world).unwrap();
+            assert!(
+                player_in_subtree(bare, &children, &players).is_none(),
+                "an empty subtree finds nothing"
+            );
+        }
+    }
     #[test]
     fn a_models_turn_lands_on_its_slot() {
         let scratch =

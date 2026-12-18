@@ -222,6 +222,10 @@ def lanes() -> list[Lane]:
         # still pins the 45-degree pose at one second, where the cube's
         # silhouette is widest (x 257..382 against 271..368 unturned).
         "scenes/anim/turn.toml",
+        # Two animated models, each playing its own glTF clip. The still's two
+        # shoulder samples tell "the clip is playing" from "the model is drawn":
+        # a bind-pose soldier has its shoulders where the walking one does not.
+        "scenes/probes/anim-clips/scene.toml",
         "scenes/particles/dense.toml",
         "scenes/physics/balls.toml",
         # The chest board's spec: it exists to guard `native`, and a spec nothing
@@ -1705,7 +1709,7 @@ def selftest() -> int:
         "(the cool re-run decides)" in production,
         "the re-run's verdict is marked as the deciding one",
     )
-    expect(len(lanes()) == 157, f"the registry has 157 real lanes, not {len(lanes())}")
+    expect(len(lanes()) == 158, f"the registry has 158 real lanes, not {len(lanes())}")
     expect(any(lane.name == "profile gpu sync" for lane in lanes()), "GPU sync has a real lane")
 
     # Every lane-tool's complaints must reach a FAILURE RETURN, and the check

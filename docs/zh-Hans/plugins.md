@@ -109,7 +109,7 @@ crate——`serde`、`thiserror`，以及物理插件用的 `rapier3d`，因为�
 | --- | --- | --- |
 | `midori-ui` | `ui.node`、`ui.text` | 界面空间里的 Flexbox 容器与文本段。 |
 | `midori-shape` | `shape.rect` | 一个填充的轴对齐矩形，作为 Bevy sprite。 |
-| `midori-model` | `model.gltf` | 世界空间里的一件 glTF 资产，着色，或按原样绘制。 |
+| `midori-model` | `model.gltf` | 世界空间里的一件 glTF 资产，着色，或按原样绘制 —— 并可播放文件自带的动画剪辑，按场景时钟走。 |
 | `midori-light` | 八种 `light.*` 类型 | 由场景自己放置的灯。 |
 | `midori-anim` | `anim.track`、`anim.vector`、`anim.rotation`、`anim.fsm` | 单个轴、三轴同时、或整个朝向（slerp）的关键帧 —— 线性、平滑（three.js 的三次样条）或离散；一条具名状态的时间线。 |
 | `midori-sound` | `sound.bus`、`sound.wav` | 一组具名的声音；一段取自某个时刻的 WAV。 |
