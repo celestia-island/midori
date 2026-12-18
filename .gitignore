@@ -1,9 +1,11 @@
 /target
+node_modules
 node_modules/
 .env
 *.local.toml
 __pycache__/
 /dist/
+packages/*/dist/
 /fixtures/generated/
 
 # celestia-devtools: staged-on-demand shared justfile recipes (celestia-devtools init / just fetch)

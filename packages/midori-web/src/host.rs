@@ -1,0 +1,197 @@
+//! The `Gl` trait against the real host: every call is one WIT op.
+//!
+//! This is the only file in the crate that touches `tairitsu-web`, and it is
+//! compiled only for `wasm` targets — the rest of the crate is tested on the
+//! host with the recorder. The handle is the WIT `object-handle` (a `u64` the
+//! host mints); `Handle::NONE` is the host's "no object", which the bind op
+//! reads as a detach and every other op refuses by segment.
+
+#![forbid(unsafe_code)]
+
+#[cfg(target_family = "wasm")]
+pub mod host {
+    use crate::gl::{Gl, Handle, consts};
+    use tairitsu_vdom::platform::DomOps;
+    use tairitsu_vdom::platform::query::QueryOps;
+    use tairitsu_vdom::platform::webgl::{WebGLContext, WebGLContextKind, WebGLOps};
+    use tairitsu_web::WitPlatform;
+
+    /// A `webgl2` context on the canvas the page gives by id.
+    pub struct HostGl {
+        platform: WitPlatform,
+        ctx: WebGLContext,
+    }
+
+    impl HostGl {
+        /// A `webgl2` canvas of the scene's size, created here and mounted under
+        /// `#app` (the page the packager writes has that one element and no
+        /// canvas of its own). `width` / `height` are the scene's `[window]`.
+        pub fn mount(app_id: &str, width: u32, height: u32) -> Result<HostGl, String> {
+            let platform = WitPlatform::new().map_err(|e| format!("platform: {e:?}"))?;
+            let app = platform
+                .get_element_by_id(app_id)
+                .ok_or_else(|| format!("no element #{app_id}"))?;
+            let canvas = platform.create_element("canvas");
+            platform.set_attribute(&canvas, "width", &width.to_string());
+            platform.set_attribute(&canvas, "height", &height.to_string());
+            platform.set_attribute(&canvas, "id", "midori");
+            platform.append_child(&app, &canvas);
+            let ctx = platform
+                .webgl_get_context(&canvas, WebGLContextKind::Webgl2)
+                .ok_or("the canvas refused a webgl2 context")?;
+            Ok(HostGl { platform, ctx })
+        }
+
+        pub fn context(&self) -> WebGLContext {
+            self.ctx
+        }
+
+        pub fn platform(&self) -> &WitPlatform {
+            &self.platform
+        }
+
+        /// The same context on a fresh platform handle, for a callback that
+        /// outlives the borrow of the state.
+        pub fn clone_for_frame(&self) -> HostGl {
+            HostGl {
+                platform: WitPlatform::new().expect("platform"),
+                ctx: self.ctx,
+            }
+        }
+    }
+
+    impl Gl for HostGl {
+        fn shader(&self, kind: u32, source: &str) -> Result<Handle, String> {
+            let s = self.platform.webgl_create_shader(self.ctx, kind);
+            self.platform.webgl_shader_source(self.ctx, s, source);
+            self.platform.webgl_compile_shader(self.ctx, s);
+            let ok = self
+                .platform
+                .webgl_get_shader_parameter(self.ctx, s, consts::COMPILE_STATUS)
+                .unwrap_or(false);
+            if !ok {
+                let log = self
+                    .platform
+                    .webgl_get_shader_info_log(self.ctx, s)
+                    .unwrap_or_default();
+                return Err(format!("shader did not compile: {log}"));
+            }
+            Ok(Handle(s))
+        }
+
+        fn program(&self, vertex: Handle, fragment: Handle) -> Result<Handle, String> {
+            let p = self.platform.webgl_create_program(self.ctx);
+            self.platform.webgl_attach_shader(self.ctx, p, vertex.0);
+            self.platform.webgl_attach_shader(self.ctx, p, fragment.0);
+            self.platform.webgl_link_program(self.ctx, p);
+            let ok = self
+                .platform
+                .webgl_get_program_parameter(self.ctx, p, consts::LINK_STATUS)
+                .unwrap_or(false);
+            if !ok {
+                let log = self
+                    .platform
+                    .webgl_get_program_info_log(self.ctx, p)
+                    .unwrap_or_default();
+                return Err(format!("program did not link: {log}"));
+            }
+            Ok(Handle(p))
+        }
+
+        fn uniform_location(&self, program: Handle, name: &str) -> Option<Handle> {
+            self.platform
+                .webgl_get_uniform_location(self.ctx, program.0, name)
+                .map(Handle)
+        }
+
+        fn buffer(&self, target: u32, bytes: &[u8], usage: u32) -> Handle {
+            let b = self.platform.webgl_create_buffer(self.ctx);
+            self.platform.webgl_bind_buffer(self.ctx, target, b);
+            self.platform
+                .webgl_buffer_data_u8(self.ctx, target, bytes, usage);
+            Handle(b)
+        }
+
+        fn vertex_array(&self, positions: Handle, normals: Handle, indices: Handle) -> Handle {
+            let vao = self.platform.webgl_create_vertex_array(self.ctx);
+            self.platform.webgl_bind_vertex_array(self.ctx, vao);
+            // a_position = location 0, a_normal = location 1, bound by name in
+            // `bind_attrib_locations`, which the caller runs before linking.
+            self.platform
+                .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, positions.0);
+            self.platform.webgl_enable_vertex_attrib_array(self.ctx, 0);
+            self.platform
+                .webgl_vertex_attrib_pointer(self.ctx, 0, 3, false, 12, 0);
+            self.platform
+                .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, normals.0);
+            self.platform.webgl_enable_vertex_attrib_array(self.ctx, 1);
+            self.platform
+                .webgl_vertex_attrib_pointer(self.ctx, 1, 3, false, 12, 0);
+            self.platform
+                .webgl_bind_buffer(self.ctx, consts::ELEMENT_ARRAY_BUFFER, indices.0);
+            self.platform.webgl_bind_vertex_array(self.ctx, 0);
+            Handle(vao)
+        }
+
+        fn clear(&self, color: [f32; 4]) {
+            self.platform
+                .webgl_clear_color(self.ctx, color[0], color[1], color[2], color[3]);
+            self.platform.webgl_clear(
+                self.ctx,
+                consts::COLOR_BUFFER_BIT | consts::DEPTH_BUFFER_BIT,
+            );
+        }
+
+        fn use_program(&self, program: Handle) {
+            self.platform.webgl_use_program(self.ctx, program.0);
+        }
+
+        fn bind_vertex_array(&self, array: Handle) {
+            self.platform.webgl_bind_vertex_array(self.ctx, array.0);
+        }
+
+        fn uniform_matrix(&self, location: Handle, columns: &[f32; 16]) {
+            self.platform
+                .webgl_uniform_matrix_4fv(self.ctx, location.0, false, columns);
+        }
+
+        fn uniform_4f(&self, location: Handle, v: [f32; 4]) {
+            self.platform
+                .webgl_uniform_4f(self.ctx, location.0, v[0], v[1], v[2], v[3]);
+        }
+
+        fn uniform_3f(&self, location: Handle, v: [f32; 3]) {
+            self.platform
+                .webgl_uniform_3f(self.ctx, location.0, v[0], v[1], v[2]);
+        }
+
+        fn uniform_1f(&self, location: Handle, x: f32) {
+            self.platform.webgl_uniform_1f(self.ctx, location.0, x);
+        }
+
+        fn uniform_1i(&self, location: Handle, x: i32) {
+            self.platform.webgl_uniform_1i(self.ctx, location.0, x);
+        }
+
+        fn draw_elements(&self, count: usize, index_type: u32) {
+            self.platform.webgl_draw_elements(
+                self.ctx,
+                consts::TRIANGLES,
+                count as i32,
+                index_type,
+                0,
+            );
+        }
+
+        fn read_center_pixel(&self) -> [u8; 4] {
+            // The viewport's centre, as the still lanes read it on the native side.
+            let (w, h) = (640i32, 400i32);
+            let px = self
+                .platform
+                .webgl_read_pixels_rgba_u8(self.ctx, w / 2, h / 2, 1, 1);
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&px[..4]);
+            out
+        }
+    }
+}
