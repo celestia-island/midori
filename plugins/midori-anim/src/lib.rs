@@ -2877,6 +2877,51 @@ mod tests {
         assert!((y - 2.0).abs() < 1e-5, "y half way into the fade: {y}");
     }
     #[test]
+    fn a_track_naming_another_track_as_its_target_writes_nothing() {
+        // Track nodes carry a Transform like every mounted world node, so a
+        // track whose target is another track's id would write to it — a
+        // track quietly moving a track's own transform is a bug nobody would
+        // find by reading the scene. Both kinds are excluded from the
+        // transform query; the mutation lane showed that exclusion had no
+        // test, so reverting it left every assertion green.
+        let mut app = bevy::app::App::new();
+        app.insert_resource(SceneClock::at(0.5))
+            .insert_resource(SceneFrame::at(0.0))
+            .add_systems(bevy::app::Update, move_along_the_clock);
+        // The victim: a vector track entity, given a transform to see whether
+        // anything writes it.
+        let victim = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(7.0, 7.0, 7.0),
+                SceneNodeRef {
+                    id: "hopping".into(),
+                    kind: "anim.vector".into(),
+                    plugin: "midori-anim".into(),
+                },
+                vector_track(Interpolation::Linear, Mode::Once),
+            ))
+            .id();
+        // A scalar track that names it.
+        app.world_mut().spawn(Track {
+            target: "hopping".into(),
+            property: Property::Position,
+            clock: TrackClock::Scene,
+            axis: Axis::X,
+            interpolation: Interpolation::Linear,
+            keys: vec![[0.0, 0.0], [1.0, 100.0]],
+            mode: Mode::Once,
+            weight: 1.0,
+            state: None,
+        });
+        app.update();
+        let transform = app.world().get::<Transform>(victim).unwrap();
+        assert_eq!(
+            transform.translation.x, 7.0,
+            "a track entity has to keep the transform the dispatcher set"
+        );
+    }
+    #[test]
     fn a_scalar_and_a_vector_on_different_properties_do_not_clash() {
         // The refusal is about ONE property, not about the node: a scalar
         // moving position and a vector moving scale are two answers to two
