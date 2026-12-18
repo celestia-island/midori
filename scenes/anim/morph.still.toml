@@ -7,7 +7,7 @@
 #
 # Measured on this scene (tolerance 6, background #0b1020):
 #   t = 0.0  the cube is y 131..268 (138 px tall)
-#   t = 1.0  y  96..303 (208 px)
+#   t = 1.0  y  97..302 (206 px)
 #   t = 2.0  y  62..337 (276 px)
 # and the width is x 251..388 at all three — the target stretches height only,
 # which is what makes the samples below discriminating: a scene whose weight

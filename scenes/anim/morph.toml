@@ -4,8 +4,9 @@
 # morph targets, `tall` (+y) and `wide` (+x). This scene drives `tall`, whose
 # POSITION accessor carries a +y delta of the vertex's own height — so a weight
 # of 0 is the unit cube and a weight of 1 is twice as tall. The second target
-# is there so a wrong slot lookup would show: driving `tall` and seeing nothing
-# move is what a `get_mut(0)` would also do if `tall` were the only one.
+# is there so a wrong slot lookup would show: `tall` IS slot 0, so with it as
+# the only target a `get_mut(0)` would write the right slot by accident and
+# nothing would tell. Driving `wide` (slot 1) is what proves the lookup.
 schema = 1
 id = "morph"
 
