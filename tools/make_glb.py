@@ -53,6 +53,7 @@ FIXTURES = {
     "sphere": "scenes/light/metal.glb",
     "dielectric": "scenes/light/matte.glb",
     "morph": "scenes/anim/morph.glb",
+    "animation": "scenes/anim/animated.glb",
 }
 
 
@@ -67,6 +68,8 @@ def bytes_of(fixture: str) -> bytes:
         return build()
     if fixture == "morph":
         return build_morph()
+    if fixture == "animation":
+        return build_animation()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 # The sphere, as a scene about a material wants it: fine enough that a
@@ -151,6 +154,237 @@ def morph_cube() -> tuple[
     for a, b, c in faces:
         indices.extend((a, b, c))
     return corners, normals, indices, targets
+
+
+def animation_cube() -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[float, float, float]],
+    list[int],
+]:
+    """A unit cube at the origin — what the animation clips below move."""
+    corners = [
+        (-1.0, -1.0, -1.0),
+        (1.0, -1.0, -1.0),
+        (1.0, 1.0, -1.0),
+        (-1.0, 1.0, -1.0),
+        (-1.0, -1.0, 1.0),
+        (1.0, -1.0, 1.0),
+        (1.0, 1.0, 1.0),
+        (-1.0, 1.0, 1.0),
+    ]
+    normals = [
+        (0.0, 0.0, -1.0), (0.0, 0.0, -1.0), (0.0, 0.0, -1.0), (0.0, 0.0, -1.0),
+        (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0),
+    ]
+    faces = [
+        (0, 1, 2), (0, 2, 3),
+        (4, 6, 5), (4, 7, 6),
+        (0, 4, 5), (0, 5, 1),
+        (1, 5, 6), (1, 6, 2),
+        (2, 6, 7), (2, 7, 3),
+        (3, 7, 4), (3, 4, 0),
+    ]
+    indices: list[int] = []
+    for a, b, c in faces:
+        indices.extend((a, b, c))
+    return corners, normals, indices
+
+
+def build_animation() -> bytes:
+    """A glTF with three clips driving one node's translation: `linear`,
+    `step` and `cubic`.
+
+    The keys are the same for all three — the cube goes 0 to +2 in x and back
+    to 0, at 0 / 1 / 2 seconds — so what differs between the clips is ONLY the
+    interpolation. That is what the scenes render and the stills pin.
+
+    CUBICSPLINE is the one worth care: glTF stores THREE values per key
+    (in-tangent, the value, out-tangent), so its output accessor has three
+    times the samples. A file that wrote plain values with CUBICSPLINE named
+    would be read as garbage, which is what this fixture exists to get right.
+    """
+    positions, normals, indices = animation_cube()
+    times = [0.0, 1.0, 2.0]
+    line: list[tuple[float, float, float]] = [
+        (0.0, 0.0, 0.0),
+        (2.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+    ]
+    # The tangents are NOT zero. With zero tangents the cubic reads 1.0 half
+    # way through the first span — the same number a straight line reads — so
+    # a still could not tell the cubic clip from the linear one. An out-tangent
+    # of +4 at the first key and an in-tangent of -4 at the second make the
+    # cubic overshoot to 1.0625 a quarter of the way where the straight line
+    # reads 0.5: a quarter of a unit apart, which is tens of pixels here.
+    # The FIRST span is the one the stills look at, and a span's tangents are
+    # its start key's OUT-tangent and its end key's IN-tangent: so the +4 goes
+    # on key 0's out and the -4 on key 1's in. (Putting them on the wrong keys
+    # reads exactly like a straight line at the quarter-way instant — measured,
+    # after the first cut of this fixture did exactly that.)
+    departing: list[tuple[float, float, float]] = [
+        (4.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+    ]
+    arriving: list[tuple[float, float, float]] = [
+        (0.0, 0.0, 0.0),
+        (-4.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+    ]
+    cubic: list[tuple[float, float, float]] = []
+    for index, key in enumerate(line):
+        cubic.extend([arriving[index], key, departing[index]])
+    chunks = [
+        ("positions", [struct.pack("<3f", *v) for v in positions]),
+        ("normals", [struct.pack("<3f", *v) for v in normals]),
+        ("indices", [struct.pack("<I", i) for i in indices]),
+        ("times", [struct.pack("<f", t) for t in times]),
+        ("linear", [struct.pack("<3f", *v) for v in line]),
+        ("step", [struct.pack("<3f", *v) for v in line]),
+        ("cubic", [struct.pack("<3f", *v) for v in cubic]),
+    ]
+    binary = b""
+    views: dict[str, dict[str, int]] = {}
+    for name, parts in chunks:
+        payload = b"".join(parts)
+        views[name] = {"offset": len(binary), "length": len(payload)}
+        binary += payload
+    binary += b"\0" * ((4 - len(binary) % 4) % 4)
+
+    def accessor(name: str, component: int, count: int, kind: str, bounds=None) -> dict:
+        view = views[name]
+        entry = {
+            "bufferView": list(views).index(name),
+            "componentType": component,
+            "count": count,
+            "type": kind,
+        }
+        if bounds is not None:
+            entry["min"], entry["max"] = bounds
+        return entry
+
+    accessors = [
+        accessor(
+            "positions",
+            5126,
+            len(positions),
+            "VEC3",
+            (
+                [min(v[i] for v in positions) for i in range(3)],
+                [max(v[i] for v in positions) for i in range(3)],
+            ),
+        ),
+        accessor("normals", 5126, len(normals), "VEC3"),
+        accessor("indices", 5125, len(indices), "SCALAR"),
+        accessor("times", 5126, len(times), "SCALAR", ([0.0], [2.0])),
+        accessor(
+            "linear",
+            5126,
+            len(line),
+            "VEC3",
+            (
+                [min(v[i] for v in line) for i in range(3)],
+                [max(v[i] for v in line) for i in range(3)],
+            ),
+        ),
+        accessor(
+            "step",
+            5126,
+            len(line),
+            "VEC3",
+            (
+                [min(v[i] for v in line) for i in range(3)],
+                [max(v[i] for v in line) for i in range(3)],
+            ),
+        ),
+        accessor(
+            "cubic",
+            5126,
+            len(cubic),
+            "VEC3",
+            (
+                [min(v[i] for v in cubic) for i in range(3)],
+                [max(v[i] for v in cubic) for i in range(3)],
+            ),
+        ),
+    ]
+    # Three clips, one channel each, the same node and path — only the
+    # interpolation differs.
+    clips = [
+        ("linear", "LINEAR", 4),
+        ("step", "STEP", 5),
+        ("cubic", "CUBICSPLINE", 6),
+    ]
+    gltf = {
+        "asset": {"version": "2.0", "generator": "midori tools/make_glb.py"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "moved"}],
+        "meshes": [
+            {
+                "name": "moved",
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0, "NORMAL": 1},
+                        "indices": 2,
+                        "material": 0,
+                        "mode": 4,
+                    }
+                ],
+            }
+        ],
+        "materials": [
+            {
+                "name": "moved",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.92, 0.92, 0.95, 1.0],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.75,
+                },
+            }
+        ],
+        "accessors": accessors,
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": view["offset"],
+                "byteLength": view["length"],
+                "target": target,
+            }
+            for (name, view), target in zip(
+                views.items(),
+                [34962, 34962, 34963, 34962, 34962, 34962, 34962],
+            )
+        ],
+        "buffers": [{"byteLength": len(binary)}],
+        "animations": [
+            {
+                "name": name,
+                "channels": [
+                    {
+                        "sampler": 0,
+                        "target": {"node": 0, "path": "translation"},
+                    }
+                ],
+                "samplers": [
+                    {
+                        "input": 3,
+                        "output": output,
+                        "interpolation": interpolation,
+                    }
+                ],
+            }
+            for name, interpolation, output in clips
+        ],
+    }
+    document = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    document += b" " * ((4 - len(document) % 4) % 4)
+    total = 12 + 8 + len(document) + 8 + len(binary)
+    out = bytearray()
+    out += b"glTF" + struct.pack("<II", 2, total)
+    out += struct.pack("<I", len(document)) + b"JSON" + document
+    out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
+    return bytes(out)
 
 
 def build_morph() -> bytes:
@@ -421,11 +655,31 @@ def selftest() -> int:
         wide = morph_doc["accessors"][3]
         expect(tall["min"][1] == -1.0 and tall["max"][1] == 1.0, "the tall target is a delta in y")
         expect(wide["min"][0] == -1.0 and wide["max"][0] == 1.0, "the wide target is a delta in x")
+        # The animation fixture: three clips over one node, same keys, only the
+        # interpolation differs — and CUBICSPLINE carries three values per key.
+        expect(committed("animation") == ROOT / "scenes/anim/animated.glb", "the animation is scenes/anim/animated.glb")
+        anim = bytes_of("animation")
+        anim_json_len = struct.unpack("<I", anim[12:16])[0]
+        anim_doc = json.loads(anim[20 : 20 + anim_json_len])
+        names = [clip["name"] for clip in anim_doc["animations"]]
+        expect(names == ["linear", "step", "cubic"], "the three clips are named")
+        kinds = [clip["samplers"][0]["interpolation"] for clip in anim_doc["animations"]]
+        expect(kinds == ["LINEAR", "STEP", "CUBICSPLINE"], "and name their interpolations")
+        # Every clip drives the same node and path, with the same time input:
+        # what differs is the interpolation and so the output accessor.
+        expect(len({clip["channels"][0]["target"]["node"] for clip in anim_doc["animations"]}) == 1, "one node")
+        expect(len({clip["samplers"][0]["input"] for clip in anim_doc["animations"]}) == 1, "one time accessor")
+        expect(len({clip["samplers"][0]["output"] for clip in anim_doc["animations"]}) == 3, "three outputs")
+        # CUBICSPLINE is the one that has THREE values per key (in-tangent,
+        # value, out-tangent): 9 for three keys where the other two carry 3.
+        outputs = [anim_doc["accessors"][clip["samplers"][0]["output"]]["count"] for clip in anim_doc["animations"]]
+        expect(outputs == [3, 3, 9], "the cubic output has three times the samples")
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
     expect(main(["dielectric", "--check"]) == EXIT_OK, "the committed matte.glb matches")
     expect(main(["morph", "--check"]) == EXIT_OK, "the committed morph.glb matches")
+    expect(main(["animation", "--check"]) == EXIT_OK, "the committed animated.glb matches")
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK
 

@@ -1,0 +1,39 @@
+# What the `cubic` clip's still must contain — the A6 proof that the
+# interpolation a glTF file names is the one the picture shows.
+#
+# `animated.glb` holds three clips with the SAME keys (the cube goes 0 to +2
+# in x and back, at 0 / 1 / 2 s); only the interpolation differs. At a quarter
+# of the way: 0.0 is the held key, 0.5 the straight line, 1.0625 the Hermite
+# piece (a +4 out-tangent on the first key and a -4 in-tangent on the second
+# are what make it overshoot).
+#
+# Measured on this scene at 0.25 s (tolerance 6, background #0b1020):
+#   step    x 266..373, centroid 319.5
+#   linear  x 293..400, centroid 346.5
+#   cubic   x 322..430, centroid 376.1
+at = 0.25
+
+size = [640, 400]
+
+[[samples]]
+name = "background"
+at = [4, 4]
+color = "#0b1020"
+
+# The spline's cube spans x 322..430 — 415 is inside it and past the line's
+# right edge (400), which is the overshoot made visible.
+[[samples]]
+name = "the spline has overshot the line"
+at = [415, 200]
+color = "#ffffff"
+# And it is not back at the line's column yet: 280 is outside this cube.
+[[samples]]
+name = "and it never sat at the start"
+at = [280, 200]
+color = "#0b1020"
+
+[[counts]]
+name = "the cube"
+color = "#ffffff"
+at_least = 10000
+at_most = 13000
