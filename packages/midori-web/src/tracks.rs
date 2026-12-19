@@ -37,7 +37,7 @@ pub struct Track {
 /// Where a node stands without any track, per axis.
 ///
 /// A track that moves one axis must not zero the other two: `scene::frame`
-/// replaces the whole translation with what `position_of` answers, so a `[x, 0,
+/// writes each transform part from what `pose_at` answers, so a `[x, 0,
 /// 0]` answer for a node placed at `y = 1.4` would drop it onto the ground. The
 /// still position is the base, and only the tracked axes are overwritten.
 #[derive(Debug, Clone, Copy)]
@@ -192,25 +192,25 @@ impl Tracks {
         self.tracks.is_empty()
     }
 
-    /// Where `node` is at `seconds`, from the tracks that move its translation.
-    ///
-    /// Tracks on the same node and axis are **blended** the way the native
-    /// renderer blends them: the weighted mean of what each says, so half
-    /// walking and half running is a real answer rather than whichever track
-    /// came first. A track with no keys says nothing.
     /// Where `node` stands at `seconds`, from whichever of its three transform
     /// parts a track speaks for. A part no track moves is `None`, so `scene`
     /// keeps the value `[nodes.transform]` wrote — the same rule the native
     /// renderer's `if let Some(value) = blend(..)` follows per axis.
     ///
+    /// Tracks on the same node, property and axis are **blended** the way the
+    /// native renderer blends them: the weighted mean of what each says, so half
+    /// walking and half running is a real answer rather than whichever track
+    /// came first. A track with no weight says nothing.
+    ///
     /// One difference from native, measured by the adversarial seat: native
     /// reads its Euler basis back from the mounted quaternion
     /// (`rotation.to_euler(XYZ)`), while this reader starts from the document's
-    /// own `[rx, ry, rz]`. For a document whose y component is inside ±π/2 the
-    /// two agree; outside it `to_euler` picks a canonical branch and a track on
-    /// one axis moves the other two as well. The repository's scenes sit inside
-    /// that range (the seat measured 0.0 difference on `cube-turn.toml` and on
-    /// `scenes/threejs/webgl_geometry_cube/scene.toml`).
+    /// own `[rx, ry, rz]`. The two agree while the document's y rotation stays
+    /// strictly inside ±π/2 and away from gimbal lock; at ±π/2 itself `to_euler`
+    /// switches branch (the seat measured a 0.36 difference on `y = π/2` and
+    /// none at all on x or z wrapping past ±π, which is the same rotation
+    /// spelled another way). Every scene in the repository with a rotation
+    /// track sits inside the agreeing range.
     pub fn pose_at(&self, node: &str, seconds: f64) -> Pose {
         let base = self.bases.get(node).copied().unwrap_or_default();
         Pose {
@@ -280,7 +280,7 @@ impl Tracks {
         let first = self
             .tracks
             .iter()
-            .find(|t| t.property == Property::Position)?;
+            .find(|t| t.property == Property::Position && t.weight > 0.0)?;
         self.position_at(&first.target, seconds)
     }
 
@@ -404,7 +404,7 @@ mod tests {
     }
 
     // A track that moves one axis must not zero the other two. `scene::frame`
-    // replaces the whole translation with what `position_of` answers, so a
+    // writes each transform part from what `pose_at` answers, so a
     // `[x, 0, 0]` answer for a node placed at y = 1.4 drops it onto the ground —
     // measured while wiring this: the first cut answered `[x, 0, 0]` and the
     // cube fell to y = 0 the moment a track moved its x.
@@ -835,6 +835,37 @@ mod tests {
         assert_eq!(tracks.len(), 1, "the track parses: check allows weight 0");
         assert_eq!(tracks.translation_tracks(), 0, "but it cannot answer");
         assert_eq!(tracks.tracked_position(0.0), None);
+    }
+
+    // The count and the lookup agree on which tracks can answer: a zero-weight
+    // translation track on one node, leading a real one on another. Before the
+    // filter reached `tracked_position` too, the count said 1 and the lookup
+    // found the zero-weight track first and answered nothing — `data-tracks: 1`
+    // with an empty `data-track`, the false failure this pair exists to avoid
+    // (the adversarial seat measured it).
+    #[test]
+    fn a_zero_weight_track_leading_another_node_is_skipped_by_the_lookup() {
+        let text = concat!(
+            "schema = 1\nid = \"lead\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"dead\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"a\"\naxis = \"x\"\nkeys = [[0.0, 1.0]]\nweight = 0.0\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"live\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"b\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\nweight = 1.0\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(
+            tracks.translation_tracks(),
+            1,
+            "the dead one is not counted"
+        );
+        let found = tracks.tracked_position(0.0).expect("the live one is found");
+        assert!(
+            (found[0] - 5.0).abs() < 1e-9,
+            "and it is b's 5.0: {found:?}"
+        );
     }
 
     // A node no track names is still where the document put it.
