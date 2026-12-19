@@ -263,12 +263,13 @@ impl Tracks {
             .count()
     }
 
-    /// The position of the first tracked node at `seconds`, for the page to
-    /// read. `None` when the document has no track — which is what a still
-    /// scene answers, so a page can tell the two apart.
+    /// The position of the first node a translation track moves, at `seconds`,
+    /// for the page to read. `None` when no track moves a translation — a still
+    /// scene, or one whose only tracks turn or scale — which is what lets a page
+    /// tell "nothing moves" from "the clock is not running".
     ///
     /// The probe uses this: `data-clock` proves the clock runs, but not that it
-    /// reaches a curve (routing `position_at` back to `None` leaves the clock
+    /// reaches a curve (routing `pose_at` back to `STILL` leaves the clock
     /// advancing). This number changes only when a track does.
     pub fn tracked_position(&self, seconds: f64) -> Option<[f64; 3]> {
         // The first track that moves a TRANSLATION, not simply the first track.
