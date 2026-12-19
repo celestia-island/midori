@@ -122,15 +122,10 @@ pub fn euler_xyz_to_quaternion(r: [f32; 3]) -> [f32; 4] {
     ]
 }
 
-/// Build the frame from the document and a clock, through a `position_of`
-/// lookup the caller supplies: the anim maths live in `midori-anim-core`, which
-/// this crate does not depend on yet — the lookup is where they will plug in,
-/// and until then the boot answers `None` for every node.
-pub fn frame(
-    doc: &SceneDocument,
-    at: f64,
-    position_of: &dyn Fn(&str) -> Option<[f64; 3]>,
-) -> Frame {
+/// Build the frame from the document and a clock, through a `pose_of` lookup the
+/// caller supplies: the anim maths live in `midori-anim-core`, and `tracks`
+/// answers the lookup from the document's own track nodes.
+pub fn frame(doc: &SceneDocument, at: f64, pose_of: &dyn Fn(&str) -> crate::tracks::Pose) -> Frame {
     let (width, height) = doc
         .window
         .as_ref()
@@ -200,9 +195,30 @@ pub fn frame(
                     .as_ref()
                     .map(transform_matrix)
                     .unwrap_or(crate::math::Mat4::IDENTITY.0);
-                // A track moves the node: its answer replaces the translation.
-                if let Some([x, y, z]) = position_of(&node.id) {
+                // A track moves the node: each part it speaks for replaces that
+                // part of the transform, and a part no track moves keeps what
+                // `[nodes.transform]` wrote (the native renderer's per-axis rule).
+                let pose = pose_of(&node.id);
+                if let Some([x, y, z]) = pose.position {
                     model[3] = [x as f32, y as f32, z as f32, 1.0];
+                }
+                if pose.rotate.is_some() || pose.scale.is_some() {
+                    let base_rotate = node
+                        .transform
+                        .as_ref()
+                        .map(|t| t.rotate)
+                        .unwrap_or([0.0; 3]);
+                    let base_scale = node.transform.as_ref().map(|t| t.scale).unwrap_or([1.0; 3]);
+                    let rotate = pose.rotate.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32]);
+                    let scale = pose.scale.map(|s| [s[0] as f32, s[1] as f32, s[2] as f32]);
+                    let composed = TransformSpec {
+                        x: model[3][0],
+                        y: model[3][1],
+                        z: model[3][2],
+                        rotate: rotate.unwrap_or(base_rotate),
+                        scale: scale.unwrap_or(base_scale),
+                    };
+                    model = transform_matrix(&composed);
                 }
                 // `ModelConfig` spells the colour `color`; it has no `tint` and
                 // no `base_color`, and its own `deny_unknown_fields` would refuse
@@ -245,8 +261,8 @@ pub fn frame(
 mod tests {
     use super::*;
 
-    fn no_tracks(_: &str) -> Option<[f64; 3]> {
-        None
+    fn no_tracks(_: &str) -> crate::tracks::Pose {
+        crate::tracks::Pose::STILL
     }
 
     #[test]
@@ -332,11 +348,92 @@ mod tests {
         let f = frame(&doc, 0.0, &no_tracks);
         assert_eq!(f.draws[0].base_color, [0.8, 0.8, 0.8, 1.0]);
     }
+
+    // The draw list has to carry a rotation/scale track into the model matrix,
+    // not merely into a `Pose`: a `Pose` that `frame` ignores is the same bug
+    // one layer up. This drives `frame` with a rotation track and reads the
+    // matrix's basis vectors — a 90-degree turn about y maps +x onto -z.
+    #[test]
+    fn a_rotation_track_reaches_the_model_matrix() {
+        let text = concat!(
+            "schema = 1\nid = \"turn\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"t\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"rotation\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        // Quarter turn about y: +x maps onto -z (column-major: model[2][0] = -1).
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let f = frame(&doc, 0.0, &|_| crate::tracks::Pose {
+            position: None,
+            rotate: Some([0.0, quarter, 0.0]),
+            scale: None,
+        });
+        let m = f.draws[0].model;
+        // The matrix is column-major: column 0 is where +x lands.
+        assert!(
+            m[0][2] < -0.99,
+            "+x lands on -z under a quarter turn: {m:?}"
+        );
+        assert!(m[0][0].abs() < 0.01, "and not on +x: {m:?}");
+    }
+
+    #[test]
+    fn a_scale_track_reaches_the_model_matrix() {
+        let text = concat!(
+            "schema = 1\nid = \"grow\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"s\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 1.0]]\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let f = frame(&doc, 0.0, &|_| crate::tracks::Pose {
+            position: None,
+            rotate: None,
+            scale: Some([3.0, 2.0, 1.0]),
+        });
+        let m = f.draws[0].model;
+        assert!((m[0][0] - 3.0).abs() < 1e-6, "x scale in the matrix: {m:?}");
+        assert!((m[1][1] - 2.0).abs() < 1e-6, "y scale in the matrix: {m:?}");
+        assert!((m[2][2] - 1.0).abs() < 1e-6, "z scale in the matrix: {m:?}");
+    }
+
+    // The same through `frame`: a picky difference, but the matrix is where a
+    // zero scale actually makes the model vanish.
+    #[test]
+    fn a_scale_track_on_a_transformless_node_does_not_collapse_the_matrix() {
+        let text = concat!(
+            "schema = 1\nid = \"collapse\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"s\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 2.0]]\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let tracks = crate::tracks::Tracks::of(&doc);
+        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0));
+        let m = f.draws[0].model;
+        assert!((m[0][0] - 2.0).abs() < 1e-6, "x scale: {m:?}");
+        assert!(
+            (m[1][1] - 1.0).abs() < 1e-6,
+            "y must stay 1, not collapse to 0: {m:?}"
+        );
+        assert!((m[2][2] - 1.0).abs() < 1e-6, "z likewise: {m:?}");
+    }
+
     #[test]
     fn a_track_s_position_replaces_the_model_s_translation() {
         let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
         let doc = SceneDocument::from_text(&text).unwrap();
-        let f = frame(&doc, 0.5, &|id| (id == "shape").then_some([1.0, 2.0, 3.0]));
+        let f = frame(&doc, 0.5, &|id| {
+            if id == "shape" {
+                crate::tracks::Pose {
+                    position: Some([1.0, 2.0, 3.0]),
+                    ..crate::tracks::Pose::STILL
+                }
+            } else {
+                crate::tracks::Pose::STILL
+            }
+        });
         assert_eq!(f.draws[0].model[3], [1.0, 2.0, 3.0, 1.0]);
     }
 }

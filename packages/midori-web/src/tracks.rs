@@ -2,7 +2,7 @@
 //! list can ask: given a node id and a clock, where is it?
 //!
 //! The maths are `midori-anim-core`'s. This module is the join: it parses the
-//! track nodes out of the document once, and answers `position_of` for the
+//! track nodes out of the document once, and answers `pose_of` for the
 //! frame being built. Until this existed the web renderer answered `None` for
 //! every node — the clock was 0 and no curve was read, which is why a scene
 //! with a track drew its first key and never moved.
@@ -37,12 +37,51 @@ pub struct Track {
 /// Where a node stands without any track, per axis.
 ///
 /// A track that moves one axis must not zero the other two: `scene::frame`
-/// replaces the whole translation with what `position_of` answers, so a `[x, 0,
+/// writes each transform part from what `pose_at` answers, so a `[x, 0,
 /// 0]` answer for a node placed at `y = 1.4` would drop it onto the ground. The
 /// still position is the base, and only the tracked axes are overwritten.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Base {
     position: [f64; 3],
+    /// Intrinsic x-y-z Euler radians, as the document writes them.
+    rotate: [f64; 3],
+    scale: [f64; 3],
+}
+
+impl Default for Base {
+    /// A node with no `[nodes.transform]` stands at the origin, unrotated, at
+    /// **unit** scale — the native renderer's `Transform::default()`. Deriving
+    /// `Default` would give scale `[0.0; 3]`, and a node with only an x scale
+    /// track would answer `Some([v, 0, 0])`: the model collapses to a plane and
+    /// disappears. Measured by both the adversarial and the mutation seat.
+    fn default() -> Self {
+        Base {
+            position: [0.0; 3],
+            rotate: [0.0; 3],
+            scale: [1.0; 3],
+        }
+    }
+}
+
+/// What a node looks like at one instant: the three parts of its transform a
+/// track can move. `None` in a field means no track speaks for it, and the
+/// document's own `[nodes.transform]` value stands.
+#[allow(missing_docs)] // a field is its own name
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    pub position: Option<[f64; 3]>,
+    pub rotate: Option<[f64; 3]>,
+    pub scale: Option<[f64; 3]>,
+}
+
+impl Pose {
+    /// No track speaks for any part of the transform: the document's own
+    /// `[nodes.transform]` stands.
+    pub const STILL: Pose = Pose {
+        position: None,
+        rotate: None,
+        scale: None,
+    };
 }
 
 /// What the document says moves, parsed once.
@@ -68,6 +107,16 @@ impl Tracks {
                     node.id.clone(),
                     Base {
                         position: [transform.x as f64, transform.y as f64, transform.z as f64],
+                        rotate: [
+                            transform.rotate[0] as f64,
+                            transform.rotate[1] as f64,
+                            transform.rotate[2] as f64,
+                        ],
+                        scale: [
+                            transform.scale[0] as f64,
+                            transform.scale[1] as f64,
+                            transform.scale[2] as f64,
+                        ],
                     },
                 );
             }
@@ -143,44 +192,96 @@ impl Tracks {
         self.tracks.is_empty()
     }
 
-    /// Where `node` is at `seconds`, from the tracks that move its translation.
+    /// Where `node` stands at `seconds`, from whichever of its three transform
+    /// parts a track speaks for. A part no track moves is `None`, so `scene`
+    /// keeps the value `[nodes.transform]` wrote — the same rule the native
+    /// renderer's `if let Some(value) = blend(..)` follows per axis.
     ///
-    /// Tracks on the same node and axis are **blended** the way the native
-    /// renderer blends them: the weighted mean of what each says, so half
+    /// Tracks on the same node, property and axis are **blended** the way the
+    /// native renderer blends them: the weighted mean of what each says, so half
     /// walking and half running is a real answer rather than whichever track
-    /// came first. A track with no keys says nothing.
-    pub fn position_at(&self, node: &str, seconds: f64) -> Option<[f64; 3]> {
-        let base = self.bases.get(node).map(|b| b.position).unwrap_or([0.0; 3]);
-        let axes = [Axis::X, Axis::Y, Axis::Z];
+    /// came first. A track with no weight says nothing.
+    ///
+    /// One difference from native, measured by the adversarial seat: native
+    /// reads its Euler basis back from the mounted quaternion
+    /// (`rotation.to_euler(XYZ)`), while this reader starts from the document's
+    /// own `[rx, ry, rz]`. The two agree while the document's y rotation stays
+    /// strictly inside ±π/2 and away from gimbal lock; at ±π/2 itself `to_euler`
+    /// switches branch (the seat measured a 0.36 difference on `y = π/2` and
+    /// none at all on x or z wrapping past ±π, which is the same rotation
+    /// spelled another way). Every scene in the repository with a rotation
+    /// track sits inside the agreeing range.
+    pub fn pose_at(&self, node: &str, seconds: f64) -> Pose {
+        let base = self.bases.get(node).copied().unwrap_or_default();
+        Pose {
+            position: self.blend_axes(node, Property::Position, base.position, seconds),
+            rotate: self.blend_axes(node, Property::Rotation, base.rotate, seconds),
+            scale: self.blend_axes(node, Property::Scale, base.scale, seconds),
+        }
+    }
+
+    /// One transform part, blended axis by axis over `base`. `None` when no
+    /// track moves any of its three axes.
+    fn blend_axes(
+        &self,
+        node: &str,
+        property: Property,
+        base: [f64; 3],
+        seconds: f64,
+    ) -> Option<[f64; 3]> {
         let mut out = base;
         let mut any = false;
-        for (index, axis) in axes.iter().enumerate() {
-            if let Some(value) = self.blend(node, Property::Position, *axis, seconds) {
+        for (index, axis) in [Axis::X, Axis::Y, Axis::Z].iter().enumerate() {
+            if let Some(value) = self.blend(node, property, *axis, seconds) {
                 out[index] = value;
                 any = true;
             }
         }
-        // No track moves this node's translation: `None`, so `scene::frame` keeps
-        // the transform the dispatcher read from `[nodes.transform]`.
         any.then_some(out)
     }
 
-    /// The position of the first tracked node at `seconds`, for the page to
-    /// read. `None` when the document has no track — which is what a still
-    /// scene answers, so a page can tell the two apart.
+    /// The translation alone, for the callers that only ask for that part.
+    pub fn position_at(&self, node: &str, seconds: f64) -> Option<[f64; 3]> {
+        self.pose_at(node, seconds).position
+    }
+
+    /// How many tracks move a translation — the ones `data-track` speaks for.
+    ///
+    /// Not `len()`: a scene whose only track turns or grows its model has tracks
+    /// and no position to report, so a page comparing `data-track` against the
+    /// total would call a working rotation track broken (measured on
+    /// `scenes/cube-turn.toml`).
+    pub fn translation_tracks(&self) -> usize {
+        // The same filter `blend` applies: a track that carries no weight is
+        // skipped there (`weight <= 0.0`), so counting it here would make the
+        // page's "how many can answer" disagree with "how many did" — a
+        // `weight = 0.0` translation track passes `check` and answers nothing,
+        // which the adversarial seat measured as a false failure in the lane.
+        self.tracks
+            .iter()
+            .filter(|t| t.property == Property::Position && t.weight > 0.0)
+            .count()
+    }
+
+    /// The position of the first node a translation track moves, at `seconds`,
+    /// for the page to read. `None` when no track moves a translation — a still
+    /// scene, or one whose only tracks turn or scale — which is what lets a page
+    /// tell "nothing moves" from "the clock is not running".
     ///
     /// The probe uses this: `data-clock` proves the clock runs, but not that it
-    /// reaches a curve (routing `position_at` back to `None` leaves the clock
+    /// reaches a curve (routing `pose_at` back to `STILL` leaves the clock
     /// advancing). This number changes only when a track does.
     pub fn tracked_position(&self, seconds: f64) -> Option<[f64; 3]> {
-        let first = self.tracks.first()?;
-        // The first track's target, whatever its property. A `rotation` track
-        // leading the document would answer `None` here while the document does
-        // carry a track — a page reading this would see "a track that read
-        // nothing" rather than "a track that reads something else". No scene in
-        // the crate leads with a rotation track, so it is unreachable today; the
-        // fix when it matters is to take the first track whose property is
-        // `Position`.
+        // The first track that moves a TRANSLATION, not simply the first track.
+        // A `rotation` track leading the document answers `None` to a position
+        // question while the document does carry a track — a page reading this
+        // would see "a track that read nothing" rather than "a track that reads
+        // something else". Measured on `scenes/cube-turn.toml`, whose only track
+        // is a rotation: it made the browser lane fail before this filter.
+        let first = self
+            .tracks
+            .iter()
+            .find(|t| t.property == Property::Position && t.weight > 0.0)?;
         self.position_at(&first.target, seconds)
     }
 
@@ -304,7 +405,7 @@ mod tests {
     }
 
     // A track that moves one axis must not zero the other two. `scene::frame`
-    // replaces the whole translation with what `position_of` answers, so a
+    // writes each transform part from what `pose_at` answers, so a
     // `[x, 0, 0]` answer for a node placed at y = 1.4 drops it onto the ground —
     // measured while wiring this: the first cut answered `[x, 0, 0]` and the
     // cube fell to y = 0 the moment a track moved its x.
@@ -551,6 +652,221 @@ mod tests {
         let tracks = Tracks::of(&doc(text));
         assert_eq!(tracks.len(), 0, "an empty vector is refused, not read as 0");
         assert_eq!(tracks.position_at("box", 0.0), None);
+    }
+
+    // A rotation track writes an axis of the node's Euler rotation; a scale
+    // track writes an axis of its size. Neither was read before this slice:
+    // `position_at` only ever asked for `Property::Position`, so a scene that
+    // turned or grew its model drew it still.
+    #[test]
+    fn a_rotation_track_turns_the_node() {
+        let text = concat!(
+            "schema = 1\nid = \"turn\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"t\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"rotation\"\naxis = \"y\"\n",
+            "keys = [[0.0, 0.0], [2.0, 3.14159265358979]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at0 = tracks.pose_at("box", 0.0);
+        assert!(at0.rotate.is_some(), "the rotation track speaks: {at0:?}");
+        assert!(at0.rotate.unwrap()[1].abs() < 1e-9, "0 at 0s: {at0:?}");
+        let at2 = tracks.pose_at("box", 2.0);
+        let y = at2.rotate.expect("still a rotation")[1];
+        assert!((y - std::f64::consts::PI).abs() < 1e-6, "pi at 2s: {y}");
+        // And the position is untouched: no track moves it.
+        assert!(at0.position.is_none(), "no position track: {at0:?}");
+    }
+
+    #[test]
+    fn a_scale_track_grows_the_node() {
+        let text = concat!(
+            "schema = 1\nid = \"grow\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"s\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 1.0], [2.0, 3.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at0 = tracks.pose_at("box", 0.0);
+        assert!(
+            (at0.scale.expect("a scale")[0] - 1.0).abs() < 1e-9,
+            "1 at 0s: {at0:?}"
+        );
+        let at2 = tracks.pose_at("box", 2.0);
+        assert!(
+            (at2.scale.expect("a scale")[0] - 3.0).abs() < 1e-9,
+            "3 at 2s: {at2:?}"
+        );
+    }
+
+    // A part no track moves keeps the document's own value: the rotation track
+    // above must not zero the scale the document wrote, and vice versa.
+    #[test]
+    fn a_track_leaves_the_parts_it_does_not_move_alone() {
+        let text = concat!(
+            "schema = 1\nid = \"parts\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\n",
+            "scale = [2.0, 2.0, 2.0]\nrotate = [0.0, 0.5, 0.0]\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"t\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"rotation\"\naxis = \"y\"\nkeys = [[0.0, 1.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let pose = tracks.pose_at("box", 0.0);
+        assert!((pose.rotate.expect("the track turns it")[1] - 1.0).abs() < 1e-9);
+        assert!(
+            pose.scale.is_none(),
+            "no scale track: the document's 2.0 stands"
+        );
+        assert!(pose.position.is_none(), "and no position track either");
+    }
+
+    // The crate's own `scenes/cube-turn.toml`, the document the browser lane
+    // swaps in to see a rotation track reach the picture. Read it here so it
+    // cannot rot: the spin is about y from 0 to a quarter turn over two
+    // seconds, and the document also gives the cube a still rotation about x
+    // so the turn is visible on a symmetric cube.
+    #[test]
+    fn the_crate_s_own_turn_scene_turns_the_cube() {
+        let text = std::fs::read_to_string("scenes/cube-turn.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "one anim.track, turning the cube");
+        let at = |t: f64| tracks.pose_at("cube", t);
+        let start = at(0.0);
+        let middle = at(1.0);
+        assert!(
+            (start.rotate.expect("the track speaks")[1] - 0.0).abs() < 1e-9,
+            "0 at 0s: {start:?}"
+        );
+        let y = middle.rotate.expect("and at 1s")[1];
+        // Half of the document's own end value (the scene writes 1.5708, not
+        // pi/2, so its half is 0.7854): read it from the scene rather than
+        // writing the number a second time.
+        let end = tracks
+            .pose_at("cube", 2.0)
+            .rotate
+            .expect("the track answers at 2s")[1];
+        assert!(
+            (y - end / 2.0).abs() < 1e-9,
+            "half of the end value: {y} vs {end}"
+        );
+        // `pose.rotate` is the node's WHOLE Euler rotation: the track's answer
+        // for y, the document's still value (0.6 about x, 0.4 about z) for the
+        // axes no track moves. That is what `scene` composes, so the document's
+        // tilt survives the spin.
+        let whole = start.rotate.expect("speaks");
+        assert!(
+            (whole[0] - 0.6).abs() < 1e-6,
+            "x keeps the document's 0.6: {whole:?}"
+        );
+        assert!(
+            (whole[2] - 0.4).abs() < 1e-6,
+            "z keeps the document's 0.4: {whole:?}"
+        );
+    }
+
+    // A node with no `[nodes.transform]` stands at unit scale. The first cut
+    // derived `Default` for `Base`, which makes scale `[0.0; 3]`: a node with
+    // only an x scale track answered `Some([v, 0, 0])` and the model collapsed
+    // to a plane — the adversarial and the mutation seats each measured it.
+    #[test]
+    fn a_node_with_no_transform_keeps_unit_scale() {
+        let text = concat!(
+            "schema = 1\nid = \"nobase\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"s\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 2.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let pose = tracks.pose_at("box", 0.0);
+        let scale = pose.scale.expect("the track moves x");
+        assert!((scale[0] - 2.0).abs() < 1e-9, "x is the track's: {scale:?}");
+        assert!(
+            (scale[1] - 1.0).abs() < 1e-9,
+            "y is unit, not zero: {scale:?}"
+        );
+        assert!(
+            (scale[2] - 1.0).abs() < 1e-9,
+            "z is unit, not zero: {scale:?}"
+        );
+    }
+
+    // The two predicates the browser lane reads: how many tracks can answer a
+    // translation, and which node's translation they answer. Both were additions
+    // of the W3d delta with no unit test — the adversarial seat mutated each one
+    // back and got 45 green.
+    #[test]
+    fn the_translation_predicates_count_and_pick_position_tracks_only() {
+        // One rotation track first, then one translation track: the count is 1
+        // (not 2) and the position lookup finds the second node, not the first.
+        let text = concat!(
+            "schema = 1\nid = \"preds\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"turn\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"a\"\nproperty = \"rotation\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"slide\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"b\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 2, "both tracks are in the document");
+        assert_eq!(
+            tracks.translation_tracks(),
+            1,
+            "only one moves a translation"
+        );
+        let p = tracks.tracked_position(0.0).expect("the slide answers");
+        assert!(
+            (p[0] - 5.0).abs() < 1e-9,
+            "and it is node b's 5.0, not a's: {p:?}"
+        );
+    }
+
+    // A `weight = 0.0` translation track passes `check` and answers nothing, so
+    // it must not be counted: counting it made the browser lane expect a
+    // position the blend could not give (the adversarial seat measured that).
+    #[test]
+    fn a_zero_weight_translation_track_is_not_counted() {
+        let text = concat!(
+            "schema = 1\nid = \"zerow\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"z\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\nweight = 0.0\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 1, "the track parses: check allows weight 0");
+        assert_eq!(tracks.translation_tracks(), 0, "but it cannot answer");
+        assert_eq!(tracks.tracked_position(0.0), None);
+    }
+
+    // The count and the lookup agree on which tracks can answer: a zero-weight
+    // translation track on one node, leading a real one on another. Before the
+    // filter reached `tracked_position` too, the count said 1 and the lookup
+    // found the zero-weight track first and answered nothing — `data-tracks: 1`
+    // with an empty `data-track`, the false failure this pair exists to avoid
+    // (the adversarial seat measured it).
+    #[test]
+    fn a_zero_weight_track_leading_another_node_is_skipped_by_the_lookup() {
+        let text = concat!(
+            "schema = 1\nid = \"lead\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"dead\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"a\"\naxis = \"x\"\nkeys = [[0.0, 1.0]]\nweight = 0.0\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"live\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"b\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\nweight = 1.0\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(
+            tracks.translation_tracks(),
+            1,
+            "the dead one is not counted"
+        );
+        let found = tracks.tracked_position(0.0).expect("the live one is found");
+        assert!(
+            (found[0] - 5.0).abs() < 1e-9,
+            "and it is b's 5.0: {found:?}"
+        );
     }
 
     // A node no track names is still where the document put it.

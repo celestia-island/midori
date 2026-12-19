@@ -305,7 +305,7 @@ mod tests {
 
     fn frame_of(scene: &str) -> crate::scene::Frame {
         let doc = midori_scene::SceneDocument::from_text(scene).unwrap();
-        scene::frame(&doc, 0.0, &|_| None)
+        scene::frame(&doc, 0.0, &|_| crate::tracks::Pose::STILL)
     }
 
     #[test]

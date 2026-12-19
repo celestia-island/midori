@@ -87,7 +87,7 @@ fn ready(gl: HostGl, text: &str) -> Result<(), String> {
     // first frame now; the frames after it come from `request_animation_frame`.
     // The canvas was mounted at a default size before the scene arrived, and a
     // viewport larger than the drawing buffer clips the frame to its corner.
-    let frame = scene::frame(&document, 0.0, &|_| None);
+    let frame = scene::frame(&document, 0.0, &|_| crate::tracks::Pose::STILL);
     gl.resize(frame.width, frame.height);
     gl.platform()
         .webgl_viewport(gl.context(), 0, 0, frame.width as i32, frame.height as i32);
@@ -133,7 +133,7 @@ fn draw_now() {
         if let Some(state) = s.borrow().as_ref() {
             let at = state.clock.get();
             let tracks = &state.tracks;
-            let frame = scene::frame(&state.document, at, &|node| tracks.position_at(node, at));
+            let frame = scene::frame(&state.document, at, &|node| tracks.pose_at(node, at));
             draw_frame(
                 &state.gl,
                 &state.program,
@@ -165,14 +165,15 @@ fn draw_now() {
             // a curve: routing `position_at` back to `None` (the bug this slice
             // replaced) leaves the clock advancing and the frames counting. This
             // is the number a track answers.
-            // How many tracks the document carries, so the page can tell a still
-            // scene from one whose tracks answered nothing: `data-track` is empty
-            // in both cases, and a lane that only reads the attribute would call
-            // a broken track green.
+            // How many tracks can move a TRANSLATION, so the page can tell a
+            // still scene from one whose translation tracks answered nothing:
+            // `data-track` is empty in both cases, and a lane that only reads the
+            // attribute would call a broken track green. Not the total: a scene
+            // whose only track turns its model carries tracks and no translation.
             state.gl.platform().set_attribute(
                 &canvas,
                 "data-tracks",
-                &state.tracks.len().to_string(),
+                &state.tracks.translation_tracks().to_string(),
             );
             let tracked = state
                 .tracks
