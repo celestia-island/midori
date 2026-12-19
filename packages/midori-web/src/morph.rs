@@ -239,6 +239,27 @@ keys = [[0.0, 0.0], [2.0, 1.0]]
         assert!(close(&weights(&doc, "shape", 1.0), &[0.0, 0.5]));
     }
 
+    // A name is matched exactly, as native matches it: `WIDE` is not `wide`,
+    // and a track that spells it in another case drives nothing rather than
+    // guessing at the file's intent.
+    // MUT:names-case-insensitive — comparing with `eq_ignore_ascii_case` reds
+    // this.
+    #[test]
+    fn a_name_is_matched_exactly_not_case_folded() {
+        let text = concat!(
+            "schema = 1\nid = \"shout\"\n\n",
+            "[[nodes]]\nid = \"shape\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"morph.glb\"\n\n",
+            "[[nodes]]\nid = \"bellow\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"shape\"\ntarget_name = \"WIDE\"\nkeys = [[0.0, 1.0]]\n",
+        );
+        let doc = doc(text);
+        assert!(
+            close(&weights(&doc, "shape", 0.0), &[0.0, 0.0]),
+            "a name in the wrong case names nothing: {:?}",
+            weights(&doc, "shape", 0.0)
+        );
+    }
+
     // The index spelling drives the same slot the name does, and a
     // name-addressed track and an index-addressed one on the same target
     // blend in ONE bucket — not two, each blended alone with the last write

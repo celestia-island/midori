@@ -581,6 +581,9 @@ mod tests {
         /// A name list written verbatim, for the shapes `names` cannot spell
         /// (a non-string entry, say). Wins over `names` when set.
         raw_names: Option<(&'static str, &'static str)>,
+        /// The primitive's own name list, written verbatim, for the test that
+        /// both places carry one.
+        raw_prim_names: Option<&'static str>,
         /// Whether each target also carries a NORMAL delta.
         normals: bool,
         /// A slot whose POSITION delta has three vertices, not eight.
@@ -678,7 +681,12 @@ mod tests {
         } else {
             ""
         };
-        let on_primitive = if rides_on == Some("primitive") {
+        let written_prim = spec
+            .raw_prim_names
+            .map(|raw| format!(r#""extras":{{"targetNames":{raw}}},"#));
+        let on_primitive = if let Some(prim) = &written_prim {
+            prim.as_str()
+        } else if rides_on == Some("primitive") {
             names.as_str()
         } else {
             ""
@@ -781,6 +789,50 @@ mod tests {
             "and a clean list is still read"
         );
     }
+    // The mesh's `extras.targetNames` wins when both places carry one: the
+    // specification puts the list on the mesh, and the primitive is only a
+    // fallback for a file that has none.
+    // MUT:primitive-beats-mesh — flipping the order reds this.
+    #[test]
+    fn the_mesh_s_name_list_wins_over_the_primitive_s() {
+        let reader = |raw: &'static str, prim: &'static str| {
+            let spec = Spec {
+                targets: 2,
+                raw_names: Some(("mesh", raw)),
+                raw_prim_names: Some(prim),
+                ..Spec::default()
+            };
+            let mesh = read_mesh(&glb_of(&spec)).unwrap();
+            mesh.morph_targets
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reader(r#"["tall", "wide"]"#, r#"["a", "b"]"#),
+            vec![Some("tall".to_string()), Some("wide".to_string())],
+            "the mesh's list is the one read"
+        );
+    }
+
+    // The index list of `scenes/anim/morph.glb` is u32 (`componentType` 5125),
+    // and the reader has to decode it as four-byte integers: reading the same
+    // bytes two at a time gives twice as many values, every one of them
+    // wrong. The fixture's indices are 0..=7 over twelve triangles.
+    // MUT:u32-index-read-as-u16 — `read_u16` in the 5125 arm reds this.
+    #[test]
+    fn a_u32_index_list_is_decoded_four_bytes_at_a_time() {
+        let bytes = include_bytes!("../../../scenes/anim/morph.glb");
+        let mesh = read_mesh(bytes).unwrap();
+        assert_eq!(mesh.indices.len(), 36, "twelve triangles");
+        assert_eq!(*mesh.indices.iter().max().unwrap(), 7, "eight corners");
+        assert_eq!(
+            &mesh.indices[..6],
+            &[0, 1, 2, 0, 2, 3],
+            "the first two triangles"
+        );
+    }
+
     // The names ride on the mesh's `extras` in the fixture; some exporters put
     // them on the primitive instead, and a reader that looked only in one
     // place would draw a named document as if its targets were unnamed.

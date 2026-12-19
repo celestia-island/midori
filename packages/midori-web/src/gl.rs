@@ -320,7 +320,27 @@ pub mod recorder {
             Some(self.mint())
         }
         fn buffer(&self, target: u32, bytes: &[u8], usage: u32) -> Handle {
-            self.push(format!("buffer {target:#x} {} {usage:#x}", bytes.len()));
+            // The length, plus the sum of the SQUARES of the f32s when the
+            // bytes are whole floats: a morph buffer that carried the mesh's
+            // base positions instead of that target's deltas has the same
+            // length and the same plain sum (a symmetric cube sums to zero)
+            // but a different sum of squares — which is what the content test
+            // watches.
+            let squares: f32 = if bytes.len().is_multiple_of(4) {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_ne_bytes(*c))
+                    .map(|v| v * v)
+                    .sum()
+            } else {
+                f32::NAN
+            };
+            self.push(format!(
+                "buffer {target:#x} {} {usage:#x} q={squares:.3}",
+                bytes.len()
+            ));
             self.mint()
         }
         fn vertex_array(&self, p: Handle, n: Handle, i: Handle, morphs: &[Handle]) -> Handle {
@@ -481,6 +501,84 @@ mod tests {
         assert!(
             r.log().iter().any(|l| l.starts_with("clear")),
             "but it still cleared"
+        );
+    }
+
+    // The morph buffer carries the target's DELTA, not the mesh's base
+    // positions. Both are the same number of bytes, so a length assertion
+    // cannot tell them apart — but the recorder also fingerprints the content
+    // (the sum of its f32s), and the fixture's two sums are different numbers:
+    // the base corners are ±1 (sum 0) and each target's delta is [0, 1, 0] on
+    // every vertex (sum 8 for the fixture's eight corners).
+    // MUT:morph-buffer-uploads-positions — uploading `mesh.positions` into the
+    // target buffers reds this.
+    #[test]
+    fn a_morph_buffer_carries_the_target_s_delta_not_the_base_positions() {
+        let r = recorder::Recorder::default();
+        let mesh = morph_mesh();
+        MeshOnGpu::upload(&r, &mesh);
+        let buffers = lines_starting(&r, "buffer");
+        // position, normal, indices, tall, wide
+        assert_eq!(buffers.len(), 5, "{buffers:?}");
+        let delta_sum: f32 = mesh.morph_targets[0]
+            .positions
+            .iter()
+            .flatten()
+            .map(|v| v * v)
+            .sum();
+        let base_sum: f32 = mesh.positions.iter().flatten().map(|v| v * v).sum();
+        assert!(
+            (delta_sum - base_sum).abs() > 1.0,
+            "the two sums of squares differ: {delta_sum} vs {base_sum}"
+        );
+        assert!(
+            buffers[3].ends_with(&format!("q={delta_sum:.3}")),
+            "the first morph buffer is the delta ({delta_sum}): {}",
+            buffers[3]
+        );
+        assert!(
+            buffers[0].ends_with(&format!("q={base_sum:.3}")),
+            "and the position buffer is the mesh's positions ({base_sum}): {}",
+            buffers[0]
+        );
+        // And both buffers are the same size, so the length could not have
+        // told them apart: only the content did.
+        assert_eq!(
+            buffers[0].split_whitespace().nth(2),
+            buffers[3].split_whitespace().nth(2),
+            "same byte count: {:?} vs {:?}",
+            buffers[0],
+            buffers[3]
+        );
+    }
+
+    // A mesh whose indices need u32 is uploaded as u32 and drawn with
+    // UNSIGNED_INT, while a mesh that fits u16 keeps the narrow buffer — the
+    // reader opened 5125 for `scenes/anim/morph.glb`, and this is the half
+    // that decides what the GPU reads.
+    #[test]
+    fn an_index_above_u16_max_is_uploaded_as_u32_and_drawn_with_it() {
+        let r = recorder::Recorder::default();
+        let mut wide = morph_mesh();
+        wide.indices = vec![0, 1, 70_000];
+        let gpu = MeshOnGpu::upload(&r, &wide);
+        assert_eq!(gpu.index_type, consts::UNSIGNED_INT, "u32 index type");
+        assert_eq!(gpu.index_count, 3);
+        let buffers = lines_starting(&r, "buffer");
+        assert!(
+            buffers[2].contains(&format!("{} ", 3 * 4)),
+            "three u32 indices are 12 bytes: {}",
+            buffers[2]
+        );
+        // And a mesh that fits stays on the two-byte path.
+        let r = recorder::Recorder::default();
+        let narrow = morph_mesh();
+        assert!(narrow.indices.iter().all(|&i| i <= u16::MAX as u32));
+        let gpu = MeshOnGpu::upload(&r, &narrow);
+        assert_eq!(gpu.index_type, consts::UNSIGNED_SHORT);
+        assert!(
+            lines_starting(&r, "buffer")[2].contains(&format!("{} ", narrow.indices.len() * 2)),
+            "u16 indices are two bytes each"
         );
     }
 
