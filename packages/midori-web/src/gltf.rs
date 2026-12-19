@@ -25,7 +25,7 @@
 /// Four is a budget chosen here, not a limit of the API: a WebGL 2 context
 /// guarantees sixteen vertex attribute slots (WebGL 1 guarantees eight, and
 /// this program is `#version 300 es` on a `Webgl2` context). Position and
-/// normal hold two, these four hold six, and the eight left over are what a
+/// normal hold two, these four hold six, and the ten left over are what a
 /// later slice's `TEXCOORD_0`, tangent, colour and skin (joints and weights)
 /// will draw on. Raising the budget means a fifth `a_morph` attribute, its
 /// uniform and a fifth term in the vertex shader; no scene in this repository

@@ -8,10 +8,11 @@
 //! canvas, which is what `tools/wasip2_closure.py` holds it to.
 //!
 //! What it draws in this first cut: one `model.gltf` (a single primitive, PBR
-//! metallic-roughness, no textures, up to four morph targets), `light.directional`,
-//! `light.ambient`, a perspective `camera`, and the position a `anim.track` /
-//! `anim.vector` puts a node at. Skinning, textures, shadows, environments and
-//! the interface kinds are the next slices. `scene::frame` takes a `pose_of`
+//! metallic-roughness, no textures, up to four morph targets with their
+//! POSITION deltas applied and their NORMAL deltas read but not applied),
+//! `light.directional`, `light.ambient`, a perspective `camera`, and the position a
+//! `anim.track` / `anim.vector` puts a node at. Skinning, textures, shadows,
+//! environments and the interface kinds are the next slices. `scene::frame` takes a `pose_of`
 //! lookup and a `morph_of` lookup: `tracks::Tracks` answers the first from the
 //! document's `anim.track` and `anim.vector` nodes, and `morph::Morphs` the
 //! second from its `anim.morph` nodes, at the clock `boot` carries (the
