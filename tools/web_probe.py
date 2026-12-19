@@ -124,17 +124,22 @@ def selftest() -> int:
         if want == EXIT_FAILED and last.get("error") and last["error"] not in line:
             print(f"selftest: {name}: dropped the error line", file=sys.stderr)
             return EXIT_ENV
-    for before, after, want in [(6, 21, EXIT_OK), (6, 6, EXIT_FAILED), (9, 8, EXIT_FAILED)]:
+    loops = [(6, 21, EXIT_OK), (6, 6, EXIT_FAILED), (9, 8, EXIT_FAILED)]
+    for before, after, want in loops:
         got, line = verdict_loop(before, after)
         if got != want:
             print(f"selftest: loop {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
             return EXIT_ENV
-    for before, after, want in [(0.4, 1.4, EXIT_OK), (0.4, 0.4, EXIT_FAILED), (1.4, 0.4, EXIT_FAILED)]:
+    clocks = [(0.4, 1.4, EXIT_OK), (0.4, 0.4, EXIT_FAILED), (1.4, 0.4, EXIT_FAILED)]
+    for before, after, want in clocks:
         got, line = verdict_clock(before, after)
         if got != want:
             print(f"selftest: clock {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
             return EXIT_ENV
-    print(f"web_probe selftest: {len(cases) + 6} verdicts checked")
+    # Counted from the lists, not spelled out: emptying a case list while the
+    # number stayed put would report a check it did not make (the seam seat
+    # measured `+ 6` still printing 15 with the clock cases gone).
+    print(f"web_probe selftest: {len(cases) + len(loops) + len(clocks)} verdicts checked")
     return EXIT_OK
 
 
