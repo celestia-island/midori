@@ -230,6 +230,8 @@ pub enum GlbError {
     SkinWithoutWeights(usize),
     #[error("the primitive carries {0}; this reader reads one set of four")]
     ExtraJointSet(&'static str),
+    #[error("vertex {0}'s skin weights sum to {1}; glTF normalises them to 1")]
+    WeightSum(usize, f32),
 }
 
 /// A JSON value, read by hand: the glb's JSON is a few hundred bytes and one
@@ -665,6 +667,20 @@ fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
                     weights.len(),
                     positions.len(),
                 ));
+            }
+            // glTF normalises a vertex's four weights to sum to 1. The shader
+            // takes them as written, so a file that does not would shrink (or
+            // collapse) that vertex — refused by name rather than drawn smaller
+            // than the mesh says. The tolerance is a f32 exporter's rounding,
+            // not a licence: a quarter off is not a rounding.
+            //
+            // MUT:weight-sum-unchecked — dropping this loop reds
+            // `a_vertex_whose_weights_do_not_sum_to_one_is_refused`.
+            for (vertex, row) in weights.iter().enumerate() {
+                let sum: f32 = row.iter().sum();
+                if (sum - 1.0).abs() > 1e-3 {
+                    return Err(GlbError::WeightSum(vertex, sum));
+                }
             }
         }
     }
@@ -1596,6 +1612,8 @@ mod tests {
         attributes: bool,
         /// What vertex 0 names.
         vertex_joints: [u16; 4],
+        /// What vertex 0 weighs (vertices 1 and 2 weigh joint 0 at 1.0).
+        weights: [f32; 4],
     }
 
     impl Default for SkinSpec {
@@ -1609,6 +1627,7 @@ mod tests {
                 mesh_skin: Some(0),
                 attributes: true,
                 vertex_joints: [0, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
             }
         }
     }
@@ -1654,10 +1673,11 @@ mod tests {
                 .collect()
         };
         let joint = push(&mut bin, &mut views, &joint_bytes);
+        let weight_rows: [[f32; 4]; 3] = [spec.weights, [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
         let weight = push(
             &mut bin,
             &mut views,
-            &[[1.0f32, 0.0, 0.0, 0.0]; 3]
+            &weight_rows
                 .iter()
                 .flatten()
                 .flat_map(|f| f.to_le_bytes())
@@ -1894,6 +1914,32 @@ mod tests {
             read_glb(&skin_glb(&spec)).unwrap_err(),
             GlbError::ExtraJointSet("JOINTS_1")
         );
+    }
+
+    // glTF normalises a vertex's four weights to sum to 1. The shader takes
+    // them as written, so a vertex whose weights sum to 0.5 is drawn at half
+    // the distance from the model origin with nothing said; refused by name,
+    // with the vertex and the sum it gave.
+    //
+    // MUT:weight-sum-unchecked — dropping the sum loop reds this (the file is
+    // accepted and the vertex shrinks).
+    #[test]
+    fn a_vertex_whose_weights_do_not_sum_to_one_is_refused() {
+        let spec = SkinSpec {
+            weights: [0.5, 0.0, 0.0, 0.0],
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::WeightSum(0, 0.5)
+        );
+        // And an exporter's rounding is not a refusal: 0.9999999 sums to 1
+        // within the tolerance the reader allows.
+        let spec = SkinSpec {
+            weights: [0.9999, 0.0001, 0.0, 0.0],
+            ..SkinSpec::default()
+        };
+        assert!(read_glb(&skin_glb(&spec)).is_ok());
     }
 
     // glTF lets a skin omit inverseBindMatrices; the specification says the
