@@ -66,6 +66,20 @@ def verdict_loop(before, after):
     return (EXIT_OK if after > before else EXIT_FAILED), f"frames: {before} -> {after}"
 
 
+def verdict_track(before, after):
+    """The track has to reach a curve, not just run a clock.
+
+    `verdict_clock` proves the clock advances; routing `position_at` back to
+    `None` — the bug this slice replaced — leaves the clock advancing and the
+    frames counting. This compares what a track actually read at two samples.
+    """
+    if before and after and before != after:
+        return EXIT_OK, f"track: {before} -> {after}"
+    if not before and not after:
+        # No track in the document: a still scene, and nothing to compare.
+        return EXIT_OK, "track: none (the scene carries no anim.track)"
+    return EXIT_FAILED, f"track did not move: {before} -> {after}"
+
 def verdict_clock(before, after):
     """The scene clock has to be a clock.
 
@@ -139,7 +153,18 @@ def selftest() -> int:
     # Counted from the lists, not spelled out: emptying a case list while the
     # number stayed put would report a check it did not make (the seam seat
     # measured `+ 6` still printing 15 with the clock cases gone).
-    print(f"web_probe selftest: {len(cases) + len(loops) + len(clocks)} verdicts checked")
+    tracks = [
+        ([0.0, 1.0, 0.0], [0.5, 1.0, 0.0], EXIT_OK),
+        ([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], EXIT_FAILED),
+        ([], [], EXIT_OK),
+        ([], [0.5, 1.0, 0.0], EXIT_FAILED),
+    ]
+    for before, after, want in tracks:
+        got, line = verdict_track(before, after)
+        if got != want:
+            print(f"selftest: track {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
+            return EXIT_ENV
+    print(f"web_probe selftest: {len(cases) + len(loops) + len(clocks) + len(tracks)} verdicts checked")
     return EXIT_OK
 
 
@@ -199,6 +224,10 @@ PROBE = r"""
     // curves; a still scene carries it too, so a number that never moves is
     // either a still scene or a clock that is not wired.
     clock: Number(canvas.getAttribute('data-clock') || 0),
+    // What the tracks read at that clock, if the scene has any.
+    // An empty attribute means the scene has no track; `''.split(',')` is [''],
+    // which `Number` turns into [0] — a track that never moves.
+    track: (canvas.getAttribute('data-track') || '').split(',').filter((s) => s !== '').map(Number),
     error: canvas.getAttribute('data-error'),
   };
 })()
@@ -292,6 +321,12 @@ def main() -> int:
         clock_before = float(last.get("clock") or 0.0)
         clock_after = float(after_probe.get("clock") or 0.0)
         code, line = verdict_clock(clock_before, clock_after)
+        print(line, file=sys.stderr)
+        if code != EXIT_OK:
+            return EXIT_FAILED
+        track_before = last.get("track") or []
+        track_after = after_probe.get("track") or []
+        code, line = verdict_track(track_before, track_after)
         print(line, file=sys.stderr)
         return EXIT_OK if code == EXIT_OK else EXIT_FAILED
     finally:

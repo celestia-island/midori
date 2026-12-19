@@ -124,6 +124,18 @@ impl Tracks {
         any.then_some(out)
     }
 
+    /// The position of the first tracked node at `seconds`, for the page to
+    /// read. `None` when the document has no track — which is what a still
+    /// scene answers, so a page can tell the two apart.
+    ///
+    /// The probe uses this: `data-clock` proves the clock runs, but not that it
+    /// reaches a curve (routing `position_at` back to `None` leaves the clock
+    /// advancing). This number changes only when a track does.
+    pub fn tracked_position(&self, seconds: f64) -> Option<[f64; 3]> {
+        let first = self.tracks.first()?;
+        self.position_at(&first.target, seconds)
+    }
+
     /// The blended value one property and axis hold at `seconds`, if any track
     /// moves it.
     fn blend(&self, node: &str, property: Property, axis: Axis, seconds: f64) -> Option<f64> {
@@ -327,6 +339,29 @@ mod tests {
             "a loop does not hold the last key: {}",
             at(1.5)
         );
+    }
+
+    // The crate's own `scenes/cube-track.toml` is the document the browser
+    // lane swaps in to see a track move. Nothing read it — `scenes_validate.py`
+    // walks the repository root's `scenes/`, not this crate's, and no test
+    // named it (the adversarial seat grepped: the file's own `id` line is its
+    // only mention). Repository rule: a scene document must never go unread.
+    #[test]
+    fn the_crate_s_own_track_scene_parses_and_moves() {
+        let text = std::fs::read_to_string("scenes/cube-track.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "one anim.track, moving the cube");
+        let at = |t: f64| tracks.position_at("cube", t).map(|p| p[0]).unwrap();
+        // keys [[0,-2],[1,2],[2,-2]]: half a second in, x is on its way up.
+        assert!((at(0.0) - -2.0).abs() < 1e-9, "starts at -2: {}", at(0.0));
+        assert!(
+            (at(0.5) - 0.0).abs() < 1e-9,
+            "half way to +2 at 0.5s: {}",
+            at(0.5)
+        );
+        assert!((at(1.0) - 2.0).abs() < 1e-9, "+2 at 1s: {}", at(1.0));
+        // Which is what the probe reads as `data-track` on two samples.
+        assert!(tracks.tracked_position(0.0) != tracks.tracked_position(0.5));
     }
 
     // A node no track names is still where the document put it.

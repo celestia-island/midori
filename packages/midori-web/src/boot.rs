@@ -155,13 +155,25 @@ fn draw_now() {
                 "data-frames",
                 &state.frames.get().to_string(),
             );
-            // The clock the frame was built at, so the page can see a track
-            // being read rather than a still: on a scene with a track and a
-            // moving target, this and the pixel change together.
+            // The clock the frame was built at.
             state
                 .gl
                 .platform()
                 .set_attribute(&canvas, "data-clock", &format!("{:.3}", at));
+            // What the tracks actually read at that clock, for the node that has
+            // one. `data-clock` alone proves the clock runs, not that it reaches
+            // a curve: routing `position_at` back to `None` (the bug this slice
+            // replaced) leaves the clock advancing and the frames counting. This
+            // is the number a track answers.
+            let tracked = state
+                .tracks
+                .tracked_position(at)
+                .map(|xyz| format!("{:.4},{:.4},{:.4}", xyz[0], xyz[1], xyz[2]))
+                .unwrap_or_default();
+            state
+                .gl
+                .platform()
+                .set_attribute(&canvas, "data-track", &tracked);
             // The pixel, read in the same task as the draw: the drawing buffer
             // is not preserved, so a read from another task (the probe's) sees
             // nothing. The component publishes the centre pixel it just drew.
