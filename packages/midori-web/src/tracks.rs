@@ -713,7 +713,17 @@ mod tests {
             "0 at 0s: {start:?}"
         );
         let y = middle.rotate.expect("and at 1s")[1];
-        assert!((y - 0.7854).abs() < 1e-3, "eighth of a turn at 1s: {y}");
+        // Half of the document's own end value (the scene writes 1.5708, not
+        // pi/2, so its half is 0.7854): read it from the scene rather than
+        // writing the number a second time.
+        let end = tracks
+            .pose_at("cube", 2.0)
+            .rotate
+            .expect("the track answers at 2s")[1];
+        assert!(
+            (y - end / 2.0).abs() < 1e-9,
+            "half of the end value: {y} vs {end}"
+        );
         // `pose.rotate` is the node's WHOLE Euler rotation: the track's answer
         // for y, the document's still value (0.6 about x, 0.4 about z) for the
         // axes no track moves. That is what `scene` composes, so the document's
