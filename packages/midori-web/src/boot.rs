@@ -153,9 +153,11 @@ fn draw_now() {
             let morphs = &state.morphs;
             let targets = &state.targets;
             // Two clocks, as the native plugin reads them: elapsed seconds and
-            // the number of this frame. The count is taken before the draw,
-            // so the first frame the loop draws is frame 1 (frame 0 was drawn
-            // by `ready`) — the same number the native lane reads for it.
+            // the number of this frame. The count is taken before the draw, so
+            // the first frame the loop draws is frame 1 — one past the native
+            // lane, whose first animated read is frame 0: here frame 0 was the
+            // still first frame drawn by `ready` (before any track ran), and
+            // the loop counts from the frame after it.
             let clock = crate::tracks::Clock {
                 seconds: at,
                 frame: f64::from(state.frames.get()),
@@ -164,7 +166,7 @@ fn draw_now() {
                 &state.document,
                 at,
                 &|node| tracks.pose_at(node, clock),
-                &|node| morphs.weights_at(node, at, targets),
+                &|node| morphs.weights_at(node, clock, targets),
             );
             draw_frame(
                 &state.gl,
