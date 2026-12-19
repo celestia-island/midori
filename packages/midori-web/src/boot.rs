@@ -172,7 +172,7 @@ fn draw_now() {
             state.gl.platform().set_attribute(
                 &canvas,
                 "data-tracks",
-                &state.tracks.len().to_string(),
+                &state.tracks.translation_tracks().to_string(),
             );
             let tracked = state
                 .tracks

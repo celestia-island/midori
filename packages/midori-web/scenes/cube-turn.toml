@@ -1,0 +1,53 @@
+# A cube the web component TURNS: the same lit cube, plus one `anim.track` that
+# rotates it about y. The probe reads it when it wants to see a rotation track
+# reach the picture — `cube.toml` next door is still and `cube-track.toml` only
+# slides.
+#
+# The packager copies this directory into the dist, so all three scenes are
+# served; the probe swaps the file the component asks for.
+schema = 1
+id = "cube-turn"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+# A cube is symmetric about y, so a spin about y would look the same at every
+# instant. It is rotated about x as well (its still transform) so the turn
+# about y sweeps a face across the centre: the lit pixel changes with it.
+[[nodes]]
+id = "cube"
+kind = "model.gltf"
+[nodes.transform]
+rotate = [0.6, 0.0, 0.4]
+[nodes.config]
+asset = "cube.glb"
+
+[[nodes]]
+id = "spin"
+kind = "anim.track"
+[nodes.config]
+target = "cube"
+property = "rotation"
+axis = "y"
+keys = [[0.0, 0.0], [2.0, 1.5708]]
+mode = "loop"

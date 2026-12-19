@@ -226,6 +226,19 @@ impl Tracks {
         self.pose_at(node, seconds).position
     }
 
+    /// How many tracks move a translation — the ones `data-track` speaks for.
+    ///
+    /// Not `len()`: a scene whose only track turns or grows its model has tracks
+    /// and no position to report, so a page comparing `data-track` against the
+    /// total would call a working rotation track broken (measured on
+    /// `scenes/cube-turn.toml`).
+    pub fn translation_tracks(&self) -> usize {
+        self.tracks
+            .iter()
+            .filter(|t| t.property == Property::Position)
+            .count()
+    }
+
     /// The position of the first tracked node at `seconds`, for the page to
     /// read. `None` when the document has no track — which is what a still
     /// scene answers, so a page can tell the two apart.
@@ -234,14 +247,16 @@ impl Tracks {
     /// reaches a curve (routing `position_at` back to `None` leaves the clock
     /// advancing). This number changes only when a track does.
     pub fn tracked_position(&self, seconds: f64) -> Option<[f64; 3]> {
-        let first = self.tracks.first()?;
-        // The first track's target, whatever its property. A `rotation` track
-        // leading the document would answer `None` here while the document does
-        // carry a track — a page reading this would see "a track that read
-        // nothing" rather than "a track that reads something else". No scene in
-        // the crate leads with a rotation track, so it is unreachable today; the
-        // fix when it matters is to take the first track whose property is
-        // `Position`.
+        // The first track that moves a TRANSLATION, not simply the first track.
+        // A `rotation` track leading the document answers `None` to a position
+        // question while the document does carry a track — a page reading this
+        // would see "a track that read nothing" rather than "a track that reads
+        // something else". Measured on `scenes/cube-turn.toml`, whose only track
+        // is a rotation: it made the browser lane fail before this filter.
+        let first = self
+            .tracks
+            .iter()
+            .find(|t| t.property == Property::Position)?;
         self.position_at(&first.target, seconds)
     }
 
@@ -678,6 +693,40 @@ mod tests {
             "no scale track: the document's 2.0 stands"
         );
         assert!(pose.position.is_none(), "and no position track either");
+    }
+
+    // The crate's own `scenes/cube-turn.toml`, the document the browser lane
+    // swaps in to see a rotation track reach the picture. Read it here so it
+    // cannot rot: the spin is about y from 0 to a quarter turn over two
+    // seconds, and the document also gives the cube a still rotation about x
+    // so the turn is visible on a symmetric cube.
+    #[test]
+    fn the_crate_s_own_turn_scene_turns_the_cube() {
+        let text = std::fs::read_to_string("scenes/cube-turn.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "one anim.track, turning the cube");
+        let at = |t: f64| tracks.pose_at("cube", t);
+        let start = at(0.0);
+        let middle = at(1.0);
+        assert!(
+            (start.rotate.expect("the track speaks")[1] - 0.0).abs() < 1e-9,
+            "0 at 0s: {start:?}"
+        );
+        let y = middle.rotate.expect("and at 1s")[1];
+        assert!((y - 0.7854).abs() < 1e-3, "eighth of a turn at 1s: {y}");
+        // `pose.rotate` is the node's WHOLE Euler rotation: the track's answer
+        // for y, the document's still value (0.6 about x, 0.4 about z) for the
+        // axes no track moves. That is what `scene` composes, so the document's
+        // tilt survives the spin.
+        let whole = start.rotate.expect("speaks");
+        assert!(
+            (whole[0] - 0.6).abs() < 1e-6,
+            "x keeps the document's 0.6: {whole:?}"
+        );
+        assert!(
+            (whole[2] - 0.4).abs() < 1e-6,
+            "z keeps the document's 0.4: {whole:?}"
+        );
     }
 
     // A node no track names is still where the document put it.
