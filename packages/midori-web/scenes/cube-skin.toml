@@ -1,0 +1,49 @@
+# A skinned quad: `skin.glb` is two joints — `arm-a` at (0,1,0) and its child
+# `arm-b` at (1,0,0) — and four vertices weighted to them, the top-right one
+# half and half. The component draws it at the file's bind pose, which is the
+# flat quad the file's own vertices are, because nothing in this document moves
+# a joint: an `anim.track` names a DOCUMENT node, and a glb joint is not one
+# (the native anim plugin refuses a target it has not mounted, and a glb is one
+# asset under one `model.gltf`).
+#
+# The seam is `midori-web`'s `skin` module: each joint's world transform times
+# its inverse bind matrix, recomputed every frame from the glb's node tree and
+# the pose the document gives the node whose id is the joint's glTF node name.
+# A clip player is what will supply those poses — `animation = "<clip>"` on the
+# model node is the key the native renderer reads for the same job — and the
+# skin half of this renderer is already the consumer.
+#
+# The component fetches the glb THIS document names (`asset` below): the scene
+# decides the file, and the canvas reports `data-joints` = 2 when the skin
+# arrived.
+schema = 1
+id = "cube-skin"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "skin"
+kind = "model.gltf"
+[nodes.config]
+asset = "skin.glb"

@@ -12,11 +12,34 @@
 /// `get_pathname` is there today).
 pub const SCENE_URL: &str = "cube.toml";
 
-/// The glb the scene's model names, beside the page: fetched as BYTES through
+/// The glb the default scene names, beside the page: fetched as BYTES through
 /// `fetch_bytes` (a text fetch would decode every non-UTF-8 byte of the binary
 /// into U+FFFD, silently). The packager already ships the whole `scenes/`
 /// directory, so no manifest change is needed — pinned by the same test below.
+///
+/// A scene that names another glb (`scenes/cube-skin.toml` names `skin.glb`) is
+/// fetched by [`glb_url_of`]: this is the fallback for a scene with no
+/// `model.gltf` node at all, not the URL every scene gets.
 pub const GLB_URL: &str = "cube.glb";
+
+/// The glb a scene's `model.gltf` node names, relative to the scene.
+///
+/// One component draws one model, so the FIRST `model.gltf` node in document
+/// order decides which file is fetched; a scene with none (or with an empty
+/// `asset`) falls back to [`GLB_URL`] rather than fetching an empty URL. The
+/// component's mesh lookup matches a draw by this same name, so a scene that
+/// names another glb used to draw nothing at all: the fetch was pinned to
+/// `cube.glb` while the frame asked for the name the document wrote.
+pub fn glb_url_of(document: &midori_scene::SceneDocument) -> String {
+    document
+        .walk()
+        .find(|node| node.kind == "model.gltf")
+        .and_then(|node| node.config.get("asset"))
+        .and_then(|value| value.as_str())
+        .filter(|asset| !asset.is_empty())
+        .unwrap_or(GLB_URL)
+        .to_owned()
+}
 
 /// The crate manifest, which holds the `[package.metadata.tairitsu.assets]`
 /// table that ships the scene. Read from this crate's own manifest at compile
@@ -90,6 +113,44 @@ mod tests {
             assets.contains(&GLB_URL),
             "the scene names {GLB_URL} as its model: {assets:?}"
         );
+    }
+
+    // Which glb is fetched comes from the scene, and the default scene still
+    // answers GLB_URL. Without this the fetch was pinned to `cube.glb` while
+    // the frame looked its mesh up by the name the document wrote, so a scene
+    // naming any other file drew nothing and said nothing.
+    //
+    // MUT:glb-url-pinned — answering GLB_URL for every document reds the first
+    // assertion; MUT:glb-url-empty-on-no-model — answering an empty string reds
+    // the last one.
+    #[test]
+    fn the_glb_url_is_the_model_the_document_names() {
+        let doc = |text: &str| {
+            midori_scene::SceneDocument::from_text(text).expect("the probe document parses")
+        };
+        let skin = doc(concat!(
+            "schema = 1\nid = \"probe\"\n\n",
+            "[[nodes]]\nid = \"skin\"\nkind = \"model.gltf\"\n[nodes.config]\n",
+            "asset = \"skin.glb\"\n",
+        ));
+        assert_eq!(glb_url_of(&skin), "skin.glb", "the document names the file");
+        assert_eq!(
+            glb_url_of(&doc(include_str!("../scenes/cube.toml"))),
+            GLB_URL,
+            "the component's own scene is still cube.glb"
+        );
+        // A scene with no model, and a model with an empty asset, both fall
+        // back to the constant instead of asking the page for "".
+        let lamp = doc(concat!(
+            "schema = 1\nid = \"lamp\"\n\n",
+            "[[nodes]]\nid = \"sun\"\nkind = \"light.directional\"\n",
+        ));
+        assert_eq!(glb_url_of(&lamp), GLB_URL);
+        let blank = doc(concat!(
+            "schema = 1\nid = \"blank\"\n\n",
+            "[[nodes]]\nid = \"m\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"\"\n",
+        ));
+        assert_eq!(glb_url_of(&blank), GLB_URL);
     }
 
     #[test]

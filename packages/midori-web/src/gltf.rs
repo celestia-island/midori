@@ -1,6 +1,6 @@
 //! The smallest glTF 2.0 binary reader that draws something: one mesh, one
-//! primitive, `POSITION` / `NORMAL` / u16-or-u32 indices and up to
-//! [`MAX_MORPH`] morph targets, no textures, no skin.
+//! primitive, `POSITION` / `NORMAL` / u16-or-u32 indices, up to [`MAX_MORPH`]
+//! morph targets and one skin of at most [`MAX_JOINTS`] joints, no textures.
 //!
 //! Why not a crate: `gltf` pulls `gltf-json` and a hundred types this never
 //! names, and the whole point of this crate is a closure that compiles on
@@ -16,8 +16,23 @@
 //! surface is lit as if it had not bent. The file's own `mesh.weights` (its
 //! initial weights) are not read either: a target holds 0 until a document's
 //! `anim.morph` drives it.
+//!
+//! What the skin half reads, and what it leaves on the table: the file's
+//! `nodes` (every node's `children` and its local `translation` / `rotation` /
+//! `scale`, or a `matrix`), the `skins` entry the node drawing mesh 0 names
+//! (its `joints` list and its `inverseBindMatrices`), and the primitive's
+//! `JOINTS_0` / `WEIGHTS_0`. That is the whole of what a palette needs —
+//! [`Skin`] carries the node tree so `skin` can compose each joint's global
+//! transform — and no more: `skins[].skeleton` is not read (it names a root for
+//! tools, not a transform), a second joint set (`JOINTS_1`) is refused by name,
+//! a view whose `byteStride` interleaves more than one element is refused by
+//! name, and the file's own `animations` are not read at all — a joint stays
+//! where the file's node tree puts it until a pose (or the clip slice this
+//! reader is waiting on) moves it.
 
 #![forbid(unsafe_code)]
+
+use crate::math::Mat4;
 
 /// How many morph targets one mesh may carry, which is also how many attribute
 /// slots the shader gives them (`a_morph0..3` at locations 2..=5).
@@ -25,13 +40,30 @@
 /// Four is a budget chosen here, not a limit of the API: a WebGL 2 context
 /// guarantees sixteen vertex attribute slots (WebGL 1 guarantees eight, and
 /// this program is `#version 300 es` on a `Webgl2` context). Position and
-/// normal hold two, these four hold six, and the ten left over are what a
-/// later slice's `TEXCOORD_0`, tangent, colour and skin (joints and weights)
-/// will draw on. Raising the budget means a fifth `a_morph` attribute, its
-/// uniform and a fifth term in the vertex shader; no scene in this repository
-/// asks for one, and a file with more than four is refused by name rather
-/// than drawn with its last targets silently ignored.
+/// normal hold two, these four hold six, one skin's `a_joints0` / `a_weights0`
+/// hold two more (`gl::JOINTS_LOCATION`, `gl::WEIGHTS_LOCATION`), and the six
+/// left over are what a later slice's `TEXCOORD_0`, tangent and colour will
+/// draw on. Raising the budget means a fifth `a_morph` attribute, its uniform
+/// and a fifth term in the vertex shader; no scene in this repository asks for
+/// one, and a file with more than four is refused by name rather than drawn
+/// with its last targets silently ignored.
 pub const MAX_MORPH: usize = 4;
+
+/// How many joints one skin may carry, which is also how long the vertex
+/// stage's `u_joints` array is (four `vec4` of uniform space per joint).
+///
+/// Thirty-two is a budget chosen here, not a limit of glTF: a WebGL 2 context
+/// guarantees **256 vertex uniform vectors**, this program's other vertex
+/// uniforms spend twelve of them (`u_model` and `u_view_projection` are four
+/// each, `u_morph[4]` is four), and one joint is four more — 12 + 32 × 4 = 140,
+/// inside the guarantee with the matrix maths still to come. A file whose skin
+/// is bigger is refused by name rather than drawn with its last joints stuck
+/// at the bind pose: the corpus's own skinned model
+/// (`scenes/probes/anim-clips/Soldier.glb`) has 49 joints and is refused
+/// today, which is what the budget test pins. A uniform **buffer** is the
+/// slice that lifts the ceiling; an array is what a `Gl` with one uniform call
+/// per element can upload.
+pub const MAX_JOINTS: usize = 32;
 
 /// A triangle mesh as the GPU takes it: positions and normals interleaved per
 /// vertex, the index buffer, and the morph targets.
@@ -44,6 +76,12 @@ pub struct Mesh {
     /// The morph targets in the file's order: slot `i` is `a_morph{i}`.
     /// Empty for a mesh with no `targets`.
     pub morph_targets: Vec<MorphTarget>,
+    /// `JOINTS_0` per vertex: which skin slots weigh this vertex. Empty when
+    /// the file carries no skin (every vertex then belongs to nothing).
+    pub joints: Vec<[u16; 4]>,
+    /// `WEIGHTS_0` per vertex, in the same slot order as `joints`. Empty when
+    /// the file carries no skin.
+    pub weights: Vec<[f32; 4]>,
 }
 
 /// One morph target: where each vertex moves, and the name a document drives
@@ -61,6 +99,81 @@ pub struct MorphTarget {
     /// docs), so this is here for the slice that lights a morph, not for this
     /// one.
     pub normals: Vec<[f32; 3]>,
+}
+
+/// A glb as this renderer reads it: the one mesh the primitive draws, and the
+/// skin that poses its vertices when the file carries one.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    pub mesh: Mesh,
+    /// `Some` exactly when the node drawing mesh 0 names a `skin` **and** the
+    /// primitive carries `JOINTS_0`/`WEIGHTS_0`; the two are refused apart
+    /// otherwise (`WeightsWithoutSkin`, `SkinWithoutWeights`), because either
+    /// half alone draws vertices weighted by a matrix nothing computed.
+    pub skin: Option<Skin>,
+}
+
+/// One file's skin: which scene nodes are its joints, and the inverse bind
+/// matrix of each.
+///
+/// The joint list is the file's own order (`skin.joints`), so palette slot `k`
+/// is `nodes[joints[k]]` and `inverse_bind_matrices[k]` — the slot index a
+/// vertex's `JOINTS_0` component names.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skin {
+    pub joints: Vec<usize>,
+    pub inverse_bind_matrices: Vec<Mat4>,
+    /// Every node of the file, so a joint's global transform is composed down
+    /// its parents: `nodes[i].children` is where the hierarchy is written.
+    pub nodes: Vec<Node>,
+}
+
+/// One node of the file's scene graph: its name, its children and its local
+/// transform.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    pub name: Option<String>,
+    pub children: Vec<usize>,
+    pub local: Local,
+}
+
+/// A node's local transform as the file writes it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Local {
+    /// `translation` × `rotation` × `scale`, with the specification's defaults
+    /// (the origin, the identity quaternion, unit scale) for a field the file
+    /// leaves out. This is the shape a pose can move, part by part.
+    Trs {
+        /// The node's own position (`translation`), the origin when omitted.
+        translation: [f32; 3],
+        /// The quaternion in `x, y, z, w` order, as glTF stores it.
+        rotation: [f32; 4],
+        /// The node's own scale (`scale`), unit when omitted.
+        scale: [f32; 3],
+    },
+    /// A node the file writes as its own 16-number `matrix`. There is no TRS
+    /// to override, so a pose leaves it where the file put it (`posed` answers
+    /// the matrix).
+    Matrix(Mat4),
+}
+
+impl Local {
+    /// The local matrix at a pose: a `Trs` node replaces the parts the pose
+    /// speaks for (`posed_matrix`, the same per-part rule a document's
+    /// `[nodes.transform]` follows), and a `Matrix` node ignores the pose.
+    pub fn posed(&self, pose: &crate::tracks::Pose) -> Mat4 {
+        match self {
+            Local::Trs {
+                translation,
+                rotation,
+                scale,
+            } => crate::scene::posed_matrix(*translation, *rotation, *scale, pose),
+            Local::Matrix(matrix) => *matrix,
+        }
+    }
 }
 
 /// What the reader refused.
@@ -81,12 +194,42 @@ pub enum GlbError {
     TooManyPrimitives(usize, usize),
     #[error("the primitive has no POSITION")]
     NoPosition,
-    #[error("accessor {0} is {1}, this reader reads VEC3 f32 and SCALAR u16 or u32")]
+    #[error(
+        "accessor {0} is {1}, this reader reads VEC3 f32, VEC4 f32 or u8 or u16, MAT4 f32 and SCALAR u16 or u32"
+    )]
     UnsupportedAccessor(usize, String),
     #[error("mesh {0} has {1} morph targets; this reader draws at most 4")]
     TooManyMorphTargets(usize, usize),
     #[error("morph target {0} of mesh 0 moves {1} vertices; the mesh has {2}")]
     MorphVertexCount(usize, usize, usize),
+    #[error("accessor {0} is strided: {1} bytes a vertex for {2} bytes of data")]
+    Strided(usize, usize, usize),
+    #[error("the skin has {0} joints; this reader uploads at most 32")]
+    TooManyJoints(usize),
+    #[error("the skin's inverseBindMatrices has {0} matrices for {1} joints")]
+    InverseBindCount(usize, usize),
+    #[error("skin {0} names node {1} and the file has no such node")]
+    SkinNode(usize, usize),
+    #[error("node {0} is written as a matrix of {1} numbers, not sixteen")]
+    NodeMatrix(usize, usize),
+    #[error("{0} has {1} vertices; the mesh has {2}")]
+    SkinVertexCount(&'static str, usize, usize),
+    #[error("vertex {0} names joint {1}; the skin has {2} joints")]
+    JointIndex(usize, u16, usize),
+    #[error("the primitive carries JOINTS_0 and no WEIGHTS_0")]
+    NoWeights,
+    #[error("the primitive carries WEIGHTS_0 and no JOINTS_0")]
+    NoJoints,
+    #[error("the drawing node names skin {0} and the file has no such skin")]
+    SkinMissing(usize),
+    #[error("the skin's joints is not a list of node indices")]
+    JointIndexList,
+    #[error("the primitive carries JOINTS_0/WEIGHTS_0 and node {0} draws it with no skin")]
+    WeightsWithoutSkin(usize),
+    #[error("the node drawing the mesh names skin {0} and the primitive carries no JOINTS_0")]
+    SkinWithoutWeights(usize),
+    #[error("the primitive carries {0}; this reader reads one set of four")]
+    ExtraJointSet(&'static str),
 }
 
 /// A JSON value, read by hand: the glb's JSON is a few hundred bytes and one
@@ -339,6 +482,13 @@ fn view<'a>(
         .unwrap_or("");
     let width = match (component, kind) {
         (5126, "VEC3") => 12,
+        // WEIGHTS_0: four f32.
+        (5126, "VEC4") => 16,
+        // inverseBindMatrices: sixteen f32.
+        (5126, "MAT4") => 64,
+        // JOINTS_0: four u8 or four u16, the file's own joint order.
+        (5121, "VEC4") => 4,
+        (5123, "VEC4") => 8,
         (5123, "SCALAR") => 2,
         // UNSIGNED_INT indices: what `tools/make_glb.py` writes for its
         // fixtures, and what the GPU side already draws.
@@ -350,14 +500,82 @@ fn view<'a>(
             ));
         }
     };
+    // A view that steps over more bytes per element than the element itself
+    // interleaves several attributes; reading it packed would put the next
+    // vertex's bytes where this vertex's fourth component belongs. Refused by
+    // name rather than misread (the corpus's Soldier writes JOINTS_0 and
+    // WEIGHTS_0 into one view of stride 32).
+    let stride = view
+        .get("byteStride")
+        .and_then(Json::as_usize)
+        .unwrap_or(width);
+    if stride != width {
+        return Err(GlbError::Strided(accessor_index, stride, width));
+    }
     let end = (offset + length * width).min(bin.len());
     Ok((&bin[offset.min(bin.len())..end], width))
 }
 
-/// Read mesh 0, primitive 0, as a `Mesh`: its vertices, its indices and its
-/// morph targets (at most `MAX_MORPH`, refused by name beyond).
+/// Read mesh 0, primitive 0, as a `Mesh`: its vertices, its indices, its morph
+/// targets (at most `MAX_MORPH`, refused by name beyond) and its per-vertex
+/// joint indices and weights (`JOINTS_0` / `WEIGHTS_0`, empty when the mesh has
+/// neither).
+///
+/// The mesh alone. A file that carries a skin is read by [`read_glb`], which
+/// also checks the skin against the mesh's `JOINTS_0` / `WEIGHTS_0`; a caller
+/// that only wants the geometry cannot tell whether the vertices move.
 pub fn read_mesh(bytes: &[u8]) -> Result<Mesh, GlbError> {
     let (json, bin) = chunks(bytes)?;
+    read_primitive(&json, bin)
+}
+
+/// Read a glb as this renderer draws it: mesh 0's single primitive, and the
+/// skin that poses its vertices when the file carries one.
+///
+/// Everything the two halves say about skinning has to agree, and each
+/// disagreement is a file this renderer cannot draw honestly: a skin whose
+/// primitive carries no joint attributes poses nothing, joint attributes whose
+/// node names no skin are weights for a matrix nothing computed, more than
+/// [`MAX_JOINTS`] joints is more palette than the shader has, and a joint index
+/// at or past the palette is undefined behaviour in GLSL (not a clamp).
+pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
+    let (json, bin) = chunks(bytes)?;
+    let mesh = read_primitive(&json, bin)?;
+    let skin = read_skin(&json, bin)?;
+    let drawn = mesh_node(&json, 0);
+    match (&skin, mesh.joints.is_empty()) {
+        (Some(_), true) => {
+            let index = drawn
+                .and_then(|(_, node)| node.get("skin").and_then(Json::as_usize))
+                .unwrap_or(0);
+            return Err(GlbError::SkinWithoutWeights(index));
+        }
+        (None, false) => {
+            let node = drawn.map(|(index, _)| index).unwrap_or(0);
+            return Err(GlbError::WeightsWithoutSkin(node));
+        }
+        _ => {}
+    }
+    if let Some(skin) = &skin {
+        if skin.joints.len() > MAX_JOINTS {
+            return Err(GlbError::TooManyJoints(skin.joints.len()));
+        }
+        // The shader indexes `u_joints` with these numbers: an index past the
+        // palette is undefined in GLSL, not a clamp, so it is refused here.
+        for (vertex, joints) in mesh.joints.iter().enumerate() {
+            for &joint in joints {
+                if usize::from(joint) >= skin.joints.len() {
+                    return Err(GlbError::JointIndex(vertex, joint, skin.joints.len()));
+                }
+            }
+        }
+    }
+    Ok(Model { mesh, skin })
+}
+
+/// Mesh 0, primitive 0: positions, normals, indices, morph targets and the
+/// skin's per-vertex joint indices and weights.
+fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
     let primitives = json
         .get("meshes")
         .and_then(|m| m.at(0))
@@ -379,14 +597,14 @@ pub fn read_mesh(bytes: &[u8]) -> Result<Mesh, GlbError> {
     let normal_index = attributes.get("NORMAL").and_then(Json::as_usize);
     let index_index = prim.get("indices").and_then(Json::as_usize);
 
-    let positions = read_vec3(view(bin, &json, position_index)?.0);
+    let positions = read_vec3(view(bin, json, position_index)?.0);
     let normals = match normal_index {
-        Some(i) => read_vec3(view(bin, &json, i)?.0),
+        Some(i) => read_vec3(view(bin, json, i)?.0),
         None => positions.iter().map(|_| [0.0, 1.0, 0.0]).collect(),
     };
     let indices = match index_index {
         Some(i) => {
-            let (bytes, width) = view(bin, &json, i)?;
+            let (bytes, width) = view(bin, json, i)?;
             // A u16 or a u32 index list, by the accessor's own component type.
             if width == 4 {
                 read_u32(bytes)
@@ -396,13 +614,198 @@ pub fn read_mesh(bytes: &[u8]) -> Result<Mesh, GlbError> {
         }
         None => (0..positions.len() as u32).collect(),
     };
-    let morph_targets = read_targets(&json, bin, prim, positions.len())?;
+    let morph_targets = read_targets(json, bin, prim, positions.len())?;
+    // One joint set of four influences. glTF allows a second (`JOINTS_1` /
+    // `WEIGHTS_1`) for eight; this shader has one `a_joints0` / `a_weights0`,
+    // so a file with more is refused by name rather than drawn with half its
+    // weights silently dropped.
+    for extra in ["JOINTS_1", "WEIGHTS_1"] {
+        if attributes.get(extra).is_some() {
+            return Err(GlbError::ExtraJointSet(extra));
+        }
+    }
+    let joints = match attributes.get("JOINTS_0").and_then(Json::as_usize) {
+        Some(index) => {
+            let (bytes, width) = view(bin, json, index)?;
+            // Four u8 or four u16, by the accessor's own component type.
+            if width == 4 {
+                read_u8x4(bytes)
+            } else {
+                read_u16x4(bytes)
+            }
+        }
+        None => Vec::new(),
+    };
+    let weights = match attributes.get("WEIGHTS_0").and_then(Json::as_usize) {
+        Some(index) => read_f32x4(view(bin, json, index)?.0),
+        None => Vec::new(),
+    };
+    // glTF requires the pair: weights without indices weigh nothing, indices
+    // without weights would be read through an attribute the shader leaves
+    // disabled, i.e. (0,0,0,1) — a vertex pinned to joint 0 at weight 1.
+    match (joints.is_empty(), weights.is_empty()) {
+        (true, false) => return Err(GlbError::NoJoints),
+        (false, true) => return Err(GlbError::NoWeights),
+        // No skin attributes at all: a static mesh, and the two lists stay
+        // empty rather than being padded to the vertex count.
+        (true, true) => {}
+        (false, false) => {
+            // One entry per vertex, both sides: a short attribute array is a
+            // WebGL INVALID_OPERATION at draw time and nothing here would know.
+            if joints.len() != positions.len() {
+                return Err(GlbError::SkinVertexCount(
+                    "JOINTS_0",
+                    joints.len(),
+                    positions.len(),
+                ));
+            }
+            if weights.len() != positions.len() {
+                return Err(GlbError::SkinVertexCount(
+                    "WEIGHTS_0",
+                    weights.len(),
+                    positions.len(),
+                ));
+            }
+        }
+    }
     Ok(Mesh {
         positions,
         normals,
         indices,
         morph_targets,
+        joints,
+        weights,
     })
+}
+
+/// The node that draws `mesh`: its index and its JSON. The first one, when a
+/// file names more than one (this reader draws one primitive of one mesh).
+fn mesh_node(json: &Json, mesh: usize) -> Option<(usize, &Json)> {
+    let Json::Array(nodes) = json.get("nodes")? else {
+        return None;
+    };
+    nodes
+        .iter()
+        .enumerate()
+        .find(|(_, node)| node.get("mesh").and_then(Json::as_usize) == Some(mesh))
+}
+
+/// The skin that poses mesh 0, from a parsed glb: the `skins` entry the node
+/// drawing that mesh names, its joint nodes, its inverse bind matrices, and the
+/// file's whole node tree (so `skin` can compose each joint's global
+/// transform).
+///
+/// `None` when the node drawing mesh 0 names no skin, or no node draws it.
+/// `skins[].skeleton` is not read — it names a root for tools and changes no
+/// transform — and an omitted `inverseBindMatrices` is read as the
+/// specification says, one identity matrix per joint.
+pub fn read_skin(json: &Json, bin: &[u8]) -> Result<Option<Skin>, GlbError> {
+    let Some((_, node)) = mesh_node(json, 0) else {
+        return Ok(None);
+    };
+    let Some(skin_index) = node.get("skin").and_then(Json::as_usize) else {
+        return Ok(None);
+    };
+    let skin = json
+        .get("skins")
+        .and_then(|skins| skins.at(skin_index))
+        .ok_or(GlbError::SkinMissing(skin_index))?;
+    let nodes = read_nodes(json)?;
+    let joints = match skin.get("joints") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(Json::as_usize)
+            .collect::<Option<Vec<usize>>>()
+            .ok_or(GlbError::JointIndexList)?,
+        _ => return Err(GlbError::JointIndexList),
+    };
+    for &joint in &joints {
+        if joint >= nodes.len() {
+            return Err(GlbError::SkinNode(skin_index, joint));
+        }
+    }
+    let inverse_bind_matrices = match skin.get("inverseBindMatrices").and_then(Json::as_usize) {
+        Some(accessor) => read_mat4(view(bin, json, accessor)?.0),
+        None => vec![Mat4::IDENTITY; joints.len()],
+    };
+    if inverse_bind_matrices.len() != joints.len() {
+        return Err(GlbError::InverseBindCount(
+            inverse_bind_matrices.len(),
+            joints.len(),
+        ));
+    }
+    Ok(Some(Skin {
+        joints,
+        inverse_bind_matrices,
+        nodes,
+    }))
+}
+
+/// Every node of the file's scene graph, in the file's order: an index a
+/// `joints` list or a `children` list names is an index here.
+fn read_nodes(json: &Json) -> Result<Vec<Node>, GlbError> {
+    let nodes = match json.get("nodes") {
+        Some(Json::Array(items)) => items,
+        _ => return Ok(Vec::new()),
+    };
+    let mut out = Vec::with_capacity(nodes.len());
+    for (index, node) in nodes.iter().enumerate() {
+        let name = match node.get("name") {
+            Some(Json::String(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let children = match node.get("children") {
+            Some(Json::Array(list)) => list.iter().filter_map(Json::as_usize).collect(),
+            _ => Vec::new(),
+        };
+        let local = match node.get("matrix") {
+            Some(Json::Array(values)) => {
+                if values.len() != 16 {
+                    return Err(GlbError::NodeMatrix(index, values.len()));
+                }
+                Local::Matrix(mat4_of(values))
+            }
+            Some(_) => return Err(GlbError::NodeMatrix(index, 0)),
+            None => Local::Trs {
+                translation: f32_list(node, "translation", [0.0; 3]),
+                rotation: f32_list(node, "rotation", [0.0, 0.0, 0.0, 1.0]),
+                scale: f32_list(node, "scale", [1.0; 3]),
+            },
+        };
+        out.push(Node {
+            name,
+            children,
+            local,
+        });
+    }
+    Ok(out)
+}
+
+/// A node's `[f32; N]` field, with the specification's default for a component
+/// it leaves out. A field that is not a list at all (a node's `matrix` checked
+/// above) reads as the default too: there is nothing to override in it.
+fn f32_list<const N: usize>(node: &Json, key: &str, default: [f32; N]) -> [f32; N] {
+    let mut out = default;
+    if let Some(value) = node.get(key) {
+        for (slot, cell) in out.iter_mut().enumerate() {
+            if let Some(Json::Number(number)) = value.at(slot) {
+                *cell = *number as f32;
+            }
+        }
+    }
+    out
+}
+
+fn mat4_of(values: &[Json]) -> Mat4 {
+    let mut out = [[0.0f32; 4]; 4];
+    for (index, column) in out.iter_mut().enumerate() {
+        for (row, cell) in column.iter_mut().enumerate() {
+            if let Some(Json::Number(number)) = values.get(index * 4 + row) {
+                *cell = *number as f32;
+            }
+        }
+    }
+    Mat4(out)
 }
 
 /// The primitive's morph targets, each checked against the mesh: no more than
@@ -516,6 +919,68 @@ fn read_u16(bytes: &[u8]) -> Vec<u32> {
 fn read_u32(bytes: &[u8]) -> Vec<u32> {
     let (chunks, _rest) = bytes.as_chunks::<4>();
     chunks.iter().map(|c| u32::from_le_bytes(*c)).collect()
+}
+
+/// `JOINTS_0` as four bytes a vertex: the form Blender and the corpus's
+/// Soldier write, and the one a u16 reader would halve into two vertices.
+fn read_u8x4(bytes: &[u8]) -> Vec<[u16; 4]> {
+    let (chunks, _rest) = bytes.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|c| {
+            [
+                u16::from(c[0]),
+                u16::from(c[1]),
+                u16::from(c[2]),
+                u16::from(c[3]),
+            ]
+        })
+        .collect()
+}
+
+fn read_u16x4(bytes: &[u8]) -> Vec<[u16; 4]> {
+    let (chunks, _rest) = bytes.as_chunks::<8>();
+    chunks
+        .iter()
+        .map(|c| {
+            [
+                u16::from_le_bytes([c[0], c[1]]),
+                u16::from_le_bytes([c[2], c[3]]),
+                u16::from_le_bytes([c[4], c[5]]),
+                u16::from_le_bytes([c[6], c[7]]),
+            ]
+        })
+        .collect()
+}
+
+fn read_f32x4(bytes: &[u8]) -> Vec<[f32; 4]> {
+    let (chunks, _rest) = bytes.as_chunks::<16>();
+    chunks
+        .iter()
+        .map(|c| {
+            let f = |i: usize| f32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
+            [f(0), f(4), f(8), f(12)]
+        })
+        .collect()
+}
+
+/// The inverse bind matrices, column-major as GL and this crate's `Mat4` both
+/// want them (glTF stores a matrix the same way round).
+fn read_mat4(bytes: &[u8]) -> Vec<Mat4> {
+    let (chunks, _rest) = bytes.as_chunks::<64>();
+    chunks
+        .iter()
+        .map(|c| {
+            let mut columns = [[0.0f32; 4]; 4];
+            for (index, column) in columns.iter_mut().enumerate() {
+                for (row, cell) in column.iter_mut().enumerate() {
+                    let at = index * 16 + row * 4;
+                    *cell = f32::from_le_bytes([c[at], c[at + 1], c[at + 2], c[at + 3]]);
+                }
+            }
+            Mat4(columns)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1020,6 +1485,478 @@ mod tests {
         assert_eq!(
             v.get("c").and_then(|c| c.get("d")),
             Some(&Json::Number(-25.0))
+        );
+    }
+
+    // ----------------------------------------------------------------
+    // The skin half
+    // ----------------------------------------------------------------
+
+    /// The fixture the web component ships: two joints in a chain, a quad, and
+    /// a vertex that is half on each joint.
+    fn skin_fixture() -> Model {
+        read_glb(include_bytes!("../scenes/skin.glb")).unwrap()
+    }
+
+    fn identity() -> Mat4 {
+        Mat4::IDENTITY
+    }
+
+    // The repository's skin fixture, read by the real reader: every number
+    // checked against the file tools/make_glb.py skin writes. The inverse bind
+    // matrices are NOT the identity — that is what makes a wrong global
+    // transform visible in a bind pose — and the second vertex is half on each
+    // joint, which is what makes a one-slot shader draw a different quad.
+    //
+    // MUT:gltf-joint-view-read-as-u16 — reading the u8 JOINTS_0 two bytes an
+    // index reds the slot assertion (vertex 1 would name 0x0000 and 0x0100).
+    #[test]
+    fn the_skin_fixture_reads_two_joints_and_four_weights_a_vertex() {
+        let model = skin_fixture();
+        let skin = model.skin.unwrap();
+        assert_eq!(skin.joints, vec![1, 2], "the skin names nodes 1 and 2");
+        assert_eq!(skin.inverse_bind_matrices.len(), 2, "one matrix a joint");
+        assert_eq!(skin.inverse_bind_matrices[0].0[3], [0.0, -1.0, 0.0, 1.0]);
+        assert_eq!(
+            skin.inverse_bind_matrices[1].0[3],
+            [-1.0, -1.0, 0.0, 1.0],
+            "arm-b binds at (1,1,0), so its inverse bind moves the origin there"
+        );
+        assert!(
+            skin.inverse_bind_matrices[0] != identity(),
+            "the fixture's bind pose is not the identity: a dropped inverse bind \
+             matrix has to move something"
+        );
+        let names: Vec<&str> = skin
+            .nodes
+            .iter()
+            .map(|node| node.name.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(names, ["rig", "arm-a", "arm-b", "body"]);
+        assert_eq!(skin.nodes[0].children, vec![1, 3], "the rig holds both");
+        assert_eq!(skin.nodes[1].children, vec![2], "arm-a parents arm-b");
+        assert!(skin.nodes[2].children.is_empty());
+        assert_eq!(
+            skin.nodes[1].local,
+            Local::Trs {
+                translation: [0.0, 1.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+            },
+            "a node with no rotation or scale gets the specification's defaults"
+        );
+        // The mesh's own half: four vertices, six indices, and the two
+        // attribute arrays the shader weighs.
+        assert_eq!(model.mesh.positions.len(), 4);
+        assert_eq!(model.mesh.indices, vec![0, 2, 1, 1, 2, 3]);
+        assert_eq!(
+            model.mesh.joints,
+            vec![[0, 0, 0, 0], [0, 1, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]],
+            "u8 joints, four bytes a vertex"
+        );
+        assert_eq!(
+            model.mesh.weights,
+            vec![
+                [1.0, 0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ],
+            "the second vertex is half on each joint"
+        );
+    }
+
+    // A file with no skin reads no joint attributes at all, and its Model says
+    // so: the shader then reads the disabled attributes' constants and
+    // u_joints[0] is the identity, which leaves every vertex where it was.
+    #[test]
+    fn a_file_with_no_skin_reads_no_joint_attributes() {
+        let model = read_glb(include_bytes!("../scenes/cube.glb")).unwrap();
+        assert!(model.skin.is_none(), "cube.glb carries no skins");
+        assert!(model.mesh.joints.is_empty());
+        assert!(model.mesh.weights.is_empty());
+    }
+
+    /// A hand-built skinned glb around a three-vertex triangle: one joint
+    /// chain of \`joints\` nodes, one mesh node, and the switches the refusals
+    /// need.
+    struct SkinSpec {
+        joints: usize,
+        /// JOINTS_0's component type: 5121 (u8) or 5123 (u16).
+        component: u32,
+        /// A byteStride on the joint view, for the strided refusal.
+        stride: Option<usize>,
+        /// Whether the primitive also carries JOINTS_1.
+        second_set: bool,
+        /// Whether the skin writes inverseBindMatrices at all.
+        inverse_bind: bool,
+        /// The skin the drawing node names; None writes no skin key.
+        mesh_skin: Option<usize>,
+        /// Whether the primitive carries JOINTS_0 / WEIGHTS_0.
+        attributes: bool,
+        /// What vertex 0 names.
+        vertex_joints: [u16; 4],
+    }
+
+    impl Default for SkinSpec {
+        fn default() -> Self {
+            SkinSpec {
+                joints: 2,
+                component: 5123,
+                stride: None,
+                second_set: false,
+                inverse_bind: true,
+                mesh_skin: Some(0),
+                attributes: true,
+                vertex_joints: [0, 0, 0, 0],
+            }
+        }
+    }
+
+    fn skin_glb(spec: &SkinSpec) -> Vec<u8> {
+        fn push(bin: &mut Vec<u8>, views: &mut Vec<(usize, usize)>, bytes: &[u8]) -> usize {
+            let at = bin.len();
+            bin.extend_from_slice(bytes);
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            views.push((at, bytes.len()));
+            views.len() - 1
+        }
+        let positions: [[f32; 3]; 3] = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut bin: Vec<u8> = Vec::new();
+        let mut views: Vec<(usize, usize)> = Vec::new();
+        let position = push(
+            &mut bin,
+            &mut views,
+            &positions
+                .iter()
+                .flatten()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let normal = push(
+            &mut bin,
+            &mut views,
+            &[[0.0f32, 0.0, 1.0]; 3]
+                .iter()
+                .flatten()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        // Three vertices, four slots each: four bytes a row as u8, eight as u16.
+        let rows: Vec<[u16; 4]> = vec![spec.vertex_joints, [0; 4], [0; 4]];
+        let joint_bytes: Vec<u8> = if spec.component == 5121 {
+            rows.iter().flatten().map(|value| *value as u8).collect()
+        } else {
+            rows.iter()
+                .flat_map(|row| row.iter().flat_map(|value| value.to_le_bytes()))
+                .collect()
+        };
+        let joint = push(&mut bin, &mut views, &joint_bytes);
+        let weight = push(
+            &mut bin,
+            &mut views,
+            &[[1.0f32, 0.0, 0.0, 0.0]; 3]
+                .iter()
+                .flatten()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let index = push(
+            &mut bin,
+            &mut views,
+            &[0u16, 1, 2]
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let mut accessors = vec![
+            accessor(position, 3, "VEC3", 5126),
+            accessor(normal, 3, "VEC3", 5126),
+            accessor(joint, 3, "VEC4", spec.component),
+            accessor(weight, 3, "VEC4", 5126),
+            accessor(index, 3, "SCALAR", 5123),
+        ];
+        let inverse_bind = if spec.inverse_bind {
+            let mut bytes = Vec::new();
+            for at in 0..spec.joints {
+                let matrix = Mat4::trs([at as f32, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+                for column in matrix.0 {
+                    for value in column {
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            let view = push(&mut bin, &mut views, &bytes);
+            let slot = accessors.len();
+            accessors.push(accessor(view, spec.joints, "MAT4", 5126));
+            Some(slot)
+        } else {
+            None
+        };
+        let mesh_node = spec.joints + 1;
+        let mut rig_children: Vec<usize> = (1..=spec.joints).collect();
+        rig_children.push(mesh_node);
+        let mut joint_nodes = String::new();
+        for at in 1..=spec.joints {
+            joint_nodes.push_str(&format!(
+                "{{\"name\":\"joint{at}\",\"translation\":[{at},0,0]}},"
+            ));
+        }
+        let skin_key = match spec.mesh_skin {
+            Some(index) => format!(",\"skin\":{index}"),
+            None => String::new(),
+        };
+        let attributes = if spec.attributes {
+            let extra = if spec.second_set {
+                ",\"JOINTS_1\":2"
+            } else {
+                ""
+            };
+            format!(",\"JOINTS_0\":2,\"WEIGHTS_0\":3{extra}")
+        } else {
+            String::new()
+        };
+        let joint_list: Vec<usize> = (1..=spec.joints).collect();
+        let inverse = match inverse_bind {
+            Some(slot) => format!(",\"inverseBindMatrices\":{slot}"),
+            None => String::new(),
+        };
+        let views_json = views
+            .iter()
+            .enumerate()
+            .map(|(slot, (offset, length))| {
+                let stride = match spec.stride {
+                    Some(stride) if slot == joint => format!(",\"byteStride\":{stride}"),
+                    _ => String::new(),
+                };
+                format!("{{\"buffer\":0,\"byteOffset\":{offset},\"byteLength\":{length}{stride}}}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(
+            concat!(
+                "{{\"asset\":{{\"version\":\"2.0\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],",
+                "\"nodes\":[{{\"children\":{rig_children:?}}},{joint_nodes}{{\"mesh\":0{skin_key}}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1{attributes}}},",
+                "\"indices\":4}}]}}],",
+                "\"skins\":[{{\"joints\":{joint_list:?}{inverse}}}],",
+                "\"accessors\":[{accessors}],\"bufferViews\":[{views_json}],",
+                "\"buffers\":[{{\"byteLength\":{length}}}]}}"
+            ),
+            rig_children = rig_children,
+            joint_nodes = joint_nodes,
+            skin_key = skin_key,
+            attributes = attributes,
+            joint_list = joint_list,
+            inverse = inverse,
+            accessors = accessors.join(","),
+            views_json = views_json,
+            length = bin.len(),
+        );
+        glb(&json, &bin)
+    }
+
+    // A u16 joint list is eight bytes a row where a u8 one is four: a reader
+    // that took the narrow path would answer four vertices for three and put
+    // the high byte in a slot of its own.
+    //
+    // MUT:gltf-u16-joints-read-as-u8 — reading [u8; 4] chunks reds the slot
+    // assertions below.
+    #[test]
+    fn a_u16_joint_list_is_decoded_two_bytes_at_a_time() {
+        let spec = SkinSpec {
+            component: 5123,
+            vertex_joints: [1, 0, 0, 0],
+            ..SkinSpec::default()
+        };
+        let model = read_glb(&skin_glb(&spec)).unwrap();
+        assert_eq!(model.mesh.joints.len(), 3, "one row a vertex");
+        assert_eq!(model.mesh.joints[0], [1, 0, 0, 0], "slot 1 on vertex 0");
+        // And the same file with u8 indices reads the same way.
+        let spec = SkinSpec {
+            component: 5121,
+            vertex_joints: [1, 0, 0, 0],
+            ..SkinSpec::default()
+        };
+        let model = read_glb(&skin_glb(&spec)).unwrap();
+        assert_eq!(model.mesh.joints[0], [1, 0, 0, 0]);
+        assert_eq!(model.mesh.joints.len(), 3);
+    }
+
+    // A skin with more joints than the shader's palette is refused by name,
+    // with the count and the budget in the message: a 33-joint file against a
+    // 32-slot array would leave the last joints stuck at the bind pose with
+    // nothing said.
+    //
+    // MUT:max-joints-unchecked — dropping the skin.joints.len() > MAX_JOINTS
+    // test reds this (the file is accepted and the palette is truncated).
+    #[test]
+    fn more_joints_than_the_palette_holds_are_refused_by_name() {
+        let spec = SkinSpec {
+            joints: MAX_JOINTS + 1,
+            ..SkinSpec::default()
+        };
+        let error = read_glb(&skin_glb(&spec)).unwrap_err();
+        assert_eq!(error, GlbError::TooManyJoints(MAX_JOINTS + 1));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the skin has {} joints; this reader uploads at most {MAX_JOINTS}",
+                MAX_JOINTS + 1
+            ),
+            "the message says the number the constant holds"
+        );
+        // And a skin of exactly MAX_JOINTS is read: the limit is beyond, not at.
+        let spec = SkinSpec {
+            joints: MAX_JOINTS,
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec))
+                .unwrap()
+                .skin
+                .unwrap()
+                .joints
+                .len(),
+            MAX_JOINTS
+        );
+    }
+
+    // A vertex that names a joint the palette does not have is undefined in
+    // GLSL — not clamped — so the reader refuses it by name. The index is the
+    // vertex's own, and the palette's length is in the message.
+    //
+    // MUT:joint-index-unchecked — dropping the loop over mesh.joints reds
+    // this.
+    #[test]
+    fn a_joint_index_past_the_palette_is_refused() {
+        let spec = SkinSpec {
+            vertex_joints: [0, 7, 0, 0],
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::JointIndex(0, 7, 2)
+        );
+    }
+
+    // A view that steps over more bytes than one element is not this reader's
+    // layout: read packed, the next vertex's bytes land in this vertex's slots.
+    // Refused by name, with the accessor, the stride and the data's width in
+    // the message (the corpus's Soldier writes its joint and weight arrays into
+    // one 32-byte stride).
+    //
+    // MUT:stride-ignored — using width as the stride reds this (the file is
+    // accepted and the joint rows are read from the wrong offsets).
+    #[test]
+    fn a_strided_view_is_refused_by_name() {
+        let spec = SkinSpec {
+            stride: Some(32),
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::Strided(2, 32, 8),
+            "accessor 2 (JOINTS_0) steps 32 bytes for 8 bytes of data"
+        );
+    }
+
+    // The two halves have to agree: a node that names a skin whose primitive
+    // carries no joint attributes poses nothing, and joint attributes on a node
+    // that names no skin are weights for a matrix nothing computed. A second
+    // joint set is refused by name as well — the shader has one of four.
+    #[test]
+    fn a_skin_and_its_attributes_have_to_agree() {
+        let spec = SkinSpec {
+            attributes: false,
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::SkinWithoutWeights(0)
+        );
+        let spec = SkinSpec {
+            mesh_skin: None,
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::WeightsWithoutSkin(3),
+            "the error names the node that draws the mesh"
+        );
+        let spec = SkinSpec {
+            second_set: true,
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::ExtraJointSet("JOINTS_1")
+        );
+    }
+
+    // glTF lets a skin omit inverseBindMatrices; the specification says the
+    // identity is assumed, so that is one identity matrix a joint rather than a
+    // refusal.
+    #[test]
+    fn a_skin_without_inverse_bind_matrices_binds_the_identity() {
+        let spec = SkinSpec {
+            inverse_bind: false,
+            vertex_joints: [1, 0, 0, 0],
+            ..SkinSpec::default()
+        };
+        let skin = read_glb(&skin_glb(&spec)).unwrap().skin.unwrap();
+        assert_eq!(skin.inverse_bind_matrices, vec![identity(); 2]);
+    }
+
+    // The corpus's own skinned model: its skin document is read (49 joints, a
+    // 49-matrix inverse bind, a 68-node scene graph) and the mesh is refused by
+    // name over the stride its joint and weight arrays are interleaved in. Both
+    // halves are the real file, so the reader is measured against what an
+    // exporter writes and not only against its own fixtures.
+    //
+    // MUT:gltf-soldier-joints — the joint list is NODE indices; a reader that
+    // answered palette slot numbers (0, 1, 2, ...) reds the node assertion.
+    #[test]
+    fn the_corpus_s_soldier_reads_its_skin_document() {
+        let bytes = include_bytes!("../../../scenes/probes/anim-clips/Soldier.glb");
+        let (json, bin) = chunks(bytes).unwrap();
+        let skin = read_skin(&json, bin).unwrap().unwrap();
+        assert_eq!(skin.joints.len(), 49, "the soldier's skeleton");
+        assert_eq!(skin.inverse_bind_matrices.len(), 49);
+        assert_eq!(skin.joints[0], 3, "the hip is node 3");
+        assert_eq!(skin.nodes.len(), 68, "the file's scene graph");
+        assert_eq!(skin.nodes[3].name.as_deref(), Some("mixamorig:Hips"));
+        // And the mesh half is refused by name: JOINTS_0 and WEIGHTS_0 share
+        // one bufferView of stride 32.
+        assert!(matches!(
+            read_glb(bytes).unwrap_err(),
+            GlbError::Strided(_, _, _)
+        ));
+    }
+
+    // A node written as a matrix rather than as TRS keeps that matrix as its
+    // local transform — there is no TRS to override — and a matrix that is not
+    // sixteen numbers is refused by name rather than read as a short transform.
+    #[test]
+    fn a_node_written_as_a_matrix_keeps_it() {
+        let json =
+            parse_json("{\"nodes\":[{\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,9,9,9,1]}]}").unwrap();
+        let nodes = read_nodes(&json).unwrap();
+        assert_eq!(
+            nodes[0].local,
+            Local::Matrix(Mat4([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [9.0, 9.0, 9.0, 1.0],
+            ])),
+            "column-major, as glTF writes it"
+        );
+        assert_eq!(
+            read_nodes(&parse_json("{\"nodes\":[{\"matrix\":[1,2]}]}").unwrap()).unwrap_err(),
+            GlbError::NodeMatrix(0, 2)
         );
     }
 }

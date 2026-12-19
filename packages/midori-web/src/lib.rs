@@ -9,21 +9,28 @@
 //!
 //! What it draws in this first cut: one `model.gltf` (a single primitive, PBR
 //! metallic-roughness, no textures, up to four morph targets with their
-//! POSITION deltas applied and their NORMAL deltas read but not applied),
-//! `light.directional`, `light.ambient`, a perspective `camera`, and the position,
-//! rotation and scale an `anim.track` / `anim.vector` puts a node at. Skinning,
-//! textures, shadows, environments and the interface kinds are the next slices.
-//! `scene::frame` takes a `pose_of` lookup and a `morph_of` lookup: `tracks::Tracks`
-//! answers the first from the document's `anim.track`, `anim.vector` and
-//! `anim.rotation` nodes, and `morph::Morphs` the second from its `anim.morph` nodes,
-//! at the clock `boot` carries (the animation-frame timestamp, with the first
-//! callback as its origin) — translation, rotation and scale alike,
-//! `anim.rotation` (the quaternion-slerp kind) through the same lookup, replacing
-//! the Euler orientation whole, and the morph weights by the glb's own target
-//! names; a track written with `clock = "frame"` reads the number of the frame
-//! being drawn instead of the seconds, and a track with a `state` plays in the
-//! share the document's `anim.fsm` gives that state, so a switch between two
-//! states is a cross-fade. glTF animation clips are still unread.
+//! POSITION deltas applied and their NORMAL deltas read but not applied, and a
+//! skin of at most `gltf::MAX_JOINTS` joints whose four-slot vertex weights the
+//! vertex stage applies), `light.directional`, `light.ambient`, a perspective
+//! `camera`, and the position, rotation and scale an `anim.track` /
+//! `anim.vector` puts a node at. Textures, shadows, environments and the
+//! interface kinds are the next slices. `scene::frame` takes a `pose_of`, a
+//! `morph_of` and a `joints_of` lookup: `tracks::Tracks` answers the first from
+//! the document's `anim.track`, `anim.vector` and `anim.rotation` nodes,
+//! `morph::Morphs` the second from its `anim.morph` nodes, and `skin::Skinning`
+//! the third from the glb's own skin, at the clock `boot` carries (the
+//! animation-frame timestamp, with the first callback as its origin) —
+//! translation, rotation and scale alike, `anim.rotation` (the quaternion-slerp
+//! kind) through the same lookup, replacing the Euler orientation whole, and the
+//! morph weights by the glb's own target names; a track written with
+//! `clock = "frame"` reads the number of the frame being drawn instead of the
+//! seconds, and a track with a `state` plays in the share the document's
+//! `anim.fsm` gives that state, so a switch between two states is a cross-fade.
+//! A joint is posed by the track whose target is the joint's glTF node name —
+//! which no shipped scene can write today, because a track target must be a
+//! mounted document node and a glb joint is not one: `skin` says so, and the
+//! clip slice that closes it (`animation = "<clip>"`) is the one after this.
+//! glTF animation clips are still unread.
 
 #![deny(unsafe_code)]
 
@@ -38,6 +45,7 @@ pub mod host;
 pub mod math;
 pub mod morph;
 pub mod scene;
+pub mod skin;
 pub mod tracks;
 
 pub use gltf::{GlbError, Mesh};

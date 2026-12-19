@@ -22,6 +22,10 @@ pub struct Draw {
     /// slot order; empty for a mesh with none. The length is the answer
     /// `morph_of` gives — see `frame`.
     pub morph: Vec<f32>,
+    /// The skin palette, one matrix per joint in the glb's own joint order
+    /// (`gl::u_joints`); empty for a mesh with no skin. The length is the
+    /// answer `joints_of` gives — see `frame`.
+    pub joints: Vec<Mat4>,
 }
 
 /// A directional light: where it points and how bright.
@@ -95,7 +99,13 @@ fn vec3_of(config: &midori_scene::RawConfig, key: &str) -> Option<[f32; 3]> {
 /// A node's `[nodes.transform]` as a matrix, in the order the native renderer
 /// composes it (translation * rotation * scale).
 pub fn transform_matrix(t: &TransformSpec) -> Mat4 {
-    crate::math::Mat4::trs([t.x, t.y, t.z], euler_xyz_to_quaternion(t.rotate), t.scale).0
+    posed_matrix(
+        [t.x, t.y, t.z],
+        euler_xyz_to_quaternion(t.rotate),
+        t.scale,
+        &crate::tracks::Pose::STILL,
+    )
+    .0
 }
 
 /// A `[rx, ry, rz]` in radians as a quaternion `x, y, z, w`, in the order the
@@ -126,23 +136,61 @@ pub fn euler_xyz_to_quaternion(r: [f32; 3]) -> [f32; 4] {
     ]
 }
 
-/// Build the frame from the document and a clock, through two lookups the
-/// caller supplies: `pose_of` for where a track puts a node, and `morph_of`
-/// for the weights of its morph targets. The anim maths live in
-/// `midori-anim-core`; `tracks` and `morph` answer the lookups from the
-/// document's own nodes.
+/// The matrix a node stands at: its own transform, then the parts a pose speaks
+/// for. A part the pose names replaces that part, and a part it leaves alone
+/// keeps the node's own value — the document's `[nodes.transform]` for a
+/// scene node, the file's `translation` / `rotation` / `scale` for a glb node —
+/// which is the native renderer's per-axis rule. A `pose.orientation` (an
+/// `anim.rotation` answer) replaces the rotation whole.
 ///
-/// `morph_of` answers the **final** length of `Draw::morph`, because it is
-/// the only one that knows it: the count comes from the glb the model draws,
-/// which this function never reads (the renderer has one compiled-in mesh,
-/// and `boot` is where it is in reach). Padding here would need a second
-/// source for the same number; `gl::draw_frame` weighs the slots past the
-/// list with an explicit 0, so a shorter answer is already safe.
+/// One implementation for the two places a transform is composed: a document
+/// node's `[nodes.transform]` (`frame`) and a glb node's local transform
+/// (`gltf::Local::posed`, i.e. a joint). Two copies of this rule is how a
+/// joint and the model it hangs on would start disagreeing.
+pub fn posed_matrix(
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+    pose: &crate::tracks::Pose,
+) -> crate::math::Mat4 {
+    let translation = pose
+        .position
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .unwrap_or(translation);
+    let rotation = match pose.orientation {
+        Some(q) => [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
+        None => pose
+            .rotate
+            .map(|r| euler_xyz_to_quaternion([r[0] as f32, r[1] as f32, r[2] as f32]))
+            .unwrap_or(rotation),
+    };
+    let scale = pose
+        .scale
+        .map(|s| [s[0] as f32, s[1] as f32, s[2] as f32])
+        .unwrap_or(scale);
+    crate::math::Mat4::trs(translation, rotation, scale)
+}
+
+/// Build the frame from the document and a clock, through three lookups the
+/// caller supplies: `pose_of` for where a track puts a node, `morph_of` for
+/// the weights of its morph targets, and `joints_of` for its skin palette. The
+/// anim maths live in `midori-anim-core`; `tracks`, `morph` and `skin` answer
+/// the lookups from the document's own nodes and the glb it draws.
+///
+/// `morph_of` answers the **final** length of `Draw::morph` and `joints_of`
+/// the final length of `Draw::joints`, because they are the only lookups that
+/// know them: both counts come from the glb the model draws, which this
+/// function never reads (the renderer has one fetched mesh, and `boot` is
+/// where it is in reach). Padding here would need a second source for the same
+/// number; `gl::draw_frame` weighs the slots past the morph list with an
+/// explicit 0, and uploads the identity at joint 0 for a draw with no palette,
+/// so a shorter answer is already safe.
 pub fn frame(
     doc: &SceneDocument,
     at: f64,
     pose_of: &dyn Fn(&str) -> crate::tracks::Pose,
     morph_of: &dyn Fn(&str) -> Vec<f32>,
+    joints_of: &dyn Fn(&str) -> Vec<Mat4>,
 ) -> Frame {
     let (width, height) = doc
         .window
@@ -208,48 +256,24 @@ pub fn frame(
             }
             "model.gltf" => {
                 let asset = str_of(&node.config, "asset").unwrap_or_default();
-                let mut model = node
-                    .transform
-                    .as_ref()
-                    .map(transform_matrix)
-                    .unwrap_or(crate::math::Mat4::IDENTITY.0);
                 // A track moves the node: each part it speaks for replaces that
                 // part of the transform, and a part no track moves keeps what
-                // `[nodes.transform]` wrote (the native renderer's per-axis rule).
-                let pose = pose_of(&node.id);
-                if let Some([x, y, z]) = pose.position {
-                    model[3] = [x as f32, y as f32, z as f32, 1.0];
-                }
-                if pose.rotate.is_some() || pose.scale.is_some() || pose.orientation.is_some() {
-                    let base_rotate = node
-                        .transform
-                        .as_ref()
-                        .map(|t| t.rotate)
-                        .unwrap_or([0.0; 3]);
-                    let base_scale = node.transform.as_ref().map(|t| t.scale).unwrap_or([1.0; 3]);
-                    let scale = pose.scale.map(|s| [s[0] as f32, s[1] as f32, s[2] as f32]);
-                    // Rotations last: a node carries at most one orientation, so
-                    // a slerped `anim.rotation` answer replaces whatever the
-                    // Euler basis (document or axis track) would have written —
-                    // the shape of the native renderer's write. `trs` takes a
-                    // unit quaternion; the keys are normalised at parse and
-                    // `blend_rotations` normalises its answer.
-                    let rotation = match pose.orientation {
-                        Some(q) => [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
-                        None => euler_xyz_to_quaternion(
-                            pose.rotate
-                                .map(|r| [r[0] as f32, r[1] as f32, r[2] as f32])
-                                .unwrap_or(base_rotate),
-                        ),
-                    };
-                    model = crate::math::Mat4::trs(
-                        [model[3][0], model[3][1], model[3][2]],
-                        rotation,
-                        scale.unwrap_or(base_scale),
-                    )
-                    .0;
-                }
+                // `[nodes.transform]` wrote (the native renderer's per-axis
+                // rule). Rotations last: a slerped `anim.rotation` answer
+                // replaces whatever the Euler basis (document or axis track)
+                // would have written; `trs` takes a unit quaternion, the keys
+                // are normalised at parse and `blend_rotations` normalises its
+                // answer.
+                let transform = node.transform.unwrap_or_default();
+                let model = posed_matrix(
+                    [transform.x, transform.y, transform.z],
+                    euler_xyz_to_quaternion(transform.rotate),
+                    transform.scale,
+                    &pose_of(&node.id),
+                )
+                .0;
                 let morph = morph_of(&node.id);
+                let joints = joints_of(&node.id);
                 // `ModelConfig` spells the colour `color`; it has no `tint` and
                 // no `base_color`, and its own `deny_unknown_fields` would refuse
                 // either — so the first cut read a key no document can hold and
@@ -268,6 +292,7 @@ pub fn frame(
                     metallic: num_of(&node.config, "metallic").unwrap_or(0.0) as f32,
                     roughness: num_of(&node.config, "roughness").unwrap_or(0.8) as f32,
                     morph,
+                    joints,
                 });
             }
             _ => {}
@@ -300,6 +325,22 @@ mod tests {
         Vec::new()
     }
 
+    fn no_joints(_: &str) -> Vec<Mat4> {
+        Vec::new()
+    }
+
+    /// The transform tests: a frame with no skin palette. `frame` takes the
+    /// palette lookup too — the skin tests below spell it out, everything here
+    /// is about where a node stands.
+    fn frame_at(
+        doc: &SceneDocument,
+        at: f64,
+        pose_of: &dyn Fn(&str) -> crate::tracks::Pose,
+        morph_of: &dyn Fn(&str) -> Vec<f32>,
+    ) -> Frame {
+        frame(doc, at, pose_of, morph_of, &no_joints)
+    }
+
     /// The repository's morph fixture, with its two targets, as the renderer
     /// would hand them to `morph_of`.
     fn morph_targets() -> Vec<crate::gltf::MorphTarget> {
@@ -315,7 +356,7 @@ mod tests {
         let doc = SceneDocument::from_text(&text).unwrap();
         let morphs = crate::morph::Morphs::of(&doc);
         let targets = morph_targets();
-        frame(&doc, at, &no_tracks, &|node| {
+        frame_at(&doc, at, &no_tracks, &|node| {
             morphs.weights_at(node, at, &targets)
         })
     }
@@ -363,7 +404,7 @@ mod tests {
     fn the_repository_s_morph_scene_builds_one_draw_and_a_sun() {
         let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
         let doc = SceneDocument::from_text(&text).unwrap();
-        let f = frame(&doc, 0.0, &no_tracks, &no_morph);
+        let f = frame_at(&doc, 0.0, &no_tracks, &no_morph);
         assert_eq!(f.width, 640);
         assert_eq!(f.height, 400);
         assert_eq!(f.draws.len(), 1, "one model.gltf");
@@ -394,14 +435,14 @@ mod tests {
             "asset = \"cube.glb\"\ncolor = \"#ff0000\"\n",
         );
         let doc = SceneDocument::from_text(text).unwrap();
-        let f = frame(&doc, 0.0, &no_tracks, &no_morph);
+        let f = frame_at(&doc, 0.0, &no_tracks, &no_morph);
         assert_eq!(f.draws.len(), 1);
         // #ff0000 is sRGB (1, 0, 0); linear keeps the red channel at 1.
         assert_eq!(f.draws[0].base_color, [1.0, 0.0, 0.0, 1.0]);
         // And a model with no `color` is the fallback, not the document's.
         let plain = text.replace("color = \"#ff0000\"\n", "");
         let doc = SceneDocument::from_text(&plain).unwrap();
-        let f = frame(&doc, 0.0, &no_tracks, &no_morph);
+        let f = frame_at(&doc, 0.0, &no_tracks, &no_morph);
         assert_eq!(f.draws[0].base_color, [0.8, 0.8, 0.8, 1.0]);
     }
 
@@ -420,7 +461,7 @@ mod tests {
         let doc = SceneDocument::from_text(text).unwrap();
         // Quarter turn about y: +x maps onto -z (column-major: model[2][0] = -1).
         let quarter = std::f64::consts::FRAC_PI_2;
-        let f = frame(
+        let f = frame_at(
             &doc,
             0.0,
             &|_| crate::tracks::Pose {
@@ -453,7 +494,7 @@ mod tests {
         );
         let doc = SceneDocument::from_text(text).unwrap();
         let tracks = crate::tracks::Tracks::of(&doc);
-        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let f = frame_at(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
         let m = f.draws[0].model;
         // Column-major: column 0 is where +x lands. A quarter turn about y
         // sends +x to -z, the same place the Euler track above sends it.
@@ -488,7 +529,7 @@ mod tests {
         // Euler: a quarter turn about x. Quaternion: a quarter turn about y.
         let quarter = std::f64::consts::FRAC_PI_2;
         let s = 2.0f64.powf(-0.5);
-        let f = frame(
+        let f = frame_at(
             &doc,
             0.0,
             &|_| crate::tracks::Pose {
@@ -529,7 +570,7 @@ mod tests {
         );
         let doc = SceneDocument::from_text(text).unwrap();
         let tracks = crate::tracks::Tracks::of(&doc);
-        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let f = frame_at(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
         let m = f.draws[0].model;
         // Translation: the track moved x to 5; y and z stand where the document put them.
         assert!((m[3][0] - 5.0).abs() < 1e-6, "tracked x: {m:?}");
@@ -566,7 +607,7 @@ mod tests {
             pose.orientation.is_some() && pose.scale.is_some(),
             "{pose:?}"
         );
-        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let f = frame_at(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
         let m = f.draws[0].model;
         // Under a quarter turn about y the y axis is unmoved, so the y column is
         // still the y axis, now 9 long; x and z are unscaled.
@@ -599,7 +640,7 @@ mod tests {
         );
         let doc = SceneDocument::from_text(text).unwrap();
         let tracks = crate::tracks::Tracks::of(&doc);
-        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let f = frame_at(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
         let m = f.draws[0].model;
         assert!(
             (m[0][0] - 1.0).abs() < 1e-6,
@@ -621,7 +662,7 @@ mod tests {
             "target = \"box\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 1.0]]\n",
         );
         let doc = SceneDocument::from_text(text).unwrap();
-        let f = frame(
+        let f = frame_at(
             &doc,
             0.0,
             &|_| crate::tracks::Pose {
@@ -650,7 +691,7 @@ mod tests {
         );
         let doc = SceneDocument::from_text(text).unwrap();
         let tracks = crate::tracks::Tracks::of(&doc);
-        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let f = frame_at(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
         let m = f.draws[0].model;
         assert!((m[0][0] - 2.0).abs() < 1e-6, "x scale: {m:?}");
         assert!(
@@ -664,7 +705,7 @@ mod tests {
     fn a_track_s_position_replaces_the_model_s_translation() {
         let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
         let doc = SceneDocument::from_text(&text).unwrap();
-        let f = frame(
+        let f = frame_at(
             &doc,
             0.5,
             &|id| {
@@ -711,7 +752,7 @@ mod tests {
         let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
         let doc = SceneDocument::from_text(&text).unwrap();
         let asked = std::cell::RefCell::new(Vec::new());
-        let f = frame(&doc, 0.0, &no_tracks, &|node| {
+        let f = frame_at(&doc, 0.0, &no_tracks, &|node| {
             asked.borrow_mut().push(node.to_owned());
             vec![0.25]
         });
@@ -720,6 +761,38 @@ mod tests {
             f.draws[0].morph,
             vec![0.25],
             "and the answer's length is the draw's"
+        );
+    }
+
+    // The skin palette reaches the draw: `joints_of` is asked once, by the id
+    // of the node the model is drawn from, and its answer is what `gl` uploads.
+    // A `frame` that took the lookup and dropped it is the same bug one layer
+    // up as a `pose_of` it ignores.
+    //
+    // MUT:frame-drops-joints — `Draw { joints: Vec::new(), .. }` reds the first
+    // assertion.
+    #[test]
+    fn a_skin_palette_reaches_the_draw_from_the_lookup() {
+        let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
+        let doc = SceneDocument::from_text(&text).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let idle = crate::math::Mat4::IDENTITY.0;
+        let f = frame(&doc, 0.0, &no_tracks, &no_morph, &|node| {
+            asked.borrow_mut().push(node.to_owned());
+            vec![idle, idle]
+        });
+        assert_eq!(
+            asked.into_inner(),
+            vec!["shape".to_owned()],
+            "asked for the node's own id, once"
+        );
+        assert_eq!(f.draws[0].joints, vec![idle, idle]);
+        // A lookup with no palette leaves the draw without one, which is what
+        // `gl` turns into the identity at slot 0 for a mesh with no skin.
+        assert!(
+            frame_at(&doc, 0.0, &no_tracks, &no_morph).draws[0]
+                .joints
+                .is_empty()
         );
     }
 }

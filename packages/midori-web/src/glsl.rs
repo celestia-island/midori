@@ -11,6 +11,14 @@
 //! times its weight (`u_morph[i]`, one per slot, set by every draw). The
 //! normal is **not** morphed — a target's NORMAL delta is read by `gltf` and
 //! kept, and the lighting of a bent surface is the slice that applies it.
+//!
+//! Skinning: after the morph deltas, the vertex is weighted by its four joint
+//! slots — `a_joints0` names a slot, `a_weights0` weighs it, and `u_joints[slot]`
+//! is that joint's global transform times its inverse bind matrix, uploaded by
+//! every draw. glTF puts morphing before skinning (a target moves the vertex in
+//! object space, then the skin carries it), and the normal is carried by the
+//! same weighted matrix — accurate for the rigid joints a minimal fixture has,
+//! approximate for a joint that scales its children unevenly.
 
 /// The vertex stage: position and normal to world space, then to clip.
 pub const VERTEX: &str = r#"#version 300 es
@@ -20,20 +28,34 @@ precision highp float;
 // vertex buffers to 0 and 1 by convention, and a driver that ordered the
 // attributes differently would put a normal where a position belongs. GLSL ES
 // 3.00 lets the shader say which is which. The morph deltas follow at 2..5
-// (gl::MORPH_LOCATION), one slot per target.
+// (gl::MORPH_LOCATION), one slot per target, and a skin's joint indices and
+// weights at 6 and 7 (gl::JOINTS_LOCATION, gl::WEIGHTS_LOCATION).
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_morph0;
 layout(location = 3) in vec3 a_morph1;
 layout(location = 4) in vec3 a_morph2;
 layout(location = 5) in vec3 a_morph3;
+layout(location = 6) in vec4 a_joints0;
+layout(location = 7) in vec4 a_weights0;
 
 uniform mat4 u_model;
 uniform mat4 u_view_projection;
 uniform float u_morph[4];
+// One matrix per joint slot, at most gltf::MAX_JOINTS of them; every draw
+// uploads all of them, the slots it has no joint for being the identity.
+uniform mat4 u_joints[32];
 
 out vec3 v_normal;
 out vec3 v_world;
+
+// A joint index rides in a float attribute (the host's one attribute op is
+// the floating-point vertexAttribPointer), so it is rounded back to an int —
+// an index a u16 can hold is exact in a float, and the reader refused any
+// vertex whose index is past the draw's palette.
+int joint_at(float slot) {
+    return int(slot + 0.5);
+}
 
 void main() {
     // Each slot spelled out rather than a loop: the deltas are four separate
@@ -44,12 +66,21 @@ void main() {
         + u_morph[1] * a_morph1
         + u_morph[2] * a_morph2
         + u_morph[3] * a_morph3;
-    vec4 world = u_model * vec4(position, 1.0);
+    // glTF morphs in object space and skins after: the four weighted joint
+    // matrices carry the morphed vertex. A mesh with no skin has both
+    // attributes disabled — (0,0,0,0) and (0,0,0,1) — so it reads joint 0 at
+    // weight 1, and `u_joints[0]` is the identity on a draw with no palette.
+    mat4 skin = u_joints[joint_at(a_joints0.x)] * a_weights0.x
+        + u_joints[joint_at(a_joints0.y)] * a_weights0.y
+        + u_joints[joint_at(a_joints0.z)] * a_weights0.z
+        + u_joints[joint_at(a_joints0.w)] * a_weights0.w;
+    vec4 world = u_model * skin * vec4(position, 1.0);
     v_world = world.xyz;
     // The normal matrix is the model's upper-left 3x3 with scale divided out;
     // for the uniform scales a scene uses, renormalising after the transform
-    // is the same thing and costs less than a mat3 inverse.
-    v_normal = normalize(mat3(u_model) * a_normal);
+    // is the same thing and costs less than a mat3 inverse. The skin's upper
+    // 3x3 goes with it, in the same weighted sum.
+    v_normal = normalize(mat3(u_model) * mat3(skin) * a_normal);
     gl_Position = u_view_projection * world;
 }
 "#;
@@ -153,6 +184,21 @@ mod tests {
                 "a_morph{slot} is not at location {at}"
             );
         }
+        // And the skin's two, at the numbers `gl` builds the VAO with.
+        let joints = crate::gl::JOINTS_LOCATION;
+        let weights = crate::gl::WEIGHTS_LOCATION;
+        assert!(
+            VERTEX.contains(&format!("layout(location = {joints}) in vec4 a_joints0")),
+            "a_joints0 is not at location {joints}"
+        );
+        assert!(
+            VERTEX.contains(&format!("layout(location = {weights}) in vec4 a_weights0")),
+            "a_weights0 is not at location {weights}"
+        );
+        // The two slots are distinct and inside the sixteen a WebGL 2 context
+        // guarantees, together with every attribute the shader declares.
+        assert_ne!(joints, weights);
+        assert!(weights < 16, "eight slots used, sixteen guaranteed");
     }
 
     // The vertex stage weighs every slot by its own uniform, each term spelled
@@ -188,6 +234,70 @@ mod tests {
         );
     }
 
+    // The skin terms: every joint slot weighs an element of the attribute pair,
+    // and the palette's length is the Rust constant's. A shader that declared
+    // the attributes and never weighted them would pass the location and name
+    // tests and draw a still mesh — which is the bug a bind-pose fixture cannot
+    // see, so this test reads the terms.
+    //
+    // MUT:glsl-skin-single-slot — dropping three of the four weighted terms reds
+    // the first count (the vertex would follow slot 0 alone).
+    // MUT:glsl-skin-weight-dropped — summing the matrices without
+    // " * a_weights0" reds the term assertion.
+    #[test]
+    fn the_vertex_shader_weighs_four_joint_slots_by_their_weights() {
+        for slot in ["x", "y", "z", "w"] {
+            let matrix = format!("u_joints[joint_at(a_joints0.{slot})]");
+            let term = format!("{matrix} * a_weights0.{slot}");
+            assert!(
+                VERTEX.contains(&term),
+                "no term {term:?} in the vertex stage"
+            );
+        }
+        assert_eq!(
+            VERTEX.matches("u_joints[joint_at(").count(),
+            4,
+            "four slots, each weighed once"
+        );
+        // The array is as long as the constant the Rust side looks locations up
+        // by: a longer shader array would leave the Rust loop short, and a
+        // shorter one would have the real getUniformLocation answer none.
+        assert!(
+            VERTEX.contains(&format!(
+                "uniform mat4 u_joints[{}];",
+                crate::gltf::MAX_JOINTS
+            )),
+            "the array is spelled with MAX_JOINTS's value"
+        );
+        // A joint index rides in a float attribute, so the shader rounds it back
+        // to an integer: indexing a uniform array with a float is not GLSL.
+        assert!(
+            VERTEX.contains("int(slot + 0.5)"),
+            "the joint index is rounded to an int"
+        );
+    }
+
+    // glTF morphes in object space and skins afterwards: the vertex the skin
+    // carries is the one the morph terms moved. A shader that skinned
+    // "a_position" directly would drop every morph on a skinned mesh, and a
+    // shader that skinned the morphed vertex and then ... applied u_model after
+    // is the order this asserts.
+    //
+    // MUT:glsl-skin-before-morph — skinning "a_position" instead of "position"
+    // reds the world-term assertion.
+    #[test]
+    fn the_vertex_shader_skins_the_morphed_vertex_after_morphing_it() {
+        assert!(
+            VERTEX.contains("vec4 world = u_model * skin * vec4(position, 1.0);"),
+            "the skinned vertex is the morphed one, then the model"
+        );
+        // The normal goes through the same weighted matrix (its upper 3x3) and
+        // the model's, then is renormalised.
+        assert!(
+            VERTEX.contains("mat3(u_model) * mat3(skin) * a_normal"),
+            "the normal is carried by the skin's own upper-left 3x3"
+        );
+    }
     #[test]
     fn every_uniform_the_vertex_sets_the_fragment_reads_by_the_same_name() {
         // The names the Rust side sets, so a renamed uniform reds here rather

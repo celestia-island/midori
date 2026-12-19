@@ -13,7 +13,7 @@
 #[cfg(target_family = "wasm")]
 /// The `Gl` trait against the real host: one WIT op per call.
 pub mod wit {
-    use crate::gl::{Gl, Handle, MORPH_LOCATION, consts};
+    use crate::gl::{Gl, Handle, JOINTS_LOCATION, MORPH_LOCATION, WEIGHTS_LOCATION, consts};
     use tairitsu_vdom::platform::DomOps;
     use tairitsu_vdom::platform::query::QueryOps;
     use tairitsu_vdom::platform::webgl::{WebGLContext, WebGLContextKind, WebGLOps};
@@ -144,6 +144,7 @@ pub mod wit {
             normals: Handle,
             indices: Handle,
             morphs: &[Handle],
+            skin: Option<(Handle, Handle)>,
         ) -> Handle {
             let vao = self.platform.webgl_create_vertex_array(self.ctx);
             self.platform.webgl_bind_vertex_array(self.ctx, vao);
@@ -173,6 +174,19 @@ pub mod wit {
                     .webgl_enable_vertex_attrib_array(self.ctx, location);
                 self.platform
                     .webgl_vertex_attrib_pointer(self.ctx, location, 3, false, 12, 0);
+            }
+            // a_joints0 / a_weights0, four floats each: the joint indices are
+            // widened on the upload side, because the one attribute op the WIT
+            // interface has is the floating-point `vertexAttribPointer`.
+            if let Some((joints, weights)) = skin {
+                for (location, buffer) in [(JOINTS_LOCATION, joints), (WEIGHTS_LOCATION, weights)] {
+                    self.platform
+                        .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, buffer.0);
+                    self.platform
+                        .webgl_enable_vertex_attrib_array(self.ctx, location);
+                    self.platform
+                        .webgl_vertex_attrib_pointer(self.ctx, location, 4, false, 16, 0);
+                }
             }
             self.platform
                 .webgl_bind_buffer(self.ctx, consts::ELEMENT_ARRAY_BUFFER, indices.0);

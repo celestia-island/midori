@@ -48,6 +48,14 @@ impl Handle {
 /// the wrong vertices by the right weights.
 pub const MORPH_LOCATION: u32 = 2;
 
+/// The attribute location of a skin's four joint indices (`a_joints0`) and of
+/// its four weights (`a_weights0`): the two slots right after the morph deltas.
+/// A WebGL 2 context guarantees sixteen attribute slots, so 0..=7 leaves eight
+/// for the textures, tangents and colours this crate does not read yet.
+pub const JOINTS_LOCATION: u32 = MORPH_LOCATION + crate::gltf::MAX_MORPH as u32;
+/// The attribute location of a skin's four weights (`a_weights0`).
+pub const WEIGHTS_LOCATION: u32 = JOINTS_LOCATION + 1;
+
 /// What the renderer needs from a GL context. One method per WIT op it calls,
 /// with the handle types this crate owns.
 #[allow(missing_docs)] // one line per WIT op; the trait doc says what each is
@@ -56,16 +64,21 @@ pub trait Gl {
     fn program(&self, vertex: Handle, fragment: Handle) -> Result<Handle, String>;
     fn uniform_location(&self, program: Handle, name: &str) -> Option<Handle>;
     fn buffer(&self, target: u32, bytes: &[u8], usage: u32) -> Handle;
-    /// Build the VAO: position at 0, normal at 1, and each morph delta at
-    /// `MORPH_LOCATION + its slot`. A slot the mesh does not have is left
-    /// disabled — the shader reads the constant attribute there, which is
-    /// zero, and `draw_frame` weighs it with an explicit 0 anyway.
+    /// Build the VAO: position at 0, normal at 1, each morph delta at
+    /// `MORPH_LOCATION + its slot`, the joint indices at `JOINTS_LOCATION` and
+    /// the weights at `WEIGHTS_LOCATION` when the mesh carries a skin. A slot
+    /// the mesh does not have is left disabled, and a disabled attribute
+    /// reads GL's constant `(0, 0, 0, 1)`; `draw_frame` weighs the morph slots
+    /// with an explicit 0, and uploads the identity at `u_joints[0]` (the joint
+    /// a disabled `a_joints0` names, at the weight a disabled `a_weights0`
+    /// gives) for a draw with no skin.
     fn vertex_array(
         &self,
         positions: Handle,
         normals: Handle,
         indices: Handle,
         morphs: &[Handle],
+        skin: Option<(Handle, Handle)>,
     ) -> Handle;
     fn clear(&self, color: [f32; 4]);
     fn use_program(&self, program: Handle);
@@ -150,9 +163,38 @@ impl MeshOnGpu {
             })
             .collect();
         let morph_count = morphs.len();
-        let vertex_array = gl.vertex_array(p, n, i, &morphs);
+        // The skin's two vertex buffers, when the mesh carries one. The joint
+        // indices are widened to `f32` here: the shader declares `a_joints0` as
+        // `vec4` and rounds, because the WIT interface's one vertex-attribute
+        // op is the floating-point `vertexAttribPointer` (there is no
+        // `vertexAttribIPointer` for an integer attribute), and every index a
+        // `u16` can hold is exact in `f32`.
+        let skin = if mesh.joints.len() == mesh.weights.len() && !mesh.joints.is_empty() {
+            let joint_bytes: Vec<u8> = mesh
+                .joints
+                .iter()
+                .flatten()
+                .flat_map(|index| f32::from(*index).to_ne_bytes())
+                .collect();
+            let weight_bytes: Vec<u8> = mesh
+                .weights
+                .iter()
+                .flatten()
+                .flat_map(|weight| weight.to_ne_bytes())
+                .collect();
+            let joints = gl.buffer(consts::ARRAY_BUFFER, &joint_bytes, consts::STATIC_DRAW);
+            let weights = gl.buffer(consts::ARRAY_BUFFER, &weight_bytes, consts::STATIC_DRAW);
+            Some((joints, weights))
+        } else {
+            None
+        };
+        let vertex_array = gl.vertex_array(p, n, i, &morphs, skin);
         let mut buffers = vec![p, n, i];
         buffers.extend(morphs);
+        if let Some((joints, weights)) = skin {
+            buffers.push(joints);
+            buffers.push(weights);
+        }
         MeshOnGpu {
             vertex_array,
             index_count: mesh.indices.len(),
@@ -181,6 +223,8 @@ pub struct Program {
     /// `u_morph[0..MAX_MORPH]`, one location per slot: an array uniform is
     /// addressed element by element in WebGL.
     pub morph: [Handle; crate::gltf::MAX_MORPH],
+    /// `u_joints[0..MAX_JOINTS]`, the skin palette, looked up the same way.
+    pub joints: [Handle; crate::gltf::MAX_JOINTS],
 }
 
 impl Program {
@@ -197,6 +241,10 @@ impl Program {
         for (slot, location) in morph.iter_mut().enumerate() {
             *location = at(&format!("u_morph[{slot}]"))?;
         }
+        let mut joints = [Handle::NONE; crate::gltf::MAX_JOINTS];
+        for (slot, location) in joints.iter_mut().enumerate() {
+            *location = at(&format!("u_joints[{slot}]"))?;
+        }
         Ok(Program {
             handle,
             model: at("u_model")?,
@@ -211,6 +259,7 @@ impl Program {
             sun_intensity: at("u_sun_intensity")?,
             has_sun: at("u_has_sun")?,
             morph,
+            joints,
         })
     }
 }
@@ -256,6 +305,24 @@ pub fn draw_frame(
         // draw is the price of never writing it.
         for (slot, location) in program.morph.iter().enumerate() {
             gl.uniform_1f(*location, draw.morph.get(slot).copied().unwrap_or(0.0));
+        }
+        // And every joint slot, the ones past this draw's palette to the
+        // identity — for the same reason, one step further: the program is
+        // shared by every draw, so a plain mesh drawn after a skinned one would
+        // otherwise read the skinned one's joint 0. A mesh with no skin has
+        // `a_joints0` / `a_weights0` disabled, and a disabled attribute reads
+        // (0,0,0,0) / (0,0,0,1): joint 0 at weight 1, which is the identity here
+        // and leaves the vertex where `u_model` puts it. The identity in every
+        // later slot is what keeps a stale matrix from a previous draw
+        // unreachable even when a hand-built mesh names a slot its palette has
+        // not got.
+        for (slot, location) in program.joints.iter().enumerate() {
+            let columns = draw
+                .joints
+                .get(slot)
+                .copied()
+                .unwrap_or(crate::math::Mat4::IDENTITY.0);
+            gl.uniform_matrix(*location, &crate::math::Mat4(columns).to_columns());
         }
         gl.draw_elements(mesh.index_count, mesh.index_type);
     }
@@ -343,7 +410,14 @@ pub mod recorder {
             ));
             self.mint()
         }
-        fn vertex_array(&self, p: Handle, n: Handle, i: Handle, morphs: &[Handle]) -> Handle {
+        fn vertex_array(
+            &self,
+            p: Handle,
+            n: Handle,
+            i: Handle,
+            morphs: &[Handle],
+            skin: Option<(Handle, Handle)>,
+        ) -> Handle {
             self.push(format!("vertexArray {p:?} {n:?} {i:?}"));
             // One line per morph slot the VAO enables, with its location, so
             // a test can count the slots bound against the shader's four.
@@ -352,6 +426,11 @@ pub mod recorder {
                     "attrib {} {buffer:?}",
                     MORPH_LOCATION as usize + slot
                 ));
+            }
+            // And the skin's two slots, at the numbers the shader spells.
+            if let Some((joints, weights)) = skin {
+                self.push(format!("attrib {JOINTS_LOCATION} {joints:?}"));
+                self.push(format!("attrib {WEIGHTS_LOCATION} {weights:?}"));
             }
             self.mint()
         }
@@ -396,7 +475,13 @@ mod tests {
 
     fn frame_of(scene: &str) -> crate::scene::Frame {
         let doc = midori_scene::SceneDocument::from_text(scene).unwrap();
-        scene::frame(&doc, 0.0, &|_| crate::tracks::Pose::STILL, &|_| Vec::new())
+        scene::frame(
+            &doc,
+            0.0,
+            &|_| crate::tracks::Pose::STILL,
+            &|_| Vec::new(),
+            &|_| Vec::new(),
+        )
     }
 
     /// The mesh of the repository's morph fixture, read by the real reader.
@@ -446,6 +531,8 @@ mod tests {
             normals: vec![[0.0, 1.0, 0.0]; 3],
             indices: vec![0, 1, 2],
             morph_targets: vec![],
+            joints: vec![],
+            weights: vec![],
         };
         let gpu = MeshOnGpu::upload(&r, &mesh);
         let frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
@@ -654,9 +741,13 @@ mod tests {
             &std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap(),
         )
         .unwrap();
-        let mut frame = scene::frame(&doc, 1.0, &|_| crate::tracks::Pose::STILL, &|_| {
-            vec![0.5, 0.25]
-        });
+        let mut frame = scene::frame(
+            &doc,
+            1.0,
+            &|_| crate::tracks::Pose::STILL,
+            &|_| vec![0.5, 0.25],
+            &|_| Vec::new(),
+        );
         assert_eq!(frame.draws.len(), 1);
         // The same mesh again, with no morph weights at all.
         let plain = crate::scene::Draw {
@@ -690,6 +781,8 @@ mod tests {
             normals: vec![[0.0, 1.0, 0.0]; 3],
             indices: vec![0, 1, 2],
             morph_targets: vec![delta; crate::gltf::MAX_MORPH + 2],
+            joints: vec![],
+            weights: vec![],
         };
         let gpu = MeshOnGpu::upload(&r, &mesh);
         assert_eq!(gpu.morph_count, crate::gltf::MAX_MORPH);
@@ -698,6 +791,155 @@ mod tests {
         assert_eq!(
             lines_starting(&r, "buffer").len(),
             3 + crate::gltf::MAX_MORPH
+        );
+    }
+
+    /// The mesh of the repository's skin fixture, read by the real reader.
+    fn skinned_mesh() -> crate::Mesh {
+        crate::gltf::read_glb(include_bytes!("../scenes/skin.glb"))
+            .unwrap()
+            .mesh
+    }
+
+    /// Every matrix the log shows uploaded to the program's joint locations, in
+    /// order: one block per draw, a column-major 16 floats each.
+    fn joint_uploads(r: &recorder::Recorder, program: &Program) -> Vec<[f32; 16]> {
+        let joint = |line: &str| {
+            program
+                .joints
+                .iter()
+                .any(|handle| line.starts_with(&format!("uniformMatrix {handle:?} ")))
+        };
+        r.log()
+            .iter()
+            .filter(|line| joint(line))
+            .map(|line| {
+                let open = line.find('[').unwrap();
+                let close = line.rfind(']').unwrap();
+                let values: Vec<f32> = line[open + 1..close]
+                    .split(", ")
+                    .map(|value| value.parse::<f32>().unwrap())
+                    .collect();
+                let mut columns = [0.0f32; 16];
+                columns.copy_from_slice(&values);
+                columns
+            })
+            .collect()
+    }
+
+    // A skinned mesh uploads two more vertex buffers — the joint indices widened
+    // to f32 (the host's one attribute op is the floating-point
+    // vertexAttribPointer) and the weights — and the VAO enables them at the
+    // locations the shader spells. The joint buffer carries INDICES and not
+    // weights: the recorder fingerprints each buffer's sum of squares, and the
+    // fixture's two are different numbers (the joint slots are 0, 1, 1 and 1,
+    // so 3; the weights are 1, 0.5+0.5, 1 and 1, so 3.5).
+    //
+    // MUT:upload-skips-skin-buffers — None for the skin reds the attrib lines.
+    // MUT:upload-swaps-joints-and-weights — passing (weights, joints) reds the
+    // two fingerprints.
+    #[test]
+    fn a_skinned_mesh_uploads_its_two_buffers_at_locations_six_and_seven() {
+        let r = recorder::Recorder::default();
+        let mesh = skinned_mesh();
+        assert_eq!(mesh.joints.len(), mesh.weights.len(), "one row a vertex");
+        assert_eq!(mesh.joints.len(), 4);
+        MeshOnGpu::upload(&r, &mesh);
+        assert_eq!(
+            lines_starting(&r, "attrib"),
+            vec![
+                format!("attrib {} Handle(4)", JOINTS_LOCATION),
+                format!("attrib {} Handle(5)", WEIGHTS_LOCATION),
+            ],
+            "the two skin slots, each on its own buffer"
+        );
+        let buffers = lines_starting(&r, "buffer");
+        assert_eq!(
+            buffers.len(),
+            5,
+            "position, normal, indices, joints, weights: {buffers:?}"
+        );
+        let joint_q: f32 = mesh
+            .joints
+            .iter()
+            .flatten()
+            .map(|joint| f32::from(*joint) * f32::from(*joint))
+            .sum();
+        let weight_q: f32 = mesh.weights.iter().flatten().map(|w| w * w).sum();
+        assert!(
+            (joint_q - 3.0).abs() < 1e-6,
+            "the joint fingerprint: {joint_q}"
+        );
+        assert!((weight_q - 3.5).abs() < 1e-6, "the weight one: {weight_q}");
+        assert!(
+            buffers[3].ends_with(&format!("q={joint_q:.3}")),
+            "the fourth buffer is the joint indices: {}",
+            buffers[3]
+        );
+        assert!(
+            buffers[4].ends_with(&format!("q={weight_q:.3}")),
+            "the fifth is the weights: {}",
+            buffers[4]
+        );
+        // And a mesh with no skin binds neither slot (it does bind its morph
+        // slots, so this is not a VAO that enabled nothing at all).
+        let r = recorder::Recorder::default();
+        MeshOnGpu::upload(&r, &morph_mesh());
+        let attribs = lines_starting(&r, "attrib");
+        assert_eq!(attribs.len(), crate::gltf::MAX_MORPH - 2, "{attribs:?}");
+        assert!(
+            attribs
+                .iter()
+                .all(|line| !line.contains(&format!("attrib {JOINTS_LOCATION} "))
+                    && !line.contains(&format!("attrib {WEIGHTS_LOCATION} "))),
+            "the plain mesh binds neither skin slot: {attribs:?}"
+        );
+    }
+
+    // Every draw uploads the WHOLE u_joints array: the palette it has, and the
+    // identity in the slots past it. The one program persists its uniforms from
+    // draw to draw, so a skinned draw followed by a plain one would otherwise
+    // read the skinned one's joint 0 — and a mesh with no skin has a_joints0 and
+    // a_weights0 disabled, which reads joint 0 at weight 1.
+    //
+    // MUT:draw-skips-joint-identity — uploading only the palette's own length
+    // reds the second block (a plain draw would upload nothing).
+    // MUT:draw-palette-not-identity-padded — leaving the tail from the previous
+    // draw reds the padded slots.
+    #[test]
+    fn every_draw_sets_the_whole_palette_and_the_identity_past_it() {
+        let r = recorder::Recorder::default();
+        let program = Program::link(&r).unwrap();
+        let gpu = MeshOnGpu::upload(&r, &skinned_mesh());
+        let mut frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
+        assert_eq!(frame.draws.len(), 1);
+        let first = crate::math::Mat4::trs([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]).0;
+        let second = crate::math::Mat4::trs([0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]).0;
+        frame.draws[0].joints = vec![first, second];
+        // The same frame again with no palette at all.
+        frame.draws.push(crate::scene::Draw {
+            joints: vec![],
+            ..frame.draws[0].clone()
+        });
+        draw_frame(&r, &program, &frame, &[("morph.glb", &gpu)]);
+        assert_eq!(r.draws(), 2);
+        let uploads = joint_uploads(&r, &program);
+        assert_eq!(
+            uploads.len(),
+            2 * crate::gltf::MAX_JOINTS,
+            "the whole array, on every draw"
+        );
+        let identity = crate::math::Mat4::IDENTITY.to_columns();
+        let (one, two) = uploads.split_at(crate::gltf::MAX_JOINTS);
+        assert_eq!(one[0], crate::math::Mat4(first).to_columns());
+        assert_eq!(one[1], crate::math::Mat4(second).to_columns());
+        assert!(
+            one[2..].iter().all(|matrix| *matrix == identity),
+            "the slots past the palette are the identity"
+        );
+        assert!(
+            two.iter().all(|matrix| *matrix == identity),
+            "a draw with no palette is the identity everywhere"
         );
     }
 }
