@@ -13,7 +13,7 @@
 #[cfg(target_family = "wasm")]
 /// The `Gl` trait against the real host: one WIT op per call.
 pub mod wit {
-    use crate::gl::{Gl, Handle, consts};
+    use crate::gl::{Gl, Handle, MORPH_LOCATION, consts};
     use tairitsu_vdom::platform::DomOps;
     use tairitsu_vdom::platform::query::QueryOps;
     use tairitsu_vdom::platform::webgl::{WebGLContext, WebGLContextKind, WebGLOps};
@@ -138,7 +138,13 @@ pub mod wit {
             Handle(b)
         }
 
-        fn vertex_array(&self, positions: Handle, normals: Handle, indices: Handle) -> Handle {
+        fn vertex_array(
+            &self,
+            positions: Handle,
+            normals: Handle,
+            indices: Handle,
+            morphs: &[Handle],
+        ) -> Handle {
             let vao = self.platform.webgl_create_vertex_array(self.ctx);
             self.platform.webgl_bind_vertex_array(self.ctx, vao);
             // a_position = location 0, a_normal = location 1 — the shader
@@ -155,6 +161,19 @@ pub mod wit {
             self.platform.webgl_enable_vertex_attrib_array(self.ctx, 1);
             self.platform
                 .webgl_vertex_attrib_pointer(self.ctx, 1, 3, false, 12, 0);
+            // a_morph0..3 = locations 2..5, one buffer per target the mesh
+            // has; a slot it has not stays disabled, and the shader reads the
+            // constant attribute there (zero) — `draw_frame` weighs it with
+            // an explicit 0 as well.
+            for (slot, buffer) in morphs.iter().enumerate() {
+                let location = MORPH_LOCATION + slot as u32;
+                self.platform
+                    .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, buffer.0);
+                self.platform
+                    .webgl_enable_vertex_attrib_array(self.ctx, location);
+                self.platform
+                    .webgl_vertex_attrib_pointer(self.ctx, location, 3, false, 12, 0);
+            }
             self.platform
                 .webgl_bind_buffer(self.ctx, consts::ELEMENT_ARRAY_BUFFER, indices.0);
             self.platform.webgl_bind_vertex_array(self.ctx, 0);

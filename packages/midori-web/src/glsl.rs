@@ -6,6 +6,11 @@
 //! names (Lambert diffuse, GGX specular, Smith visibility, Schlick fresnel);
 //! the ambient is a flat colour rather than an environment map, which is the
 //! next slice.
+//!
+//! Morph targets: the vertex is the base position plus each target's delta
+//! times its weight (`u_morph[i]`, one per slot, set by every draw). The
+//! normal is **not** morphed — a target's NORMAL delta is read by `gltf` and
+//! kept, and the lighting of a bent surface is the slice that applies it.
 
 /// The vertex stage: position and normal to world space, then to clip.
 pub const VERTEX: &str = r#"#version 300 es
@@ -14,18 +19,32 @@ precision highp float;
 // The locations are spelled here, not found by name: host.rs binds the
 // vertex buffers to 0 and 1 by convention, and a driver that ordered the
 // attributes differently would put a normal where a position belongs. GLSL ES
-// 3.00 lets the shader say which is which.
+// 3.00 lets the shader say which is which. The morph deltas follow at 2..5
+// (gl::MORPH_LOCATION), one slot per target.
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec3 a_morph0;
+layout(location = 3) in vec3 a_morph1;
+layout(location = 4) in vec3 a_morph2;
+layout(location = 5) in vec3 a_morph3;
 
 uniform mat4 u_model;
 uniform mat4 u_view_projection;
+uniform float u_morph[4];
 
 out vec3 v_normal;
 out vec3 v_world;
 
 void main() {
-    vec4 world = u_model * vec4(a_position, 1.0);
+    // Each slot spelled out rather than a loop: the deltas are four separate
+    // attributes (GLSL ES 3.00 has no attribute arrays), and the glsl tests
+    // read these very terms back.
+    vec3 position = a_position
+        + u_morph[0] * a_morph0
+        + u_morph[1] * a_morph1
+        + u_morph[2] * a_morph2
+        + u_morph[3] * a_morph3;
+    vec4 world = u_model * vec4(position, 1.0);
     v_world = world.xyz;
     // The normal matrix is the model's upper-left 3x3 with scale divided out;
     // for the uniform scales a scene uses, renormalising after the transform
@@ -125,6 +144,48 @@ mod tests {
     fn the_attribute_locations_are_spelled_and_match_what_the_host_binds() {
         assert!(VERTEX.contains("layout(location = 0) in vec3 a_position"));
         assert!(VERTEX.contains("layout(location = 1) in vec3 a_normal"));
+        // The morph slots are the ones `gl` binds from `MORPH_LOCATION`: a
+        // shader that spelled another number would move the wrong delta.
+        for slot in 0..crate::gltf::MAX_MORPH {
+            let at = crate::gl::MORPH_LOCATION as usize + slot;
+            assert!(
+                VERTEX.contains(&format!("layout(location = {at}) in vec3 a_morph{slot}")),
+                "a_morph{slot} is not at location {at}"
+            );
+        }
+    }
+
+    // The vertex stage weighs every slot by its own uniform, each term spelled
+    // out (a loop indexing the attribute array is not GLSL ES 3.00). A shader
+    // that declared the attributes and the uniform and never multiplied them
+    // would pass the location and name tests and draw a still mesh.
+    //
+    // MUT:glsl-no-morph-term — dropping one `+ u_morph[i] * a_morphi` line
+    // reds this, and drops that slot's name from the uniform test too.
+    #[test]
+    fn the_vertex_shader_weighs_each_morph_slot_by_its_own_uniform() {
+        for slot in 0..crate::gltf::MAX_MORPH {
+            let term = format!("+ u_morph[{slot}] * a_morph{slot}");
+            assert!(
+                VERTEX.contains(&term),
+                "no term {term:?} in the vertex stage"
+            );
+        }
+        assert_eq!(
+            VERTEX.matches("* a_morph").count(),
+            crate::gltf::MAX_MORPH,
+            "and no slot is weighed twice"
+        );
+        // The array is as long as the slot count the Rust side looks up: a
+        // fifth slot in `Program` would ask for a uniform the shader has not
+        // got, and the real `getUniformLocation` answers none.
+        assert!(
+            VERTEX.contains(&format!(
+                "uniform float u_morph[{}];",
+                crate::gltf::MAX_MORPH
+            )),
+            "the array is spelled with MAX_MORPH's value"
+        );
     }
 
     #[test]
@@ -143,6 +204,10 @@ mod tests {
             "u_sun_color",
             "u_sun_intensity",
             "u_has_sun",
+            "u_morph[0]",
+            "u_morph[1]",
+            "u_morph[2]",
+            "u_morph[3]",
         ] {
             assert!(
                 VERTEX.contains(name) || FRAGMENT.contains(name),
