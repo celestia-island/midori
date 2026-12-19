@@ -54,9 +54,9 @@ EXIT_UNUSABLE = 2
 # outside this check until it was listed: two of its documents were parsed by
 # `midori-web`'s unit tests as track fixtures and the third only checked for
 # existing, and none of the three went through `midori validate`.
-# The repository root, so the selftest reads the shipped documents wherever
-# it is started from (the justfile and tools/gate.py both run from there, but
-# a person may not).
+# The repository root, so the selftest reads the shipped documents by an
+# absolute path (the justfile and tools/gate.py run from there, but the
+# selftest itself no longer depends on the working directory).
 REPO = Path(__file__).resolve().parent.parent
 
 SCENES = Path("scenes")
@@ -69,23 +69,30 @@ ROOTS = (SCENES, WEB_SCENES)
 OTHERS = (".still.toml", ".board.toml", ".av.toml", ".session.toml", ".film.toml")
 
 
-def scene_files(roots: Path | Sequence[Path] = ROOTS) -> list[Path]:
+def scene_files(roots: Path | Sequence[Path] | None = None) -> list[Path]:
     """Every file that means to be a scene document, in a stable order.
 
     One root or several: each is walked in turn and sorted within itself, and
     the roots keep the order given, so the default is every example under
-    `scenes/` followed by the web component's scenes.
+    `scenes/` followed by the web component's scenes. Two roots that reach the
+    same file through different spellings of one directory (`scenes` and
+    `./scenes`, or a symbolic link) list it once: the walk dedupes on the
+    resolved path.
     """
     found: list[Path] = []
     seen: set[Path] = set()
     for root in roots_of(roots):
         for path in sorted(Path(root).rglob("*.toml")):
-            # A root given twice, or two roots one inside the other, must not
-            # make the same document be checked twice: the summary line would
-            # claim six documents where there are three.
-            if path.name.endswith(OTHERS) or path in seen:
+            # A root given twice, two roots one inside the other, or two
+            # spellings of one directory must not make the same document be
+            # checked twice: the summary line would claim six where there are
+            # three. Resolve before comparing, so `scenes` and `./scenes` match.
+            if path.name.endswith(OTHERS):
                 continue
-            seen.add(path)
+            key = path.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
             found.append(path)
     return found
 
@@ -187,8 +194,11 @@ def selftest() -> int:
     expect(declared_id('schema = 1\n[[nodes]]\nid = "n"\n') is None,
            "a document with no id of its own reports none")
     # A table's `id` is not the document's, and TOML allows both quote styles.
-    # MUT:table-id-mistaken — reading the first id-shaped line anywhere reds
-    # the first expect below (it answers 'side', a camera's id).
+    # MUT:table-id-mistaken — narrowing the table-header refusal to
+    # `[[nodes]]` alone reds the camera expect below (a camera declared before
+    # the nodes would answer 'side'). Refusing nothing at all reds an EARLIER
+    # expect instead (`a document with no id of its own reports none`, which
+    # then answers 'n' from a node), so the narrowing is what this one pins.
     expect(declared_id('schema = 1\n[[cameras]]\nid = "side"\n[[nodes]]\nid = "n"\n') is None,
            "a camera's id before [[nodes]] is not the document's id")
     expect(declared_id("schema = 1\nid = 'single'\n") == "single",
@@ -243,6 +253,13 @@ def selftest() -> int:
         nested = scene_files([base, native])
         expect(nested == scene_files(base),
                f"a root inside another does not list its documents twice ({nested})")
+        # The same directory spelled two ways — once as itself and once
+        # through a '.' and a '..' — reaches the same file, and lists it once.
+        # MUT:dedupe-by-spelling — comparing `path` (unresolved) instead of
+        # `path.resolve()` in `scene_files` reds this.
+        respelled = [base, base / "." / ".." / base.name]
+        expect(scene_files(respelled) == scene_files(base),
+               f"two spellings of one root list its documents once ({scene_files(respelled)})")
 
     # The shipped tree, read through the defaults. This runs from the
     # repository root, which is where the justfile and `tools/gate.py` run it.
@@ -259,10 +276,12 @@ def selftest() -> int:
            "a root named twice is walked once")
     expect(scene_files([SCENES, SCENES]) == scene_files(SCENES),
            "a repeated root does not list its documents twice")
-    everything = scene_files()
-    expect(WEB_SCENES / "cube-turn.toml" in everything,
+    # The shipped tree, walked by absolute paths: the selftest must hold from
+    # any working directory, not only the repository root.
+    everything = scene_files([REPO / SCENES, REPO / WEB_SCENES])
+    expect(REPO / WEB_SCENES / "cube-turn.toml" in everything,
            "the web component's turn scene is among the documents checked")
-    native, web = scene_files(SCENES), scene_files(WEB_SCENES)
+    native, web = scene_files(REPO / SCENES), scene_files(REPO / WEB_SCENES)
     # 131 under `scenes/` and 3 under the web root when this was written. The
     # figures move with every scene added, so what is held here is the sum and
     # the order, not the counts.
