@@ -541,6 +541,48 @@ mod tests {
         assert!((m[2][2] - 4.0).abs() < 1e-5, "z scale: {m:?}");
     }
 
+    // The same with a SCALE TRACK beside the quaternion track: a quarter turn
+    // about y and a y scale of 9. The scale still lands — rotated, so the
+    // scaled axis is the column it lands on, not the row it started from — and
+    // a `scene::frame` that dropped `pose.scale` whenever an orientation is
+    // present would leave the y column at unit length here (the delta review
+    // measured exactly that mutation staying green).
+    // MUT:orientation-drops-scale-track — `pose.scale` set to `None` when
+    // `pose.orientation.is_some()` reddens this.
+    #[test]
+    fn a_quaternion_track_keeps_a_scale_track() {
+        let text = concat!(
+            "schema = 1\nid = \"keep-scale-track\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"grow\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"scale\"\naxis = \"y\"\nkeys = [[0.0, 9.0]]\n\n",
+            "[[nodes]]\nid = \"spin\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.7071068, 0.0, 0.7071068]]\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let tracks = crate::tracks::Tracks::of(&doc);
+        let pose = tracks.pose_at("box", 0.0);
+        assert!(
+            pose.orientation.is_some() && pose.scale.is_some(),
+            "{pose:?}"
+        );
+        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let m = f.draws[0].model;
+        // Under a quarter turn about y the y axis is unmoved, so the y column is
+        // still the y axis, now 9 long; x and z are unscaled.
+        let y_len = (m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1]).sqrt();
+        assert!(
+            (y_len - 9.0).abs() < 1e-5,
+            "y scaled by the track through the turn: {m:?}"
+        );
+        assert!(
+            (m[1][1] - 9.0).abs() < 1e-5 && m[0][1].abs() < 1e-5,
+            "y still points up: {m:?}"
+        );
+        let x_len = (m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]).sqrt();
+        assert!((x_len - 1.0).abs() < 1e-5, "x unscaled: {m:?}");
+    }
+
     // A quaternion track REPLACES the orientation; it does not multiply the
     // document's Euler rotation. With an identity quaternion track on a node
     // whose document rotation is not zero, the model's basis is the identity —

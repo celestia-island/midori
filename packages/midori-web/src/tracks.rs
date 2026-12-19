@@ -707,30 +707,37 @@ mod tests {
         assert!(tracks.pose_at("other", 0.0).orientation.is_none());
     }
 
-    // Two rotation tracks on one node are slerped by weight, not averaged:
-    // identity at weight 1 and a quarter turn about y at weight 2 is a 60
-    // degree turn (sin 30 = 0.5), where a normalised mean of the components
-    // would give about 38. Swapping the weights gives 30 degrees, which is
-    // what proves the weight reaches the slerp.
+    // Two rotation tracks on one node are slerped by weight, not averaged.
+    //
+    // Half a turn is where the two answers part company widely: identity at
+    // weight 1 and a 180-degree turn at weight 2 is 120 degrees slerped
+    // (y = sin 60 = 0.866), while a normalised mean of the components — the
+    // thing a node's orientation must NOT be — gives 126.87 degrees
+    // (y = 0.8944). The gap is 0.028, so the assertion below is a real one.
+    // (A quarter turn is a poor witness: at these weights its mean is 60.72
+    // degrees against slerp's 60, a 0.005 difference — measured, and the
+    // comment used to claim 38 degrees for them.) Swapping the
+    // weights gives 60 degrees, which is what proves the weight reaches the
+    // slerp rather than being applied to the answer.
     // MUT:weights-swapped-in-blend — either half alone reddens this.
     #[test]
     fn two_rotation_tracks_slerp_by_weight() {
         let scene = |first: &str, second: &str| {
             format!(
-                "schema = 1\nid = \"mix\"\n\n                 [[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n                 [[nodes]]\nid = \"a\"\nkind = \"anim.rotation\"\n[nodes.config]\n                 target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\nweight = {first}\n\n                 [[nodes]]\nid = \"b\"\nkind = \"anim.rotation\"\n[nodes.config]\n                 target = \"box\"\nkeys = [[0.0, 0.0, 0.7071068, 0.0, 0.7071068]]\nweight = {second}\n"
+                "schema = 1\nid = \"mix\"\n\n                 [[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n                 [[nodes]]\nid = \"a\"\nkind = \"anim.rotation\"\n[nodes.config]\n                 target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\nweight = {first}\n\n                 [[nodes]]\nid = \"b\"\nkind = \"anim.rotation\"\n[nodes.config]\n                 target = \"box\"\nkeys = [[0.0, 0.0, 1.0, 0.0, 0.0]]\nweight = {second}\n"
             )
         };
         let tracks = Tracks::of(&doc(&scene("1.0", "2.0")));
         let q = tracks.orientation_at("box", 0.0).expect("both turn it");
         assert!(
-            (q[1] - 0.5).abs() < 1e-6,
-            "60 degrees (sin 30 = 0.5): {q:?}"
+            (q[1] - 0.866_025).abs() < 1e-6,
+            "120 degrees (sin 60 = 0.866): {q:?}"
         );
         let tracks = Tracks::of(&doc(&scene("2.0", "1.0")));
         let q = tracks.orientation_at("box", 0.0).expect("both turn it");
         assert!(
-            (q[1] - 0.258_819).abs() < 1e-6,
-            "30 degrees (sin 15): {q:?}"
+            (q[1] - 0.5).abs() < 1e-6,
+            "60 degrees (sin 30 = 0.5): {q:?}"
         );
     }
 

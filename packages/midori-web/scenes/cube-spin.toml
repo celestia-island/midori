@@ -3,8 +3,15 @@
 # turns the same cube one Euler axis at a time; this is the quaternion kind, and
 # the two are not the same curve (`scenes/anim/turn.toml` says why).
 #
-# The cube is rotated about x and z as well (its still transform) so a turn
-# about y sweeps a face across the centre: the lit pixel changes with it.
+# The `[nodes.transform] rotate` below is NOT what makes the turn visible: a
+# quaternion track replaces the Euler orientation whole (native writes
+# rotations last), so the tilt is dropped while the track plays. What makes it
+# visible is the cube itself: a face-on cube puts a lit face at the centre, and
+# as the edge turns towards the camera the centre pixel changes. Measured in
+# the real browser (centre pixel at the clock the component published):
+# `[148,148,148]` at 0 s, `[156,156,156]` around 0.6 s (22-36 degrees),
+# `[111,111,111]` around 1.2 s (about 54 degrees), and back to 148 at the 2 s
+# loop — recomputed from the shader's Cook-Torrance to the same values.
 schema = 1
 id = "cube-spin"
 
