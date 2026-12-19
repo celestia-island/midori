@@ -1,6 +1,8 @@
 //! The `Gl` trait against the real host: every call is one WIT op.
 //!
-//! This is the only file in the crate that touches `tairitsu-web`, and it is
+//! This and `boot.rs` are the files that touch `tairitsu-web`: every GL
+//! op goes through here, and `boot.rs` takes the fetch and the platform from
+//! there directly.
 //! compiled only for `wasm` targets — the rest of the crate is tested on the
 //! host with the recorder. The handle is the WIT `object-handle` (a `u64` the
 //! host mints); `Handle::NONE` is the host's "no object", which the bind op
@@ -60,10 +62,6 @@ pub mod wit {
                 .set_attribute(&self.canvas, "height", &height.to_string());
         }
 
-        /// The canvas the component mounted, for publishing on it.
-        pub fn canvas(&self) -> &tairitsu_web::WitElement {
-            &self.canvas
-        }
         /// The context every op is issued on.
         pub fn context(&self) -> WebGLContext {
             self.ctx

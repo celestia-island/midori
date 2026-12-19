@@ -46,7 +46,8 @@ pub extern "C" fn tairitsu_component_bootstrap() {
 
 fn run() -> Result<(), String> {
     // The canvas first, at a default size: the scene's own `[window]` is not
-    // known until the fetch answers, and the viewport is set from it then.
+    // known until the fetch answers; the canvas and the viewport are sized
+    // from it then.
     let gl = HostGl::mount("app", 640, 400)?;
     let url = crate::asset::SCENE_URL;
     tairitsu_web::fetch_text(
@@ -67,7 +68,8 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// The scene has arrived: parse it, size the viewport, upload, draw, loop.
+/// The scene has arrived: parse it, size the canvas and the viewport, upload,
+/// draw, loop.
 fn ready(gl: HostGl, text: &str) -> Result<(), String> {
     let document =
         midori_scene::SceneDocument::from_text(text).map_err(|e| format!("scene: {e}"))?;
