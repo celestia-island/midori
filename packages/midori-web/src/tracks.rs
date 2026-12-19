@@ -1,16 +1,22 @@
-//! The `anim.track` / `anim.vector` nodes, resolved into a lookup the draw
-//! list can ask: given a node id and a clock, where is it?
+//! The `anim.track` / `anim.vector` / `anim.rotation` nodes, resolved into a
+//! lookup the draw list can ask: given a node id and a clock, where is it?
 //!
 //! The maths are `midori-anim-core`'s. This module is the join: it parses the
 //! track nodes out of the document once, and answers `pose_of` for the
 //! frame being built. Until this existed the web renderer answered `None` for
 //! every node — the clock was 0 and no curve was read, which is why a scene
 //! with a track drew its first key and never moved.
+//!
+//! A rotation is not three axes: `anim.rotation` gives the whole orientation
+//! as a quaternion and is slerped, so it answers a fourth part of the pose
+//! (`orientation`) that replaces the Euler one whole, the way the native
+//! renderer writes rotations last over whatever the Euler path wrote.
 
 #![forbid(unsafe_code)]
 
 use midori_anim_core::{
-    Axis, Interpolation, Mode, Property, TrackClock, TrackConfig, VectorTrack, at_time_with,
+    Axis, Interpolation, Mode, Property, Quaternion, RotationConfig, RotationTrack, TrackClock,
+    TrackConfig, VectorTrack, at_time_with, blend_rotations, normalise, quaternion_of,
 };
 use midori_scene::{SceneDocument, parse_config};
 
@@ -31,6 +37,11 @@ pub struct Track {
     /// share, which is the whole point of the kind (two scalar tracks can move
     /// three axes too — what they cannot do is make the axes take one share).
     pub vector: Option<VectorTrack>,
+    /// The quaternion keys (`[seconds, x, y, z, w]`) of an `anim.rotation`,
+    /// normalised once here as the native plugin does at mount. A rotation
+    /// track answers none of the three Euler axes: it speaks for the whole
+    /// orientation, and `scene` lets it win over the Euler answer.
+    pub rotation: Option<RotationTrack>,
     pub weight: f64,
 }
 
@@ -64,14 +75,20 @@ impl Default for Base {
 }
 
 /// What a node looks like at one instant: the three parts of its transform a
-/// track can move. `None` in a field means no track speaks for it, and the
-/// document's own `[nodes.transform]` value stands.
+/// track can move, and the one orientation an `anim.rotation` slerps. `None`
+/// in a field means no track speaks for it, and the document's own
+/// `[nodes.transform]` value stands.
 #[allow(missing_docs)] // a field is its own name
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
     pub position: Option<[f64; 3]>,
     pub rotate: Option<[f64; 3]>,
     pub scale: Option<[f64; 3]>,
+    /// The whole orientation, `x, y, z, w`, unit length, from the
+    /// `anim.rotation` tracks on the node (slerped together by weight). When
+    /// this is `Some` it replaces `rotate`: a node carries one orientation,
+    /// and the native renderer writes the slerped answer last.
+    pub orientation: Option<Quaternion>,
 }
 
 impl Pose {
@@ -81,6 +98,7 @@ impl Pose {
         position: None,
         rotate: None,
         scale: None,
+        orientation: None,
     };
 }
 
@@ -92,8 +110,8 @@ pub struct Tracks {
 }
 
 impl Tracks {
-    /// Every `anim.track` and `anim.vector` in the document, in document
-    /// order. A node whose
+    /// Every `anim.track`, `anim.vector` and `anim.rotation` in the document,
+    /// in document order. A node whose
     /// config does not parse is skipped rather than failing the scene: the
     /// native renderer refuses it at mount time, and a browser that refused to
     /// draw anything over one bad track would be a worse answer than drawing
@@ -142,6 +160,7 @@ impl Tracks {
                     clock: config.clock,
                     keys: config.keys,
                     vector: None,
+                    rotation: None,
                     weight: config.weight,
                 });
             } else if node.kind == "anim.vector" {
@@ -175,6 +194,49 @@ impl Tracks {
                     clock: config.clock,
                     keys: Vec::new(),
                     vector: Some(vector),
+                    rotation: None,
+                    weight: config.weight,
+                });
+            } else if node.kind == "anim.rotation" {
+                let Ok(config) = parse_config::<RotationConfig>(node) else {
+                    continue;
+                };
+                if config.check(node).is_err() {
+                    continue;
+                }
+                // Normalised once here rather than every frame, as the native
+                // plugin does at mount: a document may write an unnormalised
+                // rotation (only the all-zeros one is refused), and slerp's
+                // thresholds assume unit length.
+                let keys: Vec<[f64; 5]> = config
+                    .keys
+                    .into_iter()
+                    .map(|key| {
+                        let q = normalise(quaternion_of(&key));
+                        [key[0], q[0], q[1], q[2], q[3]]
+                    })
+                    .collect();
+                tracks.push(Track {
+                    target: config.target.clone(),
+                    // The property is Rotation, so the translation predicates
+                    // do not count a turn; `blend` skips this track by its
+                    // `rotation` field rather than by property or axis.
+                    property: Property::Rotation,
+                    axis: Axis::X,
+                    interpolation: config.interpolation,
+                    mode: config.mode,
+                    clock: config.clock,
+                    keys: Vec::new(),
+                    vector: None,
+                    rotation: Some(RotationTrack {
+                        target: config.target,
+                        clock: config.clock,
+                        interpolation: config.interpolation,
+                        keys,
+                        mode: config.mode,
+                        weight: config.weight,
+                        state: config.state,
+                    }),
                     weight: config.weight,
                 });
             }
@@ -217,7 +279,28 @@ impl Tracks {
             position: self.blend_axes(node, Property::Position, base.position, seconds),
             rotate: self.blend_axes(node, Property::Rotation, base.rotate, seconds),
             scale: self.blend_axes(node, Property::Scale, base.scale, seconds),
+            orientation: self.orientation_at(node, seconds),
         }
+    }
+
+    /// The orientation the `anim.rotation` tracks on `node` slerp to at
+    /// `seconds`, or `None` when no rotation track speaks for it. Several are
+    /// slerped one after another by weight (`blend_rotations`), never averaged
+    /// component-wise: a mean of two unit quaternions is shorter and turns the
+    /// picture by an angle nobody asked for.
+    pub fn orientation_at(&self, node: &str, seconds: f64) -> Option<Quaternion> {
+        let mut contributions = Vec::new();
+        for track in &self.tracks {
+            let Some(rotation) = &track.rotation else {
+                continue;
+            };
+            if track.target != node || track.weight <= 0.0 {
+                continue;
+            }
+            let t = clock_of(track.clock, seconds);
+            contributions.push((rotation.value_at(t), track.weight));
+        }
+        blend_rotations(&contributions)
     }
 
     /// One transform part, blended axis by axis over `base`. `None` when no
@@ -312,6 +395,12 @@ impl Tracks {
             // from one key list and one weight. The `axis` test is what keeps a
             // scalar out of the other two axes — a vector has no axis of its own.
             let vector = track.vector.is_some();
+            // A rotation track speaks for the whole orientation, not for one
+            // Euler axis; without this it would answer the x axis from an
+            // empty scalar key list.
+            if track.rotation.is_some() {
+                continue;
+            }
             if !vector && track.axis != axis {
                 continue;
             }
@@ -445,6 +534,264 @@ mod tests {
         let x = tracks.position_at("box", 0.0).expect("both move it")[0];
         assert!(x.is_finite(), "the mean of 3 and 5 is finite: {x}");
         assert!((x - 4.0).abs() < 1e-6, "and it is 4, got {x}");
+    }
+
+    // `anim.rotation` is the quaternion kind: whole orientations, slerped. A
+    // quarter turn about y over two seconds is a 45-degree turn at one second —
+    // the number three.js gives for the same keys (`scenes/anim/turn.toml`'s
+    // header), and not the Euler-axis answer of `cube-turn.toml`.
+    // MUT:rotation-ignored — `orientation_at` answering `None` reddens this.
+    #[test]
+    fn a_rotation_track_slerps_a_quarter_turn() {
+        let text = concat!(
+            "schema = 1\nid = \"spin\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"turn\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.7071068, 0.0, 0.7071068]]\n",
+            "mode = \"loop\"\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 1, "one anim.rotation");
+        let close = |a: Quaternion, b: Quaternion, what: &str| {
+            for i in 0..4 {
+                assert!((a[i] - b[i]).abs() < 1e-6, "{what}: {a:?} vs {b:?}");
+            }
+        };
+        close(
+            tracks
+                .orientation_at("box", 0.0)
+                .expect("the track turns it"),
+            [0.0, 0.0, 0.0, 1.0],
+            "identity at 0s",
+        );
+        close(
+            tracks.orientation_at("box", 1.0).expect("and at 1s"),
+            [0.0, 0.382_683, 0.0, 0.923_88],
+            "45 degrees at 1s",
+        );
+        // The seam belongs to the cycle that just finished: at 2s the turn is
+        // the full quarter, and half a second later the loop is a quarter of
+        // the way through again — the same orientation as at 0.5s.
+        close(
+            tracks.orientation_at("box", 2.0).expect("and at the seam"),
+            [
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            "90 degrees at the seam",
+        );
+        let again = tracks.orientation_at("box", 2.5).expect("and after it");
+        let first = tracks.orientation_at("box", 0.5).expect("half way in");
+        close(again, first, "2.5s wraps to 0.5s");
+    }
+
+    // The repository's own turn scene, read by the web renderer: one
+    // `anim.rotation` turning the spinner, and no Euler answer beside it.
+    // MUT:rotation-ignored — reddens this too.
+    #[test]
+    fn the_repository_s_turn_scene_turns_its_spinner() {
+        let text = std::fs::read_to_string("../../scenes/anim/turn.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "turn carries one anim.rotation");
+        let pose = tracks.pose_at("spinner", 1.0);
+        let q = pose.orientation.expect("the orientation is the track's");
+        assert!(
+            (q[1] - 0.382_683).abs() < 1e-6 && (q[3] - 0.923_88).abs() < 1e-6,
+            "{q:?}"
+        );
+        assert!(
+            pose.rotate.is_none(),
+            "no Euler axis track speaks: {pose:?}"
+        );
+    }
+
+    // The crate's own spin scene: the quaternion kind on the web cube, so the
+    // browser lane has a document to swap in. Read here because a scene must
+    // never go unread.
+    #[test]
+    fn the_crate_s_own_spin_scene_spins_the_cube() {
+        let text = std::fs::read_to_string("scenes/cube-spin.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "one anim.rotation");
+        // A quarter turn about y over two seconds, from the identity: the
+        // document's own numbers, pinned — 45 degrees at one second.
+        let start = tracks
+            .orientation_at("cube", 0.0)
+            .expect("the track turns the cube");
+        assert!(
+            start[1].abs() < 1e-9 && (start[3] - 1.0).abs() < 1e-9,
+            "identity at 0s: {start:?}"
+        );
+        let half = tracks.orientation_at("cube", 1.0).expect("and at 1s");
+        assert!(
+            (half[1] - 0.382_683).abs() < 1e-5,
+            "45 degrees at 1s: {half:?}"
+        );
+        assert!(
+            half[0].abs() < 1e-9 && half[2].abs() < 1e-9,
+            "about y only: {half:?}"
+        );
+        let a = tracks
+            .orientation_at("cube", 0.5)
+            .expect("the track turns the cube");
+        let b = tracks.orientation_at("cube", 1.5).expect("and later");
+        assert!(
+            (a[1] - b[1]).abs() > 0.3,
+            "two samples differ: {a:?} vs {b:?}"
+        );
+        // And it is not a translation: the lane's `data-track` stays empty and
+        // `data-tracks` says no translation track can answer.
+        assert_eq!(tracks.translation_tracks(), 0);
+        assert!(tracks.tracked_position(0.5).is_none());
+    }
+
+    // A document may write an unnormalised rotation (only all-zeros is
+    // refused); the native plugin normalises each key once at mount because
+    // slerp's thresholds assume unit length. Both keys here are twice their
+    // unit length. Read a quarter of the way in, the slerp is 22.5 degrees
+    // (y = sin 11.25 = 0.19509); on the unnormalised keys the dot product is
+    // 2.83 and slerp takes its lerp branch, which answers 0.187 — a different
+    // curve, measured. The final answer is unit length either way, so the
+    // length alone proves nothing: the angle is the proof.
+    // MUT:keys-not-normalised — skipping the normalise reddens this.
+    #[test]
+    fn unnormalised_keys_are_normalised_before_the_slerp() {
+        let text = concat!(
+            "schema = 1\nid = \"unit\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"t\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\n",
+            "keys = [[0.0, 0.0, 0.0, 0.0, 2.0], [2.0, 0.0, 1.4142136, 0.0, 1.4142136]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let q = tracks
+            .orientation_at("box", 0.5)
+            .expect("the track turns it");
+        assert!(
+            (q[1] - 0.195_090_3).abs() < 1e-6,
+            "22.5 degrees a quarter in: {q:?}"
+        );
+        assert!(
+            q[0].abs() < 1e-9 && q[2].abs() < 1e-9,
+            "about y only: {q:?}"
+        );
+        let length = q.iter().map(|p| p * p).sum::<f64>().sqrt();
+        assert!((length - 1.0).abs() < 1e-9, "unit length: {length}");
+    }
+
+    // A rotation track answers for its target and for nothing else: the
+    // target filter is the one thing that keeps a turn written for one node
+    // from turning every node in the document. The mutation seat found no
+    // document with a rotation track on one node and a question about another.
+    // MUT:rotation-ignores-target — dropping the target test reddens this.
+    #[test]
+    fn a_rotation_track_answers_only_its_target() {
+        let text = concat!(
+            "schema = 1\nid = \"targets\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"other\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"t\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert!(
+            tracks.orientation_at("box", 0.0).is_some(),
+            "the target is turned"
+        );
+        assert!(
+            tracks.orientation_at("other", 0.0).is_none(),
+            "a node the track does not name is left alone"
+        );
+        assert!(tracks.pose_at("other", 0.0).orientation.is_none());
+    }
+
+    // Two rotation tracks on one node are slerped by weight, not averaged.
+    //
+    // Half a turn is where the two answers part company widely: identity at
+    // weight 1 and a 180-degree turn at weight 2 is 120 degrees slerped
+    // (y = sin 60 = 0.866), while a normalised mean of the components — the
+    // thing a node's orientation must NOT be — gives 126.87 degrees
+    // (y = 0.8944). The gap is 0.028, so the assertion below is a real one.
+    // (A quarter turn is a poor witness: at these weights its mean is 60.72
+    // degrees against slerp's 60, a 0.005 difference — measured, and the
+    // comment used to claim 38 degrees for them.) Swapping the
+    // weights gives 60 degrees, which is what proves the weight reaches the
+    // slerp rather than being applied to the answer.
+    // MUT:weights-swapped-in-blend — either half alone reddens this.
+    #[test]
+    fn two_rotation_tracks_slerp_by_weight() {
+        let scene = |first: &str, second: &str| {
+            format!(
+                "schema = 1\nid = \"mix\"\n\n                 [[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n                 [[nodes]]\nid = \"a\"\nkind = \"anim.rotation\"\n[nodes.config]\n                 target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\nweight = {first}\n\n                 [[nodes]]\nid = \"b\"\nkind = \"anim.rotation\"\n[nodes.config]\n                 target = \"box\"\nkeys = [[0.0, 0.0, 1.0, 0.0, 0.0]]\nweight = {second}\n"
+            )
+        };
+        let tracks = Tracks::of(&doc(&scene("1.0", "2.0")));
+        let q = tracks.orientation_at("box", 0.0).expect("both turn it");
+        assert!(
+            (q[1] - 0.866_025).abs() < 1e-6,
+            "120 degrees (sin 60 = 0.866): {q:?}"
+        );
+        let tracks = Tracks::of(&doc(&scene("2.0", "1.0")));
+        let q = tracks.orientation_at("box", 0.0).expect("both turn it");
+        assert!(
+            (q[1] - 0.5).abs() < 1e-6,
+            "60 degrees (sin 30 = 0.5): {q:?}"
+        );
+    }
+
+    // A rotation track that carries no weight answers nothing (a zero weight
+    // passes `check`), and one that does not parse is skipped rather than
+    // failing the scene — the same two rules every other kind follows.
+    #[test]
+    fn a_rotation_track_with_no_weight_or_no_keys_is_skipped() {
+        let scene = |config: &str| {
+            format!(
+                "schema = 1\nid = \"skip\"\n\n                 [[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n                 [[nodes]]\nid = \"t\"\nkind = \"anim.rotation\"\n[nodes.config]\n\
+                 target = \"box\"\n{config}\n"
+            )
+        };
+        let tracks = Tracks::of(&doc(&scene(
+            "keys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\nweight = 0.0",
+        )));
+        assert_eq!(tracks.len(), 1, "a zero weight passes check");
+        assert!(
+            tracks.orientation_at("box", 0.0).is_none(),
+            "and answers nothing"
+        );
+        let tracks = Tracks::of(&doc(&scene("keys = []")));
+        assert_eq!(tracks.len(), 0, "no keys is refused by check");
+        assert!(tracks.orientation_at("box", 0.0).is_none());
+        let tracks = Tracks::of(&doc(&scene("keys = [[0.0, 0.0, 0.0, 0.0, 0.0]]")));
+        assert_eq!(tracks.len(), 0, "an all-zeros rotation is refused by check");
+    }
+
+    // A rotation track speaks for the whole orientation and for no Euler axis:
+    // a node with its own `rotate` and a quaternion track keeps that basis in
+    // `rotate` (`None`: no axis track) and gets the track in `orientation`.
+    // Without the skip in `blend`, the track would answer the x axis from an
+    // empty scalar key list.
+    // MUT:rotation-answers-euler-axis — removing the skip in `blend` reddens this.
+    #[test]
+    fn a_rotation_track_does_not_answer_a_euler_axis() {
+        let text = concat!(
+            "schema = 1\nid = \"basis\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\n",
+            "rotate = [0.6, 0.0, 0.4]\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"t\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let pose = tracks.pose_at("box", 0.0);
+        assert!(
+            pose.rotate.is_none(),
+            "the Euler basis is the document's: {pose:?}"
+        );
+        assert!(
+            pose.orientation.is_some(),
+            "and the orientation is the track's"
+        );
     }
 
     // A track carrying no weight is skipped, the way the native renderer's

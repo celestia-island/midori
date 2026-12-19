@@ -30,7 +30,8 @@ struct State {
     program: Program,
     cube: MeshOnGpu,
     document: midori_scene::SceneDocument,
-    /// The document's `anim.track` and `anim.vector` nodes, parsed once.
+    /// The document's `anim.track`, `anim.vector` and `anim.rotation` nodes,
+    /// parsed once.
     tracks: crate::tracks::Tracks,
     /// The document's `anim.morph` nodes, parsed once.
     morphs: crate::morph::Morphs,
