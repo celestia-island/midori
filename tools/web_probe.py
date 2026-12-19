@@ -66,18 +66,24 @@ def verdict_loop(before, after):
     return (EXIT_OK if after > before else EXIT_FAILED), f"frames: {before} -> {after}"
 
 
-def verdict_track(before, after):
+def verdict_track(count, before, after):
     """The track has to reach a curve, not just run a clock.
 
     `verdict_clock` proves the clock advances; routing `position_at` back to
     `None` — the bug this slice replaced — leaves the clock advancing and the
     frames counting. This compares what a track actually read at two samples.
+
+    `count` is how many tracks the document carries. Without it an empty
+    reading is ambiguous: it is the right answer for a still scene and the
+    wrong one for a scene whose tracks answered nothing (the adversarial seat
+    measured that the first cut called the broken case green).
     """
-    if before and after and before != after:
-        return EXIT_OK, f"track: {before} -> {after}"
-    if not before and not after:
-        # No track in the document: a still scene, and nothing to compare.
+    if count == 0:
         return EXIT_OK, "track: none (the scene carries no anim.track)"
+    if not before or not after:
+        return EXIT_FAILED, f"track: {count} in the document but none read ({before} -> {after})"
+    if before != after:
+        return EXIT_OK, f"track: {before} -> {after}"
     return EXIT_FAILED, f"track did not move: {before} -> {after}"
 
 def verdict_clock(before, after):
@@ -154,15 +160,18 @@ def selftest() -> int:
     # number stayed put would report a check it did not make (the seam seat
     # measured `+ 6` still printing 15 with the clock cases gone).
     tracks = [
-        ([0.0, 1.0, 0.0], [0.5, 1.0, 0.0], EXIT_OK),
-        ([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], EXIT_FAILED),
-        ([], [], EXIT_OK),
-        ([], [0.5, 1.0, 0.0], EXIT_FAILED),
+        (0, [], [], EXIT_OK),  # a still scene: no track, nothing to read
+        (1, [0.0, 1.0, 0.0], [0.5, 1.0, 0.0], EXIT_OK),
+        (1, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], EXIT_FAILED),
+        # One track in the document and nothing read: the bug this replaces.
+        (1, [], [], EXIT_FAILED),
+        (1, [], [0.5, 1.0, 0.0], EXIT_FAILED),
+        (2, [], [], EXIT_FAILED),
     ]
-    for before, after, want in tracks:
-        got, line = verdict_track(before, after)
+    for count, before, after, want in tracks:
+        got, line = verdict_track(count, before, after)
         if got != want:
-            print(f"selftest: track {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
+            print(f"selftest: track count={count} {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
             return EXIT_ENV
     print(f"web_probe selftest: {len(cases) + len(loops) + len(clocks) + len(tracks)} verdicts checked")
     return EXIT_OK
@@ -228,6 +237,9 @@ PROBE = r"""
     // An empty attribute means the scene has no track; `''.split(',')` is [''],
     // which `Number` turns into [0] — a track that never moves.
     track: (canvas.getAttribute('data-track') || '').split(',').filter((s) => s !== '').map(Number),
+    // How many tracks the document carries: an empty `track` means 'no
+    // track" only when this is 0.
+    trackCount: Number(canvas.getAttribute('data-tracks') || 0),
     error: canvas.getAttribute('data-error'),
   };
 })()
@@ -326,7 +338,9 @@ def main() -> int:
             return EXIT_FAILED
         track_before = last.get("track") or []
         track_after = after_probe.get("track") or []
-        code, line = verdict_track(track_before, track_after)
+        code, line = verdict_track(
+            int(last.get("trackCount") or 0), track_before, track_after
+        )
         print(line, file=sys.stderr)
         return EXIT_OK if code == EXIT_OK else EXIT_FAILED
     finally:
