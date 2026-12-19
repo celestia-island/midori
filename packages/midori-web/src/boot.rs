@@ -33,8 +33,8 @@ struct State {
     tracks: crate::tracks::Tracks,
     /// The document's `anim.morph` nodes, parsed once.
     morphs: crate::morph::Morphs,
-    /// The compiled-in mesh's morph targets: the names the weights are
-    /// resolved against. (The cube has none today; the list is empty.)
+    /// The fetched mesh's morph targets: the names the weights are resolved
+    /// against. (The cube has none today; the list is empty.)
     targets: Vec<crate::gltf::MorphTarget>,
     /// The first animation-frame timestamp, pinned so the scene clock starts at
     /// 0 rather than at the page's age. `None` until the first callback.
@@ -105,7 +105,7 @@ fn ready(gl: HostGl, text: &str, glb: &[u8]) -> Result<(), String> {
     let document =
         midori_scene::SceneDocument::from_text(text).map_err(|e| format!("scene: {e}"))?;
     let program = Program::link(&gl)?;
-    let mesh = gltf::read_mesh(glb).map_err(|e| format!("cube.glb: {e}"))?;
+    let mesh = gltf::read_mesh(glb).map_err(|e| format!("{}: {e}", crate::asset::GLB_URL))?;
     let cube = MeshOnGpu::upload(&gl, &mesh);
     let tracks = crate::tracks::Tracks::of(&document);
     let morphs = crate::morph::Morphs::of(&document);

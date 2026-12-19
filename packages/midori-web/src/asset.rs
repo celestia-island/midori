@@ -61,6 +61,37 @@ mod tests {
         );
     }
 
+    // The scene document's model names this same file as its asset: the glb
+    // URL, the shipped file and the scene's own reference are three spellings
+    // of one name, and this test is the one that pins them together (the seat
+    // measured that a scene naming another glb left every test green while the
+    // component drew nothing, because the mesh lookup matches by this name).
+    // MUT: glb-url-scene-mismatch — changing the scene's asset away from
+    // `cube.glb` reds this.
+    #[test]
+    fn the_scene_s_model_names_the_glb_url() {
+        let scene: toml::Value = toml::from_str(
+            &std::fs::read_to_string(format!("scenes/{SCENE_URL}"))
+                .expect("the scene document is in scenes/"),
+        )
+        .expect("the scene document parses");
+        let assets: Vec<&str> = scene
+            .get("nodes")
+            .and_then(|n| n.as_array())
+            .expect("nodes")
+            .iter()
+            .filter_map(|node| {
+                node.get("config")
+                    .and_then(|c| c.get("asset"))
+                    .and_then(|a| a.as_str())
+            })
+            .collect();
+        assert!(
+            assets.contains(&GLB_URL),
+            "the scene names {GLB_URL} as its model: {assets:?}"
+        );
+    }
+
     #[test]
     fn the_manifest_tells_the_packager_to_ship_the_scenes() {
         // Parsed, not searched: the first cut looked for the line anywhere in the
