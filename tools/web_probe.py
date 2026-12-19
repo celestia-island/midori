@@ -66,6 +66,18 @@ def verdict_loop(before, after):
     return (EXIT_OK if after > before else EXIT_FAILED), f"frames: {before} -> {after}"
 
 
+def verdict_clock(before, after):
+    """The scene clock has to be a clock.
+
+    A number that never moves is a track read at 0 forever — the bug W3b
+    replaced. The frame counter advances either way, so it cannot stand in for
+    this. Split out like the other verdicts so it can be checked without a
+    browser.
+    """
+    if after > before:
+        return EXIT_OK, f"clock: {before:.3f} -> {after:.3f}"
+    return EXIT_FAILED, f"clock did not advance: {before} -> {after}"
+
 def selftest() -> int:
     """The verdict negative controls, without a browser."""
     green = {"canvas": True, "gl": True, "published": [148, 148, 148], "frames": 6}
@@ -117,7 +129,12 @@ def selftest() -> int:
         if got != want:
             print(f"selftest: loop {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
             return EXIT_ENV
-    print(f"web_probe selftest: {len(cases) + 3} verdicts checked")
+    for before, after, want in [(0.4, 1.4, EXIT_OK), (0.4, 0.4, EXIT_FAILED), (1.4, 0.4, EXIT_FAILED)]:
+        got, line = verdict_clock(before, after)
+        if got != want:
+            print(f"selftest: clock {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
+            return EXIT_ENV
+    print(f"web_probe selftest: {len(cases) + 6} verdicts checked")
     return EXIT_OK
 
 
@@ -269,14 +286,9 @@ def main() -> int:
         # counter advances either way — it is the clock the curves read.
         clock_before = float(last.get("clock") or 0.0)
         clock_after = float(after_probe.get("clock") or 0.0)
-        if not clock_after > clock_before:
-            print(
-                f"clock did not advance: {clock_before} -> {clock_after}",
-                file=sys.stderr,
-            )
-            return EXIT_FAILED
-        print(f"clock: {clock_before:.3f} -> {clock_after:.3f}", file=sys.stderr)
-        return EXIT_OK
+        code, line = verdict_clock(clock_before, clock_after)
+        print(line, file=sys.stderr)
+        return EXIT_OK if code == EXIT_OK else EXIT_FAILED
     finally:
         # Reap the whole process tree: shirabe spawns Chromium, and a terminate
         # of the parent alone has left orphans behind on this host before.
