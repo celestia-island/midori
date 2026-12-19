@@ -28,10 +28,22 @@ pub struct Track {
     pub weight: f64,
 }
 
+/// Where a node stands without any track, per axis.
+///
+/// A track that moves one axis must not zero the other two: `scene::frame`
+/// replaces the whole translation with what `position_of` answers, so a `[x, 0,
+/// 0]` answer for a node placed at `y = 1.4` would drop it onto the ground. The
+/// still position is the base, and only the tracked axes are overwritten.
+#[derive(Debug, Clone, Copy, Default)]
+struct Base {
+    position: [f64; 3],
+}
+
 /// What the document says moves, parsed once.
 #[derive(Debug, Clone, Default)]
 pub struct Tracks {
     tracks: Vec<Track>,
+    bases: std::collections::BTreeMap<String, Base>,
 }
 
 impl Tracks {
@@ -42,7 +54,16 @@ impl Tracks {
     /// the still scene.
     pub fn of(doc: &SceneDocument) -> Tracks {
         let mut tracks = Vec::new();
+        let mut bases = std::collections::BTreeMap::new();
         for node in doc.walk() {
+            if let Some(transform) = node.transform.as_ref() {
+                bases.insert(
+                    node.id.clone(),
+                    Base {
+                        position: [transform.x as f64, transform.y as f64, transform.z as f64],
+                    },
+                );
+            }
             if node.kind != "anim.track" {
                 continue;
             }
@@ -60,7 +81,7 @@ impl Tracks {
                 weight: config.weight,
             });
         }
-        Tracks { tracks }
+        Tracks { tracks, bases }
     }
 
     /// How many tracks the document carries.
@@ -80,8 +101,9 @@ impl Tracks {
     /// walking and half running is a real answer rather than whichever track
     /// came first. A track with no keys says nothing.
     pub fn position_at(&self, node: &str, seconds: f64) -> Option<[f64; 3]> {
+        let base = self.bases.get(node).map(|b| b.position).unwrap_or([0.0; 3]);
         let axes = [Axis::X, Axis::Y, Axis::Z];
-        let mut out = [0.0f64; 3];
+        let mut out = base;
         let mut any = false;
         for (index, axis) in axes.iter().enumerate() {
             if let Some(value) = self.blend(node, Property::Position, *axis, seconds) {
@@ -89,6 +111,8 @@ impl Tracks {
                 any = true;
             }
         }
+        // No track moves this node's translation: `None`, so `scene::frame` keeps
+        // the transform the dispatcher read from `[nodes.transform]`.
         any.then_some(out)
     }
 
@@ -175,6 +199,29 @@ mod tests {
         let tracks = Tracks::of(&doc(&text));
         let at = |t| tracks.position_at("left", t).map(|p| p[0]).unwrap();
         assert!((at(5.0) - at(1.0)).abs() < 1e-9, "5s wraps to 1s");
+    }
+
+    // A track that moves one axis must not zero the other two. `scene::frame`
+    // replaces the whole translation with what `position_of` answers, so a
+    // `[x, 0, 0]` answer for a node placed at y = 1.4 drops it onto the ground —
+    // measured while wiring this: the first cut answered `[x, 0, 0]` and the
+    // cube fell to y = 0 the moment a track moved its x.
+    #[test]
+    fn a_track_that_moves_one_axis_keeps_the_other_two() {
+        let text = concat!(
+            "schema = 1\nid = \"axis\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\n",
+            "x = 0.0\ny = 1.4\nz = -3.0\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"slide\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 2.5]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at = tracks.position_at("box", 0.0).expect("the track moves x");
+        assert!((at[0] - 2.5).abs() < 1e-9, "x comes from the track: {at:?}");
+        // The transform is `f32` in the document and `f64` here, so the base is
+        // the f32 spelling of 1.4 rather than the decimal: 1.399999976158142.
+        assert!((at[1] - 1.4).abs() < 1e-6, "y stays: {at:?}");
+        assert!((at[2] - -3.0).abs() < 1e-6, "z stays: {at:?}");
     }
 
     // A node no track names is still where the document put it.
