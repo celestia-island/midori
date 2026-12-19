@@ -70,6 +70,14 @@ impl Tracks {
             let Ok(config) = parse_config::<TrackConfig>(node) else {
                 continue;
             };
+            // `check` is what the native renderer runs at mount: it refuses empty
+            // keys, keys out of order, non-finite values, an empty target, a target
+            // that is the track itself, and a weight that is negative or not a
+            // number. A browser that skipped it read a `keys = []` track as the
+            // value 0 and dropped the node onto the origin — measured.
+            if config.check(node).is_err() {
+                continue;
+            }
             tracks.push(Track {
                 target: config.target,
                 property: config.property,
@@ -119,20 +127,29 @@ impl Tracks {
     /// The blended value one property and axis hold at `seconds`, if any track
     /// moves it.
     fn blend(&self, node: &str, property: Property, axis: Axis, seconds: f64) -> Option<f64> {
-        let mut weighted = 0.0;
-        let mut total = 0.0;
-        let mut any = false;
+        // The blend is `midori_anim_core::blend`, not a second copy of it: that
+        // function normalizes the weights before multiplying (a huge value and a
+        // huge weight overflow to `inf` even though the answer is ordinary — the
+        // core measured exactly that) and refuses a total that is zero, negative
+        // or not finite. A mean spelled out here would have to remember all of
+        // that, and the first cut did not: it answered `inf` and `NaN` for inputs
+        // the core refuses.
+        let mut contributions = Vec::new();
         for track in &self.tracks {
             if track.target != node || track.property != property || track.axis != axis {
                 continue;
             }
+            if track.weight <= 0.0 {
+                // The native renderer skips a track that carries no weight, and a
+                // negative or NaN weight never gets that far: `check` refuses the
+                // document at mount.
+                continue;
+            }
             let t = clock_of(track.clock, seconds);
             let value = at_time_with(&track.keys, track.mode, track.interpolation, t);
-            weighted += value * track.weight;
-            total += track.weight;
-            any = true;
+            contributions.push((value, track.weight));
         }
-        (any && total != 0.0).then(|| weighted / total)
+        midori_anim_core::blend(&contributions)
     }
 }
 
@@ -224,6 +241,94 @@ mod tests {
         assert!((at[2] - -3.0).abs() < 1e-6, "z stays: {at:?}");
     }
 
+    // The core's `blend` normalizes before multiplying because `value * weight`
+    // overflows to `inf` when both are huge even though the answer is ordinary.
+    // The first cut spelled out a mean here and answered `inf`, which went
+    // straight into the model matrix. Two tracks at 8.9e307 say the mean is 4.
+    #[test]
+    fn huge_weights_do_not_overflow_the_blend() {
+        let text = concat!(
+            "schema = 1\nid = \"huge\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 3.0]]\nweight = 8.9e307\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\nweight = 8.9e307\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let x = tracks.position_at("box", 0.0).expect("both move it")[0];
+        assert!(x.is_finite(), "the mean of 3 and 5 is finite: {x}");
+        assert!((x - 4.0).abs() < 1e-6, "and it is 4, got {x}");
+    }
+
+    // A track carrying no weight is skipped, the way the native renderer's
+    // `if weight <= 0.0 { continue; }` skips it. The first cut let a negative
+    // weight through and a NaN one poison the frame.
+    #[test]
+    fn a_track_with_no_weight_is_skipped() {
+        let text = concat!(
+            "schema = 1\nid = \"noweight\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\nx = 7.0\n[nodes.config]\n",
+            "asset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 3.0]]\nweight = -1.0\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        // `check` refuses a negative weight, so the track is dropped entirely and
+        // the node has no track answer at all — `scene::frame` keeps its transform.
+        assert_eq!(tracks.len(), 0, "a negative weight is not a valid track");
+        assert_eq!(tracks.position_at("box", 0.0), None);
+    }
+
+    // `check` refuses a track whose keys are empty (and one whose keys are out
+    // of order). Without it, `keys = []` read as the value 0 and dropped a node
+    // sitting at x = 7 onto the origin — measured.
+    #[test]
+    fn a_track_with_no_keys_is_refused() {
+        let text = concat!(
+            "schema = 1\nid = \"nokeys\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\nx = 7.0\n[nodes.config]\n",
+            "asset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = []\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 0, "empty keys are refused, not read as 0");
+        assert_eq!(tracks.position_at("box", 0.0), None);
+    }
+
+    // A loop that actually distinguishes wrapping from holding the last key:
+    // `sway.toml` above starts and ends at -1.5, so 5s and 1s agree whether the
+    // clock wraps or stops (the mutation seat measured that the sway pin cannot
+    // tell the two apart). Keys 0 -> 3 over one second: once past 1s a `once`
+    // track holds 3, a `loop` track is back near 0.
+    #[test]
+    fn a_loop_that_is_not_a_palindrome_wraps() {
+        let text = concat!(
+            "schema = 1\nid = \"loop\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 0.0], [1.0, 3.0]]\nmode = \"loop\"\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at = |t: f64| tracks.position_at("box", t).map(|p| p[0]).unwrap();
+        assert!(
+            (at(1.5) - 1.5).abs() < 1e-9,
+            "1.5s is half way round again: {}",
+            at(1.5)
+        );
+        assert!(
+            (at(2.5) - 1.5).abs() < 1e-9,
+            "and 2.5s is the same: {}",
+            at(2.5)
+        );
+        assert!(
+            at(1.5) < 3.0,
+            "a loop does not hold the last key: {}",
+            at(1.5)
+        );
+    }
+
     // A node no track names is still where the document put it.
     #[test]
     fn an_untracked_node_has_no_track_answer() {
@@ -240,14 +345,21 @@ mod tests {
             "schema = 1\nid = \"blend\"\n\n",
             "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
             "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
-            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, -1.5]]\nweight = 1.0\n\n",
+            // Asymmetric values on purpose: -1.5 and 1.5 average to 0, which a
+            // weighted sum without dividing ALSO produces (-1.5 + 1.5 = 0) — the
+            // mutation seat measured that this pin could not tell a mean from a
+            // sum. -3.0 and 0.5 average to -1.25, and the sum is -2.5.
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, -3.0]]\nweight = 1.0\n\n",
             "[[nodes]]\nid = \"b\"\nkind = \"anim.track\"\n[nodes.config]\n",
-            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 1.5]]\nweight = 1.0\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 0.5]]\nweight = 1.0\n",
         );
         let tracks = Tracks::of(&doc(text));
         assert_eq!(tracks.len(), 2);
         let x = tracks.position_at("box", 0.0).expect("both move it")[0];
-        assert!(x.abs() < 1e-9, "the blend of -1.5 and 1.5 is 0, got {x}");
+        assert!(
+            (x - -1.25).abs() < 1e-9,
+            "the blend of -3.0 and 0.5 is -1.25, got {x}"
+        );
     }
 
     // A track whose config does not parse is skipped, not fatal: a browser that
