@@ -203,7 +203,9 @@ def main() -> int:
         code, line = verdict_probe(last)
         print(line, file=sys.stderr)
         if code != EXIT_OK:
-            return code
+            # Spelled out: the gate audit reads for a failure return inside
+            # a branch, not a variable that happens to hold one.
+            return EXIT_FAILED
         # The loop proof: the counter advances while we watch.
         before = int(last.get("frames") or 0)
         time.sleep(1.0)
@@ -211,7 +213,7 @@ def main() -> int:
         after = int(after_probe.get("frames") or 0)
         code, line = verdict_loop(before, after)
         print(line, file=sys.stderr)
-        return code
+        return EXIT_OK if code == EXIT_OK else EXIT_FAILED
     finally:
         # Reap the whole process tree: shirabe spawns Chromium, and a terminate
         # of the parent alone has left orphans behind on this host before.
