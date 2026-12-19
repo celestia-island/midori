@@ -52,7 +52,7 @@ def verdict_probe(last):
     published = last.get("published") or []
     if len(published) != 3:
         # Keep whatever the error line said: a scene that failed to load is the
-        # usual reason a pixel went missing, and dropping it hides the cause.
+        # usual reason a pixel went missing, and the message is the diagnosis.
         lines.append("the component published no centre pixel")
         return EXIT_FAILED, chr(10).join(lines)
     lit = sum(published) > LIT_SUM
@@ -71,15 +71,25 @@ def selftest() -> int:
     green = {"canvas": True, "gl": True, "published": [148, 148, 148], "frames": 6}
     cases = [
         ("a lit cube on a canvas", green, EXIT_OK),
-        ("no canvas", {"canvas": False}, EXIT_FAILED),
-        ("a canvas without webgl2", {"canvas": True, "gl": False}, EXIT_FAILED),
+        # These two carry a valid three-value `published` on purpose: without it
+        # the `len(published) != 3` branch below fails the case too, and deleting
+        # the canvas/gl guard would stay green (the adversarial seat measured
+        # exactly that). With it, only the guard can make them fail.
+        # A three-value `published` on purpose: without it the `len(published)
+        # != 3` branch fails the case too, and deleting the canvas/gl guard
+        # would stay green (the adversarial seat measured that). The two
+        # clauses stay redundant for a `canvas: False` answer — a page with no
+        # canvas has no `gl` either — which the real probe cannot tell apart
+        # and does not need to.
+        ("no canvas", {"canvas": False, "published": [148, 148, 148]}, EXIT_FAILED),
+        ("a canvas without webgl2", {"canvas": True, "gl": False, "published": [148, 148, 148]}, EXIT_FAILED),
         ("a dark centre", dict(green, published=[1, 1, 4]), EXIT_FAILED),
         ("a centre just above the background", dict(green, published=[20, 20, 20]), EXIT_FAILED),
         ("no published pixel", dict(green, published=[]), EXIT_FAILED),
         ("a short pixel", dict(green, published=[148, 148]), EXIT_FAILED),
         ("an error is reported but the cube is lit", dict(green, error="stale"), EXIT_OK),
         # A missing pixel with an error attached: the reason has to survive
-        # the branch, which is what the seam seat caught it dropping.
+        # the branch, pinned so a rewrite cannot drop it.
         ("no pixel but an error to explain it", dict(green, published=[], error="fetch failed"), EXIT_FAILED),
     ]
     for name, last, want in cases:
@@ -87,11 +97,18 @@ def selftest() -> int:
         if got != want:
             print(f"selftest: {name}: wanted {want}, got {got} ({line})", file=sys.stderr)
             return EXIT_ENV
+        # The guard says which guard: a rewritten message that stops saying
+        # "webgl2 canvas" would pass a test that only looks at the exit code.
+        if name.startswith(("no canvas", "a canvas without webgl2")):
+            if "webgl2 canvas" not in line:
+                print(f"selftest: {name}: the guard stopped naming itself ({line})", file=sys.stderr)
+                return EXIT_ENV
         if want == EXIT_FAILED and not line.strip():
             print(f"selftest: {name}: failed without a reason", file=sys.stderr)
             return EXIT_ENV
-        # A failure that carries a built error line must keep it: the short-pixel
-        # branch used to drop it (seam report, PR #18).
+        # A failure that carries a built error line must keep it. The branch
+        # already did; the case below makes that a contract instead of a habit,
+        # so a rewrite of the message cannot quietly lose the reason.
         if want == EXIT_FAILED and last.get("error") and last["error"] not in line:
             print(f"selftest: {name}: dropped the error line", file=sys.stderr)
             return EXIT_ENV
