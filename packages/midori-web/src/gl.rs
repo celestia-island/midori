@@ -69,21 +69,69 @@ impl Handle {
 pub const MORPH_LOCATION: u32 = 2;
 
 /// The attribute location of a skin's four joint indices (`a_joints0`) and of
-/// its four weights (`a_weights0`): the two slots right after the morph deltas.
-/// A WebGL 2 context guarantees sixteen attribute slots, so 0..=7 leaves eight
-/// for the texture coordinates, tangents and colours this crate does not read
+/// its four weights (`a_weights0`): the two slots right after the morph deltas,
+/// 6 and 7. A WebGL 2 context guarantees sixteen attribute slots; the slot
+/// above this pair is the texture coordinates at 8 (`UV_LOCATION`), and the
+/// seven above that (9..=15) are tangents and colours this crate does not read
 /// yet.
 pub const JOINTS_LOCATION: u32 = MORPH_LOCATION + crate::gltf::MAX_MORPH as u32;
 /// The attribute location of a skin's four weights (`a_weights0`).
 pub const WEIGHTS_LOCATION: u32 = JOINTS_LOCATION + 1;
 
 /// The attribute location of `a_uv0`, the base-colour texture's coordinates:
-/// the slot right after the skin's pair, which is 8 with two morph slots in use
-/// and 2..=5 for all four. The shader spells it in a layout qualifier and the
-/// glsl tests read this constant to cross-check them, exactly as they do for the
-/// morph and skin slots. A WebGL 2 context guarantees sixteen attribute slots,
-/// so seven remain for tangents and colours.
+/// `WEIGHTS_LOCATION + 1`, which is 8: position 0, normal 1, the four morph
+/// deltas 2..=5, the joint indices 6 and the weights 7 are all below it. The
+/// shader spells it in a layout qualifier and the glsl tests read this constant
+/// to cross-check them, exactly as they do for the morph and skin slots. A
+/// WebGL 2 context guarantees sixteen attribute slots, so seven (9..=15) remain
+/// for tangents and colours.
 pub const UV_LOCATION: u32 = WEIGHTS_LOCATION + 1;
+
+/// One `vertexAttribPointer` call's arguments: the location the shader reads,
+/// how many components a vertex has there, whether they are normalised (never
+/// here), and the stride and byte offset into the bound buffer.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VertexAttrib {
+    pub(crate) location: u32,
+    pub(crate) size: u32,
+    pub(crate) normalized: bool,
+    pub(crate) stride: u32,
+    pub(crate) offset: u32,
+}
+
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+impl VertexAttrib {
+    const fn new(location: u32, size: u32, stride: u32) -> VertexAttrib {
+        VertexAttrib {
+            location,
+            size,
+            normalized: false,
+            stride,
+            offset: 0,
+        }
+    }
+}
+
+// The one attribute table both `host::wit` (which passes these numbers to the
+// platform's `webgl_vertex_attrib_pointer`) and the recorder (which logs them
+// for the tests) read. A test that pins a slot therefore pins the numbers the
+// host gives GL, not a copy typed into the test.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const POSITION_ATTRIB: VertexAttrib = VertexAttrib::new(0, 3, 12);
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const NORMAL_ATTRIB: VertexAttrib = VertexAttrib::new(1, 3, 12);
+/// `a_morph{slot}`: three `f32` at `MORPH_LOCATION + slot`.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const fn morph_attrib(slot: u32) -> VertexAttrib {
+    VertexAttrib::new(MORPH_LOCATION + slot, 3, 12)
+}
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const JOINTS_ATTRIB: VertexAttrib = VertexAttrib::new(JOINTS_LOCATION, 4, 16);
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const WEIGHTS_ATTRIB: VertexAttrib = VertexAttrib::new(WEIGHTS_LOCATION, 4, 16);
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const UV_ATTRIB: VertexAttrib = VertexAttrib::new(UV_LOCATION, 2, 8);
 
 /// What the renderer needs from a GL context. One method per WIT op it calls,
 /// with the handle types this crate owns.
@@ -670,23 +718,28 @@ pub mod recorder {
             uv: Option<Handle>,
         ) -> Handle {
             self.push(format!("vertexArray {p:?} {n:?} {i:?}"));
-            // One line per morph slot the VAO enables, with its location, so
-            // a test can count the slots bound against the shader's four.
-            for (slot, buffer) in morphs.iter().enumerate() {
+            // One line per `vertexAttribPointer`: the location the shader
+            // reads, the component count, the normalised flag, the stride, the
+            // byte offset and the buffer. The numbers come from the same table
+            // `host::wit` passes to the platform, so a test pins what the host
+            // gives GL.
+            let record = |attrib: VertexAttrib, buffer: Handle| {
                 self.push(format!(
-                    "attrib {} {buffer:?}",
-                    MORPH_LOCATION as usize + slot
+                    "attrib {} {} {} {} {} {buffer:?}",
+                    attrib.location, attrib.size, attrib.normalized, attrib.stride, attrib.offset
                 ));
+            };
+            record(POSITION_ATTRIB, p);
+            record(NORMAL_ATTRIB, n);
+            for (slot, buffer) in morphs.iter().enumerate() {
+                record(morph_attrib(slot as u32), *buffer);
             }
-            // And the skin's two slots, at the numbers the shader spells.
             if let Some((joints, weights)) = skin {
-                self.push(format!("attrib {JOINTS_LOCATION} {joints:?}"));
-                self.push(format!("attrib {WEIGHTS_LOCATION} {weights:?}"));
+                record(JOINTS_ATTRIB, joints);
+                record(WEIGHTS_ATTRIB, weights);
             }
-            // And the texture coordinates, when the mesh carries them: two
-            // floats a vertex, at the number the shader spells.
             if let Some(uv) = uv {
-                self.push(format!("attrib {UV_LOCATION} {uv:?}"));
+                record(UV_ATTRIB, uv);
             }
             self.mint()
         }
@@ -789,6 +842,13 @@ mod tests {
             .into_iter()
             .filter(|l| l.starts_with(prefix))
             .collect()
+    }
+
+    /// One `vertexAttribPointer` line as the recorder writes it: the location,
+    /// the component count, `normalized = false`, the stride, `offset = 0`, and
+    /// the buffer handle.
+    fn attrib_line(location: u32, size: u32, stride: u32, buffer: u64) -> String {
+        format!("attrib {location} {size} false {stride} 0 Handle({buffer})")
     }
 
     /// Every morph weight the log shows uploaded, in order: the `uniform1f`
@@ -992,20 +1052,23 @@ mod tests {
         assert_eq!(
             lines_starting(&r, "attrib"),
             vec![
-                "attrib 2 Handle(4)".to_owned(),
-                "attrib 3 Handle(5)".to_owned()
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(2, 3, 12, 4),
+                attrib_line(3, 3, 12, 5),
             ],
-            "two of the four slots, at 2 and 3, each on its own buffer"
+            "position and normal, then two of the four morph slots at 2 and 3"
         );
         // The mesh with no target binds none.
         let plain = crate::Mesh {
             morph_targets: vec![],
             ..morph_mesh()
         };
-        MeshOnGpu::upload(&r, &plain, None);
+        let plain_r = recorder::Recorder::default();
+        MeshOnGpu::upload(&plain_r, &plain, None);
         assert_eq!(
-            lines_starting(&r, "attrib").len(),
-            2,
+            lines_starting(&plain_r, "attrib"),
+            vec![attrib_line(0, 3, 12, 1), attrib_line(1, 3, 12, 2)],
             "and still only the two"
         );
     }
@@ -1083,7 +1146,18 @@ mod tests {
         };
         let gpu = MeshOnGpu::upload(&r, &mesh, None);
         assert_eq!(gpu.morph_count, crate::gltf::MAX_MORPH);
-        assert_eq!(lines_starting(&r, "attrib").len(), crate::gltf::MAX_MORPH);
+        assert_eq!(
+            lines_starting(&r, "attrib"),
+            vec![
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(2, 3, 12, 4),
+                attrib_line(3, 3, 12, 5),
+                attrib_line(4, 3, 12, 6),
+                attrib_line(5, 3, 12, 7),
+            ],
+            "position, normal and four of the six targets"
+        );
         // position, normal, indices and four deltas — not six.
         assert_eq!(
             lines_starting(&r, "buffer").len(),
@@ -1145,10 +1219,12 @@ mod tests {
         assert_eq!(
             lines_starting(&r, "attrib"),
             vec![
-                format!("attrib {} Handle(4)", JOINTS_LOCATION),
-                format!("attrib {} Handle(5)", WEIGHTS_LOCATION),
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(JOINTS_LOCATION, 4, 16, 4),
+                attrib_line(WEIGHTS_LOCATION, 4, 16, 5),
             ],
-            "the two skin slots, each on its own buffer"
+            "position and normal, then the two skin slots on their own buffers"
         );
         let buffers = lines_starting(&r, "buffer");
         assert_eq!(
@@ -1183,13 +1259,70 @@ mod tests {
         let r = recorder::Recorder::default();
         MeshOnGpu::upload(&r, &morph_mesh(), None);
         let attribs = lines_starting(&r, "attrib");
-        assert_eq!(attribs.len(), crate::gltf::MAX_MORPH - 2, "{attribs:?}");
+        assert_eq!(
+            attribs,
+            vec![
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(2, 3, 12, 4),
+                attrib_line(3, 3, 12, 5),
+            ],
+            "the plain mesh has no skin slot"
+        );
         assert!(
-            attribs
-                .iter()
-                .all(|line| !line.contains(&format!("attrib {JOINTS_LOCATION} "))
-                    && !line.contains(&format!("attrib {WEIGHTS_LOCATION} "))),
+            attribs.iter().all(
+                |line| !line.starts_with(&format!("attrib {JOINTS_LOCATION} "))
+                    && !line.starts_with(&format!("attrib {WEIGHTS_LOCATION} "))
+            ),
             "the plain mesh binds neither skin slot: {attribs:?}"
+        );
+    }
+
+    // One `vertexAttribPointer` per enabled slot, each with the size, stride
+    // and offset that slot's data has: three f32 for position, normal and each
+    // morph delta (12 bytes a vertex), four for the joint indices and weights
+    // (16 bytes), and two for the UV pair (8 bytes), none normalised and none
+    // offset into its buffer. A slot bound with another slot's stride reads
+    // the next vertex's components into this one.
+    //
+    // MUT:position-attrib-stride — POSITION_ATTRIB stride 12 -> 16 reds slot 0.
+    // MUT:normal-attrib-stride — NORMAL_ATTRIB stride 12 -> 16 reds slot 1.
+    // MUT:morph-attrib-stride — morph_attrib's stride 12 -> 16 reds slots 2/3.
+    // MUT:joint-attrib-stride — JOINTS_ATTRIB stride 16 -> 12 reds slot 6.
+    // MUT:uv-attrib-size-stride — UV_ATTRIB (2, 8) -> (3, 12) reds slot 8.
+    #[test]
+    fn the_vao_binds_every_attribute_with_its_own_size_stride_and_offset() {
+        let r = recorder::Recorder::default();
+        let delta = |positions: Vec<[f32; 3]>| crate::gltf::MorphTarget {
+            name: None,
+            positions,
+            normals: vec![],
+        };
+        let mesh = crate::Mesh {
+            positions: vec![[0.0; 3]; 3],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            morph_targets: vec![
+                delta(vec![[0.0, 1.0, 0.0]; 3]),
+                delta(vec![[1.0, 0.0, 0.0]; 3]),
+            ],
+            joints: vec![[0, 1, 0, 0]; 3],
+            weights: vec![[0.5, 0.5, 0.0, 0.0]; 3],
+        };
+        MeshOnGpu::upload(&r, &mesh, None);
+        assert_eq!(
+            lines_starting(&r, "attrib"),
+            vec![
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(2, 3, 12, 4),
+                attrib_line(3, 3, 12, 5),
+                attrib_line(6, 4, 16, 6),
+                attrib_line(7, 4, 16, 7),
+                attrib_line(8, 2, 8, 8),
+            ],
+            "position, normal, two morph deltas, joints, weights and uv, each with its own size/stride"
         );
     }
 
@@ -1249,7 +1382,7 @@ mod tests {
     // LINEAR_MIPMAP_LINEAR.
     //
     // MUT:upload-skips-uv-buffer — passing None to vertex_array reds the attrib
-    // line. MUT:upload-swaps-sampler-units — activeTexture with a unit index
+    // line. MUT:active-texture-uses-unit-index — activeTexture with a unit index
     // (0, not 0x84c0) reds the unit assertion.
     #[test]
     fn a_textured_mesh_uploads_its_uvs_and_its_sampler() {
@@ -1271,8 +1404,12 @@ mod tests {
         );
         assert_eq!(
             lines_starting(&r, "attrib"),
-            vec!["attrib 8 Handle(4)".to_owned()],
-            "the UV attribute is bound at slot 8"
+            vec![
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(8, 2, 8, 4),
+            ],
+            "position and normal, then the UV attribute at slot 8 (two floats a vertex)"
         );
         assert_eq!(lines_starting(&r, "createTexture").len(), 1);
         assert_eq!(
@@ -1361,7 +1498,7 @@ mod tests {
     // filter of LINEAR_MIPMAP_LINEAR with no chain is an incomplete texture and
     // samples black). The fallback flag is what boot publishes as "none".
     //
-    // MUT:fallback-black — uploading [0,0,0,255] reds the sum (1020) assertion,
+    // MUT:fallback-not-white — uploading [0,0,0,255] reds the sum (1020) assertion,
     // and a black fallback would darken every untextured scene.
     #[test]
     fn a_mesh_with_no_texture_gets_the_white_fallback() {
@@ -1387,6 +1524,90 @@ mod tests {
                 "texParameteri 0xde1 0x2800 9729".to_owned(),
             ]
         );
+    }
+
+    // The two wrap axes are separate parameters: clamp on S (33071) and repeat
+    // on T (10497) must reach TEXTURE_WRAP_S (0x2802) and TEXTURE_WRAP_T
+    // (0x2803) respectively. The file fixtures have both axes equal, so only
+    // an asymmetric sampler tells a swapped pair from a correct one.
+    //
+    // MUT:sampler-wrap-axes-swapped — uploading wrap_t to 0x2802 and wrap_s to
+    // 0x2803 reds the first two texParameteri lines.
+    #[test]
+    fn the_two_wrap_axes_take_their_own_parameters() {
+        let r = recorder::Recorder::default();
+        let texture = crate::gltf::Texture {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 255, 255, 255],
+            sampler: crate::gltf::Sampler {
+                wrap_s: crate::gltf::Wrap::ClampToEdge,
+                wrap_t: crate::gltf::Wrap::Repeat,
+                min_filter: crate::gltf::MinFilter::Linear,
+                mag_filter: crate::gltf::Filter::Linear,
+            },
+        };
+        TextureOnGpu::upload(&r, &texture);
+        assert_eq!(
+            lines_starting(&r, "texParameteri"),
+            vec![
+                "texParameteri 0xde1 0x2802 33071".to_owned(),
+                "texParameteri 0xde1 0x2803 10497".to_owned(),
+                "texParameteri 0xde1 0x2801 9729".to_owned(),
+                "texParameteri 0xde1 0x2800 9729".to_owned(),
+            ],
+            "wrap S is clamp, wrap T is repeat, min and mag are linear"
+        );
+    }
+
+    // All six glTF minification filters are six distinct GL constants, and
+    // only the four mipmapped ones generate a mip chain. The reader tests pin
+    // the enum; this pins what leaves for GL: TEXTURE_MIN_FILTER (0x2801) gets
+    // each of 9728..=9987, and generateMipmap runs for the four mipmapped
+    // values and for neither of the two plain ones.
+    //
+    // MUT:min-filter-constant — mapping one arm of min_filter_of to another
+    // constant (e.g. LINEAR_MIPMAP_NEAREST -> LINEAR_MIPMAP_LINEAR) reds that
+    // row's parameter line.
+    // MUT:min-filter-mipmap-flag — answering `mipmapped()` true for Linear
+    // reds that row's `gpu.mipmapped` flag, and the generateMipmap count with it.
+    #[test]
+    fn every_min_filter_reaches_its_own_constant_and_mip_decision() {
+        let cases = [
+            (crate::gltf::MinFilter::Nearest, 9728u32, false),
+            (crate::gltf::MinFilter::Linear, 9729, false),
+            (crate::gltf::MinFilter::NearestMipmapNearest, 9984, true),
+            (crate::gltf::MinFilter::LinearMipmapNearest, 9985, true),
+            (crate::gltf::MinFilter::NearestMipmapLinear, 9986, true),
+            (crate::gltf::MinFilter::LinearMipmapLinear, 9987, true),
+        ];
+        for (min_filter, constant, mipmapped) in cases {
+            let r = recorder::Recorder::default();
+            let texture = crate::gltf::Texture {
+                width: 1,
+                height: 1,
+                pixels: vec![255, 255, 255, 255],
+                sampler: crate::gltf::Sampler {
+                    wrap_s: crate::gltf::Wrap::Repeat,
+                    wrap_t: crate::gltf::Wrap::Repeat,
+                    min_filter,
+                    mag_filter: crate::gltf::Filter::Linear,
+                },
+            };
+            let gpu = TextureOnGpu::upload(&r, &texture);
+            assert_eq!(gpu.mipmapped, mipmapped, "{min_filter:?}");
+            let want = format!("texParameteri 0xde1 0x2801 {constant}");
+            let parameters = lines_starting(&r, "texParameteri");
+            assert!(
+                parameters.contains(&want),
+                "{min_filter:?}: {want:?} not in {parameters:?}"
+            );
+            assert_eq!(
+                lines_starting(&r, "generateMipmap").len(),
+                usize::from(mipmapped),
+                "{min_filter:?}"
+            );
+        }
     }
 
     // Every draw binds a texture to unit 0 and sets the sampler's unit to 0:

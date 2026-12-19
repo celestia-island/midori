@@ -14,7 +14,8 @@
 /// The `Gl` trait against the real host: one WIT op per call.
 pub mod wit {
     use crate::gl::{
-        Gl, Handle, JOINTS_LOCATION, MORPH_LOCATION, UV_LOCATION, WEIGHTS_LOCATION, consts,
+        Gl, Handle, JOINTS_ATTRIB, NORMAL_ATTRIB, POSITION_ATTRIB, UV_ATTRIB, VertexAttrib,
+        WEIGHTS_ATTRIB, consts, morph_attrib,
     };
     use tairitsu_vdom::platform::DomOps;
     use tairitsu_vdom::platform::query::QueryOps;
@@ -151,57 +152,49 @@ pub mod wit {
         ) -> Handle {
             let vao = self.platform.webgl_create_vertex_array(self.ctx);
             self.platform.webgl_bind_vertex_array(self.ctx, vao);
+            // One bind, enable and pointer per attribute, with the component
+            // count, stride and offset from the table `gl` shares with the
+            // recorder (`POSITION_ATTRIB`, `morph_attrib(..)`, ...).
+            let bind = |attrib: VertexAttrib, buffer: Handle| {
+                self.platform
+                    .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, buffer.0);
+                self.platform
+                    .webgl_enable_vertex_attrib_array(self.ctx, attrib.location);
+                self.platform.webgl_vertex_attrib_pointer(
+                    self.ctx,
+                    attrib.location,
+                    attrib.size,
+                    attrib.normalized,
+                    attrib.stride,
+                    attrib.offset,
+                );
+            };
             // a_position = location 0, a_normal = location 1 — the shader
             // spells those in its layout qualifiers, so no lookup by name is
             // needed (and none would work: the program is linked after the VAO
             // is built).
-            self.platform
-                .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, positions.0);
-            self.platform.webgl_enable_vertex_attrib_array(self.ctx, 0);
-            self.platform
-                .webgl_vertex_attrib_pointer(self.ctx, 0, 3, false, 12, 0);
-            self.platform
-                .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, normals.0);
-            self.platform.webgl_enable_vertex_attrib_array(self.ctx, 1);
-            self.platform
-                .webgl_vertex_attrib_pointer(self.ctx, 1, 3, false, 12, 0);
+            bind(POSITION_ATTRIB, positions);
+            bind(NORMAL_ATTRIB, normals);
             // a_morph0..3 = locations 2..5, one buffer per target the mesh
             // has; a slot it has not stays disabled, and the shader reads the
             // constant attribute there (zero) — `draw_frame` weighs it with
             // an explicit 0 as well.
             for (slot, buffer) in morphs.iter().enumerate() {
-                let location = MORPH_LOCATION + slot as u32;
-                self.platform
-                    .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, buffer.0);
-                self.platform
-                    .webgl_enable_vertex_attrib_array(self.ctx, location);
-                self.platform
-                    .webgl_vertex_attrib_pointer(self.ctx, location, 3, false, 12, 0);
+                bind(morph_attrib(slot as u32), *buffer);
             }
             // a_joints0 / a_weights0, four floats each: the joint indices are
             // widened on the upload side, because the one attribute op the WIT
             // interface has is the floating-point `vertexAttribPointer`.
             if let Some((joints, weights)) = skin {
-                for (location, buffer) in [(JOINTS_LOCATION, joints), (WEIGHTS_LOCATION, weights)] {
-                    self.platform
-                        .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, buffer.0);
-                    self.platform
-                        .webgl_enable_vertex_attrib_array(self.ctx, location);
-                    self.platform
-                        .webgl_vertex_attrib_pointer(self.ctx, location, 4, false, 16, 0);
-                }
+                bind(JOINTS_ATTRIB, joints);
+                bind(WEIGHTS_ATTRIB, weights);
             }
             // a_uv0: two floats a vertex. A mesh with no TEXCOORD_0 leaves the
             // slot disabled; GL's default for a disabled attribute is
             // `(0,0,0,1)`, so the coordinate is `(0,0)` — which on the 1×1
             // white fallback is white.
             if let Some(uv) = uv {
-                self.platform
-                    .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, uv.0);
-                self.platform
-                    .webgl_enable_vertex_attrib_array(self.ctx, UV_LOCATION);
-                self.platform
-                    .webgl_vertex_attrib_pointer(self.ctx, UV_LOCATION, 2, false, 8, 0);
+                bind(UV_ATTRIB, uv);
             }
             self.platform
                 .webgl_bind_buffer(self.ctx, consts::ELEMENT_ARRAY_BUFFER, indices.0);

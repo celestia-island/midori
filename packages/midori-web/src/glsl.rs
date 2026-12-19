@@ -195,6 +195,9 @@ mod tests {
     // host.rs binds the vertex buffers to these numbers by hand; a shader
     // that stopped spelling them would get its attributes in whatever order the
     // driver picked, and a normal would land where a position belongs.
+    //
+    // MUT:glsl-uv-location-nine — spelling `a_uv0` at 9 instead of
+    // `UV_LOCATION` (8) reds the `a_uv0` assertion below.
     #[test]
     fn the_attribute_locations_are_spelled_and_match_what_the_host_binds() {
         assert!(VERTEX.contains("layout(location = 0) in vec3 a_position"));
@@ -286,6 +289,26 @@ mod tests {
         assert!(
             !FRAGMENT.contains("u_base_color.rgb") && !FRAGMENT.contains("u_base_color.a"),
             "a leftover u_base_color.rgb/.a term is the sampler read as a vector"
+        );
+        // The three later uses read that albedo rather than the factor's rgb
+        // again: a factor-only f0, ambient or diffuse keeps the albedo line
+        // green while ignoring the texture in that term.
+        //
+        // MUT:glsl-f0-untextured — mixing u_base_color_factor.rgb into f0 reds
+        // the f0 term. MUT:glsl-ambient-untextured — multiplying the ambient by
+        // the factor reds the ambient term. MUT:glsl-diffuse-untextured — using
+        // the factor in diffuse reds the diffuse term.
+        for term in [
+            "vec3 f0 = mix(vec3(0.04), albedo, u_metallic);",
+            "vec3 color = u_ambient * albedo * (1.0 - u_metallic);",
+            "vec3 diffuse = kd * albedo / PI;",
+        ] {
+            assert!(FRAGMENT.contains(term), "missing {term:?}");
+        }
+        assert_eq!(
+            FRAGMENT.matches("u_base_color_factor.rgb").count(),
+            1,
+            "the factor's rgb is used only where albedo is defined"
         );
         // The alpha still comes from the factor, not from the texture's alpha:
         // this stage writes an opaque fragment whose only alpha is the draw's.
