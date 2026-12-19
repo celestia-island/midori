@@ -2,9 +2,9 @@
 //!
 //! This and `boot.rs` are the files that touch `tairitsu-web`: every GL
 //! op goes through here, and `boot.rs` takes the fetch and the platform from
-//! there directly.
-//! compiled only for `wasm` targets — the rest of the crate is tested on the
-//! host with the recorder. The handle is the WIT `object-handle` (a `u64` the
+//! there directly. Both compile only for `wasm` targets — the rest of the
+//! crate is tested on the host with the recorder. The handle is the WIT
+//! `object-handle` (a `u64` the
 //! host mints); `Handle::NONE` is the host's "no object", which the bind op
 //! reads as a detach and every other op refuses by segment.
 

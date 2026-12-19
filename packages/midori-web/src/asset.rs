@@ -7,17 +7,16 @@
 
 /// The scene, beside the page. The packager copies `scenes/cube.toml` into the
 /// dist under this name (the manifest line is pinned by the test below);
-/// `fetch_text` asks for it
-/// relative to the page. A page that wants another scene gets one when tairitsu
-/// exposes the window's search string (only `get_pathname` is there today).
+/// `fetch_text` asks for it relative to the page. A page that wants another
+/// scene gets one when tairitsu exposes the window's search string (only
+/// `get_pathname` is there today).
 pub const SCENE_URL: &str = "cube.toml";
 
 /// The crate manifest, which holds the `[package.metadata.tairitsu.assets]`
-/// table that ships the scene. Read from this crate's manifest at compile time,
-/// the packager will read rather than a copy of it.
+/// table that ships the scene. Read from this crate's own manifest at compile
+/// time, so the test below pins what the packager will read, not a copy of it.
 #[cfg(test)]
 const MANIFEST: &str = include_str!("../Cargo.toml");
-
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
