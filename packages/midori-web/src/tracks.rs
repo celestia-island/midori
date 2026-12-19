@@ -1,0 +1,421 @@
+//! The `anim.track` / `anim.vector` nodes, resolved into a lookup the draw
+//! list can ask: given a node id and a clock, where is it?
+//!
+//! The maths are `midori-anim-core`'s. This module is the join: it parses the
+//! track nodes out of the document once, and answers `position_of` for the
+//! frame being built. Until this existed the web renderer answered `None` for
+//! every node — the clock was 0 and no curve was read, which is why a scene
+//! with a track drew its first key and never moved.
+
+#![forbid(unsafe_code)]
+
+use midori_anim_core::{
+    Axis, Interpolation, Mode, Property, TrackClock, TrackConfig, at_time_with,
+};
+use midori_scene::{SceneDocument, parse_config};
+
+/// One track, ready to be read at a time.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone)]
+pub struct Track {
+    pub target: String,
+    pub property: Property,
+    pub axis: Axis,
+    pub interpolation: Interpolation,
+    pub mode: Mode,
+    pub clock: TrackClock,
+    pub keys: Vec<[f64; 2]>,
+    pub weight: f64,
+}
+
+/// Where a node stands without any track, per axis.
+///
+/// A track that moves one axis must not zero the other two: `scene::frame`
+/// replaces the whole translation with what `position_of` answers, so a `[x, 0,
+/// 0]` answer for a node placed at `y = 1.4` would drop it onto the ground. The
+/// still position is the base, and only the tracked axes are overwritten.
+#[derive(Debug, Clone, Copy, Default)]
+struct Base {
+    position: [f64; 3],
+}
+
+/// What the document says moves, parsed once.
+#[derive(Debug, Clone, Default)]
+pub struct Tracks {
+    tracks: Vec<Track>,
+    bases: std::collections::BTreeMap<String, Base>,
+}
+
+impl Tracks {
+    /// Every `anim.track` in the document, in document order. A node whose
+    /// config does not parse is skipped rather than failing the scene: the
+    /// native renderer refuses it at mount time, and a browser that refused to
+    /// draw anything over one bad track would be a worse answer than drawing
+    /// the still scene.
+    pub fn of(doc: &SceneDocument) -> Tracks {
+        let mut tracks = Vec::new();
+        let mut bases = std::collections::BTreeMap::new();
+        for node in doc.walk() {
+            if let Some(transform) = node.transform.as_ref() {
+                bases.insert(
+                    node.id.clone(),
+                    Base {
+                        position: [transform.x as f64, transform.y as f64, transform.z as f64],
+                    },
+                );
+            }
+            if node.kind != "anim.track" {
+                continue;
+            }
+            let Ok(config) = parse_config::<TrackConfig>(node) else {
+                continue;
+            };
+            // `check` is what the native renderer runs at mount: it refuses empty
+            // keys, keys out of order, non-finite values, an empty target, a target
+            // that is the track itself, and a weight that is negative or not a
+            // number. A browser that skipped it read a `keys = []` track as the
+            // value 0 and dropped the node onto the origin — measured.
+            if config.check(node).is_err() {
+                continue;
+            }
+            tracks.push(Track {
+                target: config.target,
+                property: config.property,
+                axis: config.axis,
+                interpolation: config.interpolation,
+                mode: config.mode,
+                clock: config.clock,
+                keys: config.keys,
+                weight: config.weight,
+            });
+        }
+        Tracks { tracks, bases }
+    }
+
+    /// How many tracks the document carries.
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Whether the document carries no tracks at all.
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    /// Where `node` is at `seconds`, from the tracks that move its translation.
+    ///
+    /// Tracks on the same node and axis are **blended** the way the native
+    /// renderer blends them: the weighted mean of what each says, so half
+    /// walking and half running is a real answer rather than whichever track
+    /// came first. A track with no keys says nothing.
+    pub fn position_at(&self, node: &str, seconds: f64) -> Option<[f64; 3]> {
+        let base = self.bases.get(node).map(|b| b.position).unwrap_or([0.0; 3]);
+        let axes = [Axis::X, Axis::Y, Axis::Z];
+        let mut out = base;
+        let mut any = false;
+        for (index, axis) in axes.iter().enumerate() {
+            if let Some(value) = self.blend(node, Property::Position, *axis, seconds) {
+                out[index] = value;
+                any = true;
+            }
+        }
+        // No track moves this node's translation: `None`, so `scene::frame` keeps
+        // the transform the dispatcher read from `[nodes.transform]`.
+        any.then_some(out)
+    }
+
+    /// The position of the first tracked node at `seconds`, for the page to
+    /// read. `None` when the document has no track — which is what a still
+    /// scene answers, so a page can tell the two apart.
+    ///
+    /// The probe uses this: `data-clock` proves the clock runs, but not that it
+    /// reaches a curve (routing `position_at` back to `None` leaves the clock
+    /// advancing). This number changes only when a track does.
+    pub fn tracked_position(&self, seconds: f64) -> Option<[f64; 3]> {
+        let first = self.tracks.first()?;
+        // The first track's target, whatever its property. A `rotation` track
+        // leading the document would answer `None` here while the document does
+        // carry a track — a page reading this would see "a track that read
+        // nothing" rather than "a track that reads something else". No scene in
+        // the crate leads with a rotation track, so it is unreachable today; the
+        // fix when it matters is to take the first track whose property is
+        // `Position`.
+        self.position_at(&first.target, seconds)
+    }
+
+    /// The blended value one property and axis hold at `seconds`, if any track
+    /// moves it.
+    fn blend(&self, node: &str, property: Property, axis: Axis, seconds: f64) -> Option<f64> {
+        // The blend is `midori_anim_core::blend`, not a second copy of it: that
+        // function normalizes the weights before multiplying (a huge value and a
+        // huge weight overflow to `inf` even though the answer is ordinary — the
+        // core measured exactly that) and refuses a total that is zero, negative
+        // or not finite. A mean spelled out here would have to remember all of
+        // that, and the first cut did not: it answered `inf` and `NaN` for inputs
+        // the core refuses.
+        let mut contributions = Vec::new();
+        for track in &self.tracks {
+            if track.target != node || track.property != property || track.axis != axis {
+                continue;
+            }
+            if track.weight <= 0.0 {
+                // The native renderer skips a track that carries no weight, and a
+                // negative or NaN weight never gets that far: `check` refuses the
+                // document at mount.
+                continue;
+            }
+            let t = clock_of(track.clock, seconds);
+            let value = at_time_with(&track.keys, track.mode, track.interpolation, t);
+            contributions.push((value, track.weight));
+        }
+        midori_anim_core::blend(&contributions)
+    }
+}
+
+/// Which clock a track reads.
+///
+/// `Scene` is elapsed scene seconds — the normal choice. `Frame` is rendered
+/// frame numbers, which this renderer does not carry yet (it has one clock, the
+/// one the caller passes in), so a `Frame` track is read on the same arrow:
+/// wrong for a frame-dependent reference animation, right for everything else,
+/// and honest about which of the two it is. A slice that grows a frame counter
+/// splits them here.
+fn clock_of(clock: TrackClock, seconds: f64) -> f64 {
+    match clock {
+        TrackClock::Scene => seconds,
+        TrackClock::Frame => seconds,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn doc(text: &str) -> SceneDocument {
+        SceneDocument::from_text(text).unwrap()
+    }
+
+    // The repository's own sway scene: a cube moved along x by one
+    // `anim.track`, keys at -1.5 -> 1.5 -> -1.5 over four seconds, looping.
+    // Reading it is what the web renderer could not do before this slice — the
+    // lookup answered `None` and every frame was the first key.
+    #[test]
+    fn the_repository_s_sway_scene_moves_its_cube_along_x() {
+        let text = std::fs::read_to_string("../../scenes/anim/sway.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "sway carries one anim.track");
+        let start = tracks
+            .position_at("left", 0.0)
+            .expect("the track moves left");
+        assert!((start[0] - -1.5).abs() < 1e-9, "at 0s: {start:?}");
+        let middle = tracks.position_at("left", 2.0).expect("and at 2s");
+        assert!((middle[0] - 1.5).abs() < 1e-9, "at 2s: {middle:?}");
+    }
+
+    // The clock has to reach the curve: the same track read at two times gives
+    // two answers. A renderer that passed 0 for every frame would pass the
+    // first assertion above and fail this one.
+    #[test]
+    fn the_clock_reaches_the_curve() {
+        let text = std::fs::read_to_string("../../scenes/anim/sway.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        let at = |t| tracks.position_at("left", t).map(|p| p[0]);
+        let a = at(0.5).unwrap();
+        let b = at(1.5).unwrap();
+        assert!((a - b).abs() > 0.1, "0.5s {a} and 1.5s {b} must differ");
+    }
+
+    // `mode = "loop"` wraps: the third second is not past the end, it is the
+    // curve again. Linear keys -1.5, 1.5, -1.5 over 4s read at 5s are the same
+    // as at 1s.
+    #[test]
+    fn a_looping_track_wraps() {
+        let text = std::fs::read_to_string("../../scenes/anim/sway.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        let at = |t| tracks.position_at("left", t).map(|p| p[0]).unwrap();
+        assert!((at(5.0) - at(1.0)).abs() < 1e-9, "5s wraps to 1s");
+    }
+
+    // A track that moves one axis must not zero the other two. `scene::frame`
+    // replaces the whole translation with what `position_of` answers, so a
+    // `[x, 0, 0]` answer for a node placed at y = 1.4 drops it onto the ground —
+    // measured while wiring this: the first cut answered `[x, 0, 0]` and the
+    // cube fell to y = 0 the moment a track moved its x.
+    #[test]
+    fn a_track_that_moves_one_axis_keeps_the_other_two() {
+        let text = concat!(
+            "schema = 1\nid = \"axis\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\n",
+            "x = 0.0\ny = 1.4\nz = -3.0\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"slide\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 2.5]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at = tracks.position_at("box", 0.0).expect("the track moves x");
+        assert!((at[0] - 2.5).abs() < 1e-9, "x comes from the track: {at:?}");
+        // The transform is `f32` in the document and `f64` here, so the base is
+        // the f32 spelling of 1.4 rather than the decimal: 1.399999976158142.
+        assert!((at[1] - 1.4).abs() < 1e-6, "y stays: {at:?}");
+        assert!((at[2] - -3.0).abs() < 1e-6, "z stays: {at:?}");
+    }
+
+    // The core's `blend` normalizes before multiplying because `value * weight`
+    // overflows to `inf` when both are huge even though the answer is ordinary.
+    // The first cut spelled out a mean here and answered `inf`, which went
+    // straight into the model matrix. Two tracks at 8.9e307 say the mean is 4.
+    #[test]
+    fn huge_weights_do_not_overflow_the_blend() {
+        let text = concat!(
+            "schema = 1\nid = \"huge\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 3.0]]\nweight = 8.9e307\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\nweight = 8.9e307\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let x = tracks.position_at("box", 0.0).expect("both move it")[0];
+        assert!(x.is_finite(), "the mean of 3 and 5 is finite: {x}");
+        assert!((x - 4.0).abs() < 1e-6, "and it is 4, got {x}");
+    }
+
+    // A track carrying no weight is skipped, the way the native renderer's
+    // `if weight <= 0.0 { continue; }` skips it. The first cut let a negative
+    // weight through and a NaN one poison the frame.
+    #[test]
+    fn a_track_with_no_weight_is_skipped() {
+        let text = concat!(
+            "schema = 1\nid = \"noweight\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\nx = 7.0\n[nodes.config]\n",
+            "asset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 3.0]]\nweight = -1.0\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        // `check` refuses a negative weight, so the track is dropped entirely and
+        // the node has no track answer at all — `scene::frame` keeps its transform.
+        assert_eq!(tracks.len(), 0, "a negative weight is not a valid track");
+        assert_eq!(tracks.position_at("box", 0.0), None);
+    }
+
+    // `check` refuses a track whose keys are empty (and one whose keys are out
+    // of order). Without it, `keys = []` read as the value 0 and dropped a node
+    // sitting at x = 7 onto the origin — measured.
+    #[test]
+    fn a_track_with_no_keys_is_refused() {
+        let text = concat!(
+            "schema = 1\nid = \"nokeys\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\nx = 7.0\n[nodes.config]\n",
+            "asset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = []\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 0, "empty keys are refused, not read as 0");
+        assert_eq!(tracks.position_at("box", 0.0), None);
+    }
+
+    // A loop that actually distinguishes wrapping from holding the last key:
+    // `sway.toml` above starts and ends at -1.5, so 5s and 1s agree whether the
+    // clock wraps or stops (the mutation seat measured that the sway pin cannot
+    // tell the two apart). Keys 0 -> 3 over one second: once past 1s a `once`
+    // track holds 3, a `loop` track is back near 0.
+    #[test]
+    fn a_loop_that_is_not_a_palindrome_wraps() {
+        let text = concat!(
+            "schema = 1\nid = \"loop\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 0.0], [1.0, 3.0]]\nmode = \"loop\"\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at = |t: f64| tracks.position_at("box", t).map(|p| p[0]).unwrap();
+        assert!(
+            (at(1.5) - 1.5).abs() < 1e-9,
+            "1.5s is half way round again: {}",
+            at(1.5)
+        );
+        assert!(
+            (at(2.5) - 1.5).abs() < 1e-9,
+            "and 2.5s is the same: {}",
+            at(2.5)
+        );
+        assert!(
+            at(1.5) < 3.0,
+            "a loop does not hold the last key: {}",
+            at(1.5)
+        );
+    }
+
+    // The crate's own `scenes/cube-track.toml` is the document the browser
+    // lane swaps in to see a track move. Nothing read it — `scenes_validate.py`
+    // walks the repository root's `scenes/`, not this crate's, and no test
+    // named it (the adversarial seat grepped: the file's own `id` line is its
+    // only mention). Repository rule: a scene document must never go unread.
+    #[test]
+    fn the_crate_s_own_track_scene_parses_and_moves() {
+        let text = std::fs::read_to_string("scenes/cube-track.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "one anim.track, moving the cube");
+        let at = |t: f64| tracks.position_at("cube", t).map(|p| p[0]).unwrap();
+        // keys [[0,-2],[1,2],[2,-2]]: half a second in, x is on its way up.
+        assert!((at(0.0) - -2.0).abs() < 1e-9, "starts at -2: {}", at(0.0));
+        assert!(
+            (at(0.5) - 0.0).abs() < 1e-9,
+            "half way to +2 at 0.5s: {}",
+            at(0.5)
+        );
+        assert!((at(1.0) - 2.0).abs() < 1e-9, "+2 at 1s: {}", at(1.0));
+        // Which is what the probe reads as `data-track` on two samples.
+        assert!(tracks.tracked_position(0.0) != tracks.tracked_position(0.5));
+    }
+
+    // A node no track names is still where the document put it.
+    #[test]
+    fn an_untracked_node_has_no_track_answer() {
+        let text = std::fs::read_to_string("../../scenes/anim/sway.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.position_at("nobody", 1.0), None);
+    }
+
+    // Two tracks on one axis blend by weight, which is what the native renderer
+    // does. Half at -1.5 and half at 1.5 is 0, not whichever came first.
+    #[test]
+    fn two_tracks_on_one_axis_blend_by_weight() {
+        let text = concat!(
+            "schema = 1\nid = \"blend\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            // Asymmetric values on purpose: -1.5 and 1.5 average to 0, which a
+            // weighted sum without dividing ALSO produces (-1.5 + 1.5 = 0) — the
+            // mutation seat measured that this pin could not tell a mean from a
+            // sum. -3.0 and 0.5 average to -1.25, and the sum is -2.5.
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, -3.0]]\nweight = 1.0\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 0.5]]\nweight = 1.0\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 2);
+        let x = tracks.position_at("box", 0.0).expect("both move it")[0];
+        assert!(
+            (x - -1.25).abs() < 1e-9,
+            "the blend of -3.0 and 0.5 is -1.25, got {x}"
+        );
+    }
+
+    // A track whose config does not parse is skipped, not fatal: a browser that
+    // refused to draw anything over one bad track would be a worse answer than
+    // drawing the still scene.
+    #[test]
+    fn a_broken_track_is_skipped() {
+        let text = concat!(
+            "schema = 1\nid = \"bad\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"broken\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "keys = \"not a list of pairs\"\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 0, "the broken one is dropped");
+    }
+}

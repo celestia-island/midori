@@ -19,6 +19,7 @@ workspace = true
 
 [dependencies]
 midori-scene = { workspace = true }
+midori-anim-core = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 

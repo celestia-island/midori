@@ -66,6 +66,38 @@ def verdict_loop(before, after):
     return (EXIT_OK if after > before else EXIT_FAILED), f"frames: {before} -> {after}"
 
 
+def verdict_track(count, before, after):
+    """The track has to reach a curve, not just run a clock.
+
+    `verdict_clock` proves the clock advances; routing `position_at` back to
+    `None` — the bug this slice replaced — leaves the clock advancing and the
+    frames counting. This compares what a track actually read at two samples.
+
+    `count` is how many tracks the document carries. Without it an empty
+    reading is ambiguous: it is the right answer for a still scene and the
+    wrong one for a scene whose tracks answered nothing (the adversarial seat
+    measured that the first cut called the broken case green).
+    """
+    if count == 0:
+        return EXIT_OK, "track: none (the scene carries no anim.track)"
+    if not before or not after:
+        return EXIT_FAILED, f"track: {count} in the document but none read ({before} -> {after})"
+    if before != after:
+        return EXIT_OK, f"track: {before} -> {after}"
+    return EXIT_FAILED, f"track did not move: {before} -> {after}"
+
+def verdict_clock(before, after):
+    """The scene clock has to be a clock.
+
+    A number that never moves is a track read at 0 forever — the bug W3b
+    replaced. The frame counter advances either way, so it cannot stand in for
+    this. Split out like the other verdicts so it can be checked without a
+    browser.
+    """
+    if after > before:
+        return EXIT_OK, f"clock: {before:.3f} -> {after:.3f}"
+    return EXIT_FAILED, f"clock did not advance: {before} -> {after}"
+
 def selftest() -> int:
     """The verdict negative controls, without a browser."""
     green = {"canvas": True, "gl": True, "published": [148, 148, 148], "frames": 6}
@@ -112,12 +144,36 @@ def selftest() -> int:
         if want == EXIT_FAILED and last.get("error") and last["error"] not in line:
             print(f"selftest: {name}: dropped the error line", file=sys.stderr)
             return EXIT_ENV
-    for before, after, want in [(6, 21, EXIT_OK), (6, 6, EXIT_FAILED), (9, 8, EXIT_FAILED)]:
+    loops = [(6, 21, EXIT_OK), (6, 6, EXIT_FAILED), (9, 8, EXIT_FAILED)]
+    for before, after, want in loops:
         got, line = verdict_loop(before, after)
         if got != want:
             print(f"selftest: loop {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
             return EXIT_ENV
-    print(f"web_probe selftest: {len(cases) + 3} verdicts checked")
+    clocks = [(0.4, 1.4, EXIT_OK), (0.4, 0.4, EXIT_FAILED), (1.4, 0.4, EXIT_FAILED)]
+    for before, after, want in clocks:
+        got, line = verdict_clock(before, after)
+        if got != want:
+            print(f"selftest: clock {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
+            return EXIT_ENV
+    # Counted from the lists, not spelled out: emptying a case list while the
+    # number stayed put would report a check it did not make (the seam seat
+    # measured `+ 6` still printing 15 with the clock cases gone).
+    tracks = [
+        (0, [], [], EXIT_OK),  # a still scene: no track, nothing to read
+        (1, [0.0, 1.0, 0.0], [0.5, 1.0, 0.0], EXIT_OK),
+        (1, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], EXIT_FAILED),
+        # One track in the document and nothing read: the bug this replaces.
+        (1, [], [], EXIT_FAILED),
+        (1, [], [0.5, 1.0, 0.0], EXIT_FAILED),
+        (2, [], [], EXIT_FAILED),
+    ]
+    for count, before, after, want in tracks:
+        got, line = verdict_track(count, before, after)
+        if got != want:
+            print(f"selftest: track count={count} {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
+            return EXIT_ENV
+    print(f"web_probe selftest: {len(cases) + len(loops) + len(clocks) + len(tracks)} verdicts checked")
     return EXIT_OK
 
 
@@ -173,6 +229,17 @@ PROBE = r"""
     ready: document.documentElement.getAttribute('data-tairitsu-ready') || null,
     frames: Number(canvas.getAttribute('data-frames') || 0),
     published: (canvas.getAttribute('data-center') || '').split(',').map(Number),
+    // The clock the frame was built at. A scene with a track reads it into its
+    // curves; a still scene carries it too, so a number that never moves is
+    // either a still scene or a clock that is not wired.
+    clock: Number(canvas.getAttribute('data-clock') || 0),
+    // What the tracks read at that clock, if the scene has any.
+    // An empty attribute means the scene has no track; `''.split(',')` is [''],
+    // which `Number` turns into [0] — a track that never moves.
+    track: (canvas.getAttribute('data-track') || '').split(',').filter((s) => s !== '').map(Number),
+    // How many tracks the document carries: an empty `track` means 'no
+    // track' only when this is 0.
+    trackCount: Number(canvas.getAttribute('data-tracks') || 0),
     error: canvas.getAttribute('data-error'),
   };
 })()
@@ -186,6 +253,15 @@ def main() -> int:
     parser.add_argument("--shirabe-bin", default="shirabe")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=60.0)
+    # A scene with an `anim.track` slides its model, so the centre of the frame
+    # is background at some instants and not at others. The clock proof is what
+    # matters there; requiring a lit centre would make a moving scene look
+    # broken.
+    parser.add_argument(
+        "--allow-dark",
+        action="store_true",
+        help="a tracked scene may not have its model at the centre",
+    )
     args = parser.parse_args()
     if args.selftest:
         return selftest()
@@ -233,7 +309,12 @@ def main() -> int:
         print(json.dumps(last))
         code, line = verdict_probe(last)
         print(line, file=sys.stderr)
-        if code != EXIT_OK:
+        # A tracked scene may have moved its model off the centre: the clock
+        # proof below is what such a run is for, and a dark centre is not a
+        # failure there. Without `--allow-dark` a dark centre still fails.
+        if code != EXIT_OK and not (
+            args.allow_dark and last and len(last.get("published") or []) == 3
+        ):
             # Spelled out: the gate audit reads for a failure return inside
             # a branch, not a variable that happens to hold one.
             return EXIT_FAILED
@@ -243,6 +324,23 @@ def main() -> int:
         after_probe = call(base, "/evaluate", {"expression": PROBE}).get("data", {}).get("result") or {}
         after = int(after_probe.get("frames") or 0)
         code, line = verdict_loop(before, after)
+        print(line, file=sys.stderr)
+        if code != EXIT_OK:
+            return EXIT_FAILED
+        # And the scene clock has to be a clock: a number that never moves is a
+        # track read at 0 forever (the slice before this one). The frame
+        # counter advances either way — it is the clock the curves read.
+        clock_before = float(last.get("clock") or 0.0)
+        clock_after = float(after_probe.get("clock") or 0.0)
+        code, line = verdict_clock(clock_before, clock_after)
+        print(line, file=sys.stderr)
+        if code != EXIT_OK:
+            return EXIT_FAILED
+        track_before = last.get("track") or []
+        track_after = after_probe.get("track") or []
+        code, line = verdict_track(
+            int(last.get("trackCount") or 0), track_before, track_after
+        )
         print(line, file=sys.stderr)
         return EXIT_OK if code == EXIT_OK else EXIT_FAILED
     finally:
