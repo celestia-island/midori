@@ -21,7 +21,9 @@
 //! `anim.rotation` (the quaternion-slerp kind) through the same lookup, replacing
 //! the Euler orientation whole, and the morph weights by the glb's own target
 //! names; a track written with `clock = "frame"` reads the number of the frame
-//! being drawn instead of the seconds. `anim.fsm` / `state` is still unread.
+//! being drawn instead of the seconds, and a track with a `state` plays in the
+//! share the document's `anim.fsm` gives that state, so a switch between two
+//! states is a cross-fade. glTF animation clips are still unread.
 
 #![deny(unsafe_code)]
 
