@@ -19,8 +19,7 @@
 //! animation-frame timestamp, with the first callback as its origin) —
 //! translation, rotation and scale alike, and the morph weights by the glb's
 //! own target names. `anim.rotation` (the quaternion-slerp kind), `anim.fsm` /
-//! `state`, the `Frame` clock and a morph target's normal delta are still
-//! unread.
+//! `state` and the `Frame` clock are still unread.
 
 #![deny(unsafe_code)]
 
