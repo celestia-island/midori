@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use midori_anim_core::{
-    Axis, Interpolation, Mode, Property, TrackClock, TrackConfig, at_time_with,
+    Axis, Interpolation, Mode, Property, TrackClock, TrackConfig, VectorTrack, at_time_with,
 };
 use midori_scene::{SceneDocument, parse_config};
 
@@ -24,7 +24,13 @@ pub struct Track {
     pub interpolation: Interpolation,
     pub mode: Mode,
     pub clock: TrackClock,
+    /// Scalar keys (`[seconds, value]`) for an `anim.track`.
     pub keys: Vec<[f64; 2]>,
+    /// Three-axis keys (`[seconds, x, y, z]`) for an `anim.vector`. The three
+    /// axes are one weight: a vector track always moves all of them by the same
+    /// share, which is the whole point of the kind (two scalar tracks can move
+    /// three axes too — what they cannot do is make the axes take one share).
+    pub vector: Option<VectorTrack>,
     pub weight: f64,
 }
 
@@ -64,30 +70,64 @@ impl Tracks {
                     },
                 );
             }
-            if node.kind != "anim.track" {
-                continue;
+            if node.kind == "anim.track" {
+                let Ok(config) = parse_config::<TrackConfig>(node) else {
+                    continue;
+                };
+                // `check` is what the native renderer runs at mount: it refuses
+                // empty keys, keys out of order, non-finite values, an empty
+                // target, a target that is the track itself, and a weight that is
+                // negative or not a number. A browser that skipped it read a
+                // `keys = []` track as the value 0 and dropped the node onto the
+                // origin — measured.
+                if config.check(node).is_err() {
+                    continue;
+                }
+                tracks.push(Track {
+                    target: config.target,
+                    property: config.property,
+                    axis: config.axis,
+                    interpolation: config.interpolation,
+                    mode: config.mode,
+                    clock: config.clock,
+                    keys: config.keys,
+                    vector: None,
+                    weight: config.weight,
+                });
+            } else if node.kind == "anim.vector" {
+                let Ok(config) = parse_config::<midori_anim_core::VectorConfig>(node) else {
+                    continue;
+                };
+                if config.check(node).is_err() {
+                    continue;
+                }
+                // One track, three axes, ONE weight: `blend` answers the same
+                // share for every axis, which is what keeps a vector from
+                // becoming three scalars that can be weighted apart.
+                // The Track's own fields mirror the vector's so the blend can
+                // filter by target/property without reaching into the Option.
+                let vector = VectorTrack {
+                    target: config.target.clone(),
+                    property: config.property,
+                    clock: config.clock,
+                    interpolation: config.interpolation,
+                    keys: config.keys,
+                    mode: config.mode,
+                    weight: config.weight,
+                    state: config.state,
+                };
+                tracks.push(Track {
+                    target: config.target,
+                    property: config.property,
+                    axis: Axis::X,
+                    interpolation: config.interpolation,
+                    mode: config.mode,
+                    clock: config.clock,
+                    keys: Vec::new(),
+                    vector: Some(vector),
+                    weight: config.weight,
+                });
             }
-            let Ok(config) = parse_config::<TrackConfig>(node) else {
-                continue;
-            };
-            // `check` is what the native renderer runs at mount: it refuses empty
-            // keys, keys out of order, non-finite values, an empty target, a target
-            // that is the track itself, and a weight that is negative or not a
-            // number. A browser that skipped it read a `keys = []` track as the
-            // value 0 and dropped the node onto the origin — measured.
-            if config.check(node).is_err() {
-                continue;
-            }
-            tracks.push(Track {
-                target: config.target,
-                property: config.property,
-                axis: config.axis,
-                interpolation: config.interpolation,
-                mode: config.mode,
-                clock: config.clock,
-                keys: config.keys,
-                weight: config.weight,
-            });
         }
         Tracks { tracks, bases }
     }
@@ -155,17 +195,34 @@ impl Tracks {
         // the core refuses.
         let mut contributions = Vec::new();
         for track in &self.tracks {
-            if track.target != node || track.property != property || track.axis != axis {
+            if track.target != node || track.property != property {
+                continue;
+            }
+            // A scalar track answers one axis; a vector track answers all three
+            // from one key list and one weight. The `axis` test is what keeps a
+            // scalar out of the other two axes — a vector has no axis of its own.
+            let vector = track.vector.is_some();
+            if !vector && track.axis != axis {
                 continue;
             }
             if track.weight <= 0.0 {
-                // The native renderer skips a track that carries no weight, and a
-                // negative or NaN weight never gets that far: `check` refuses the
-                // document at mount.
+                // The native renderer skips a track that carries no weight (a
+                // zero weight passes `check`); a negative or NaN weight never gets
+                // that far because `check` refuses the document at mount.
                 continue;
             }
             let t = clock_of(track.clock, seconds);
-            let value = at_time_with(&track.keys, track.mode, track.interpolation, t);
+            let value = match &track.vector {
+                Some(vector) => {
+                    let xyz = vector.value_at(t);
+                    xyz[match axis {
+                        Axis::X => 0,
+                        Axis::Y => 1,
+                        Axis::Z => 2,
+                    }]
+                }
+                None => at_time_with(&track.keys, track.mode, track.interpolation, t),
+            };
             contributions.push((value, track.weight));
         }
         midori_anim_core::blend(&contributions)
@@ -369,6 +426,64 @@ mod tests {
         assert!((at(1.0) - 2.0).abs() < 1e-9, "+2 at 1s: {}", at(1.0));
         // Which is what the probe reads as `data-track` on two samples.
         assert!(tracks.tracked_position(0.0) != tracks.tracked_position(0.5));
+    }
+
+    // The repository's own hop scene: a cube moved along two axes at once by one
+    // `anim.vector`, whose three keys are not points on one line (the middle one
+    // is up in the air). Before this slice only `anim.track` was read, so a
+    // vector scene was the still first key.
+    #[test]
+    fn the_repository_s_hop_scene_moves_on_two_axes() {
+        let text = std::fs::read_to_string("../../scenes/anim/hop.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "hop carries one anim.vector");
+        // The glider's x and y both move: one weight, three axes, one key list.
+        let start = tracks
+            .position_at("glider", 0.0)
+            .expect("the vector moves it");
+        let middle = tracks.position_at("glider", 2.0).expect("and at 2s");
+        assert!(
+            (start[0] - middle[0]).abs() > 0.1 || (start[1] - middle[1]).abs() > 0.1,
+            "at 0s {start:?} and 2s {middle:?} must differ on some axis"
+        );
+    }
+
+    // A vector carries ONE weight for its three axes: another track on x cannot
+    // take a different share than the vector gives x, which is the whole point
+    // of the kind (`midori-anim-core`'s docs: two scalar tracks can move three
+    // axes too — what they cannot do is make the axes take one share).
+    #[test]
+    fn a_vector_moves_all_three_axes_by_one_weight() {
+        let text = concat!(
+            "schema = 1\nid = \"vec\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"v\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 1.0, 2.0, 3.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at = tracks
+            .position_at("box", 0.0)
+            .expect("the vector moves all three");
+        assert!((at[0] - 1.0).abs() < 1e-9, "x from the vector: {at:?}");
+        assert!((at[1] - 2.0).abs() < 1e-9, "y from the vector: {at:?}");
+        assert!((at[2] - 3.0).abs() < 1e-9, "z from the vector: {at:?}");
+    }
+
+    // `check` refuses a vector whose keys are empty, the same way it refuses a
+    // scalar track's: a vector with no keys read as 0 would drop the node to the
+    // origin (the scalar failure this file already pins).
+    #[test]
+    fn a_vector_with_no_keys_is_refused() {
+        let text = concat!(
+            "schema = 1\nid = \"novec\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\nx = 7.0\n[nodes.config]\n",
+            "asset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"v\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = []\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 0, "an empty vector is refused, not read as 0");
+        assert_eq!(tracks.position_at("box", 0.0), None);
     }
 
     // A node no track names is still where the document put it.
