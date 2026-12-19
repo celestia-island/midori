@@ -12,8 +12,9 @@
 //! perspective `camera`, and the position a `anim.track` / `anim.vector` puts a
 //! node at. Skinning, morph targets, textures, shadows, environments and the
 //! interface kinds are the next slices. The clock is 0 and no curve is read
-//! yet: `scene::frame` takes a `position_of` lookup, and `boot` answers `None`
-//! for every node. Wiring `midori-anim-core` into that lookup is the next slice.
+//! yet: `scene::frame` takes a `position_of` lookup, and `tracks::Tracks`
+//! answers it from the document's `anim.track` nodes at the clock `boot`
+//! carries. `anim.vector` tracks and the `Frame` clock are still unread.
 
 #![deny(unsafe_code)]
 
@@ -27,6 +28,7 @@ pub mod gltf;
 pub mod host;
 pub mod math;
 pub mod scene;
+pub mod tracks;
 
 pub use gltf::{GlbError, Mesh};
 pub use math::Mat4;

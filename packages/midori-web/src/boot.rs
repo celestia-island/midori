@@ -30,6 +30,13 @@ struct State {
     program: Program,
     cube: MeshOnGpu,
     document: midori_scene::SceneDocument,
+    /// The document's `anim.track` nodes, parsed once.
+    tracks: crate::tracks::Tracks,
+    /// The first animation-frame timestamp, pinned so the scene clock starts at
+    /// 0 rather than at the page's age. `None` until the first callback.
+    started: std::cell::Cell<Option<f64>>,
+    /// Scene seconds, set from the frame timestamp before each draw.
+    clock: std::cell::Cell<f64>,
     /// How many frames `draw_now` has drawn; published to the page.
     frames: std::cell::Cell<u32>,
 }
@@ -89,12 +96,16 @@ fn ready(gl: HostGl, text: &str) -> Result<(), String> {
     gl.platform()
         .webgl_depth_func(gl.context(), crate::gl::consts::LESS);
     draw_frame(&gl, &program, &frame, &[("cube.glb", &cube)]);
+    let tracks = crate::tracks::Tracks::of(&document);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             gl,
             program,
             cube,
             document,
+            tracks,
+            started: std::cell::Cell::new(None),
+            clock: std::cell::Cell::new(0.0),
             frames: std::cell::Cell::new(0),
         })
     });
@@ -120,7 +131,9 @@ fn publish(name: &str, value: &str) {
 fn draw_now() {
     STATE.with(|s| {
         if let Some(state) = s.borrow().as_ref() {
-            let frame = scene::frame(&state.document, 0.0, &|_| None);
+            let at = state.clock.get();
+            let tracks = &state.tracks;
+            let frame = scene::frame(&state.document, at, &|node| tracks.position_at(node, at));
             draw_frame(
                 &state.gl,
                 &state.program,
@@ -142,6 +155,13 @@ fn draw_now() {
                 "data-frames",
                 &state.frames.get().to_string(),
             );
+            // The clock the frame was built at, so the page can see a track
+            // being read rather than a still: on a scene with a track and a
+            // moving target, this and the pixel change together.
+            state
+                .gl
+                .platform()
+                .set_attribute(&canvas, "data-clock", &format!("{:.3}", at));
             // The pixel, read in the same task as the draw: the drawing buffer
             // is not preserved, so a read from another task (the probe's) sees
             // nothing. The component publishes the centre pixel it just drew.
@@ -158,17 +178,29 @@ fn draw_now() {
 // The browser clears a WebGL drawing buffer after it presents (the
 // canvas is created with `preserveDrawingBuffer: false`), so a frame
 // drawn once and never again reads back as nothing. Draw on every
-// animation frame: the scene clock is 0 for now, which makes every
-// frame the same frame and the loop cheap; the clock is the next slice.
+// animation frame, at the timestamp the browser hands the callback: that is
+// the scene clock a track reads (`DOMHighResTimeStamp`, milliseconds since the
+// page loaded). The first timestamp is the origin, so the clock starts at 0
+// rather than at the page's age.
 fn schedule_next() {
     use tairitsu_vdom::platform::timer::TimerOps;
     STATE.with(|s| {
         let gl = s.borrow().as_ref().and_then(|st| st.gl.clone_for_frame());
         if let Some(gl) = gl {
-            gl.platform().request_animation_frame(Box::new(move |_| {
-                draw_now();
-                schedule_next();
-            }));
+            gl.platform()
+                .request_animation_frame(Box::new(move |millis| {
+                    STATE.with(|s| {
+                        if let Some(state) = s.borrow().as_ref() {
+                            let origin = state.started.get().unwrap_or_else(|| {
+                                state.started.set(Some(millis));
+                                millis
+                            });
+                            state.clock.set((millis - origin) / 1000.0);
+                        }
+                    });
+                    draw_now();
+                    schedule_next();
+                }));
         }
     });
 }

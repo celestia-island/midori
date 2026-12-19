@@ -1,0 +1,49 @@
+# A cube the web component moves: the same lit cube, plus one `anim.track`
+# that slides it along x. The scene the browser probe reads when it wants to
+# see a clock reach a curve — the still `cube.toml` next door cannot show one.
+#
+# The packager copies this directory into the dist, so both scenes are there
+# and the page picks one by its URL (`?scene=` is a later slice; today the
+# component asks for `cube.toml` and the probe swaps the file on the server).
+schema = 1
+id = "cube-track"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "cube"
+kind = "model.gltf"
+[nodes.config]
+asset = "cube.glb"
+
+# A full loop in two seconds: from the left edge of the frame to the right and
+# back, so a probe that samples twice sees two different x's.
+[[nodes]]
+id = "slide"
+kind = "anim.track"
+[nodes.config]
+target = "cube"
+axis = "x"
+keys = [[0.0, -2.0], [1.0, 2.0], [2.0, -2.0]]
+mode = "loop"

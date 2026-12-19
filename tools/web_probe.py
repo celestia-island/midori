@@ -173,6 +173,10 @@ PROBE = r"""
     ready: document.documentElement.getAttribute('data-tairitsu-ready') || null,
     frames: Number(canvas.getAttribute('data-frames') || 0),
     published: (canvas.getAttribute('data-center') || '').split(',').map(Number),
+    // The clock the frame was built at. A scene with a track reads it into its
+    // curves; a still scene carries it too, so a number that never moves is
+    // either a still scene or a clock that is not wired.
+    clock: Number(canvas.getAttribute('data-clock') || 0),
     error: canvas.getAttribute('data-error'),
   };
 })()
@@ -186,6 +190,15 @@ def main() -> int:
     parser.add_argument("--shirabe-bin", default="shirabe")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=60.0)
+    # A scene with an `anim.track` slides its model, so the centre of the frame
+    # is background at some instants and not at others. The clock proof is what
+    # matters there; requiring a lit centre would make a moving scene look
+    # broken.
+    parser.add_argument(
+        "--allow-dark",
+        action="store_true",
+        help="a tracked scene may not have its model at the centre",
+    )
     args = parser.parse_args()
     if args.selftest:
         return selftest()
@@ -233,7 +246,12 @@ def main() -> int:
         print(json.dumps(last))
         code, line = verdict_probe(last)
         print(line, file=sys.stderr)
-        if code != EXIT_OK:
+        # A tracked scene may have moved its model off the centre: the clock
+        # proof below is what such a run is for, and a dark centre is not a
+        # failure there. Without `--allow-dark` a dark centre still fails.
+        if code != EXIT_OK and not (
+            args.allow_dark and last and len(last.get("published") or []) == 3
+        ):
             # Spelled out: the gate audit reads for a failure return inside
             # a branch, not a variable that happens to hold one.
             return EXIT_FAILED
@@ -244,7 +262,21 @@ def main() -> int:
         after = int(after_probe.get("frames") or 0)
         code, line = verdict_loop(before, after)
         print(line, file=sys.stderr)
-        return EXIT_OK if code == EXIT_OK else EXIT_FAILED
+        if code != EXIT_OK:
+            return EXIT_FAILED
+        # And the scene clock has to be a clock: a number that never moves is a
+        # track read at 0 forever (the slice before this one). The frame
+        # counter advances either way — it is the clock the curves read.
+        clock_before = float(last.get("clock") or 0.0)
+        clock_after = float(after_probe.get("clock") or 0.0)
+        if not clock_after > clock_before:
+            print(
+                f"clock did not advance: {clock_before} -> {clock_after}",
+                file=sys.stderr,
+            )
+            return EXIT_FAILED
+        print(f"clock: {clock_before:.3f} -> {clock_after:.3f}", file=sys.stderr)
+        return EXIT_OK
     finally:
         # Reap the whole process tree: shirabe spawns Chromium, and a terminate
         # of the parent alone has left orphans behind on this host before.
