@@ -12,11 +12,59 @@
 /// `get_pathname` is there today).
 pub const SCENE_URL: &str = "cube.toml";
 
-/// The glb the scene's model names, beside the page: fetched as BYTES through
+/// The glb the default scene names, beside the page: fetched as BYTES through
 /// `fetch_bytes` (a text fetch would decode every non-UTF-8 byte of the binary
 /// into U+FFFD, silently). The packager already ships the whole `scenes/`
 /// directory, so no manifest change is needed — pinned by the same test below.
+///
+/// A scene that names another glb (`scenes/cube-skin.toml` names `skin.glb`) is
+/// fetched by [`glb_url_of`]: this is the fallback for a scene with no
+/// `model.gltf` node at all, not the URL every scene gets.
 pub const GLB_URL: &str = "cube.glb";
+
+/// The glb a scene's `model.gltf` nodes name, relative to the scene — or the
+/// reason this component cannot draw the document as written.
+///
+/// One component uploads ONE mesh, under the name its draws are matched by, so:
+///
+/// - no `model.gltf` node: [`GLB_URL`] (nothing asks for another file);
+/// - a model naming no `asset`: an error, because the frame asks for the empty
+///   name while nothing was uploaded under it, and the model would vanish;
+/// - every model naming the SAME file: that file;
+/// - two models naming different files: an error, because only one of them
+///   could be fetched and the other would disappear with nothing said.
+///
+/// Native's model plugin draws what each node names. This component's
+/// single-mesh limit is why a document beyond it is refused on `data-error`
+/// instead of half drawn.
+pub fn glb_url_of(document: &midori_scene::SceneDocument) -> Result<String, String> {
+    let mut named: Vec<String> = Vec::new();
+    for node in document.walk() {
+        if node.kind != "model.gltf" {
+            continue;
+        }
+        let asset = node
+            .config
+            .get("asset")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if asset.is_empty() {
+            return Err(format!(
+                "model.gltf `{}` names no asset, so there is no file to fetch",
+                node.id
+            ));
+        }
+        if let Some(first) = named.first()
+            && first != asset
+        {
+            return Err(format!(
+                "two model.gltf nodes name different glb files ({first} and {asset}), and this component uploads one mesh"
+            ));
+        }
+        named.push(asset.to_owned());
+    }
+    Ok(named.first().cloned().unwrap_or_else(|| GLB_URL.to_owned()))
+}
 
 /// The crate manifest, which holds the `[package.metadata.tairitsu.assets]`
 /// table that ships the scene. Read from this crate's own manifest at compile
@@ -24,7 +72,7 @@ pub const GLB_URL: &str = "cube.glb";
 #[cfg(test)]
 const MANIFEST: &str = include_str!("../Cargo.toml");
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -89,6 +137,89 @@ mod tests {
         assert!(
             assets.contains(&GLB_URL),
             "the scene names {GLB_URL} as its model: {assets:?}"
+        );
+    }
+
+    // Which glb is fetched comes from the scene, and the default scene still
+    // answers GLB_URL. Without this the fetch was pinned to `cube.glb` while
+    // the frame looked its mesh up by the name the document wrote, so a scene
+    // naming any other file drew nothing and said nothing.
+    //
+    // MUT:glb-url-pinned — answering GLB_URL for every document reds the first
+    // assertion; MUT:glb-url-empty-on-no-model — answering an empty string reds
+    // the no-model one.
+    #[test]
+    fn the_glb_url_is_the_model_the_document_names() {
+        let doc = |text: &str| {
+            midori_scene::SceneDocument::from_text(text).expect("the probe document parses")
+        };
+        let skin = doc(concat!(
+            "schema = 1\nid = \"probe\"\n\n",
+            "[[nodes]]\nid = \"skin\"\nkind = \"model.gltf\"\n[nodes.config]\n",
+            "asset = \"skin.glb\"\n",
+        ));
+        assert_eq!(
+            glb_url_of(&skin).as_deref(),
+            Ok("skin.glb"),
+            "the document names the file"
+        );
+        assert_eq!(
+            glb_url_of(&doc(include_str!("../scenes/cube.toml"))).as_deref(),
+            Ok(GLB_URL),
+            "the component's own scene is still cube.glb"
+        );
+        // No model at all: the constant, because nothing asks for another file
+        // and the frame carries no draw that would need one.
+        let lamp = doc(concat!(
+            "schema = 1\nid = \"lamp\"\n\n",
+            "[[nodes]]\nid = \"sun\"\nkind = \"light.directional\"\n",
+        ));
+        assert_eq!(glb_url_of(&lamp).as_deref(), Ok(GLB_URL));
+    }
+
+    // The two documents this component cannot draw are refused by name rather
+    // than fetched partly: a model naming no file would be drawn under the
+    // empty name (nothing is uploaded under it, so it vanishes), and two models
+    // naming different files would lose the second one to the silent mesh
+    // lookup. Native draws both; this component's single mesh is the limit, so
+    // it says so on `data-error`.
+    //
+    // MUT:glb-url-blank-accepted — answering GLB_URL for an empty `asset` reds
+    // the first assertion, which is exactly the `""` draw name that vanished;
+    // MUT:glb-url-second-model-wins / glb-url-first-model-only — choosing one of
+    // two different files instead of refusing reds the last one.
+    #[test]
+    fn a_document_this_component_cannot_draw_is_refused_by_name() {
+        let doc = |text: &str| {
+            midori_scene::SceneDocument::from_text(text).expect("the probe document parses")
+        };
+        let blank = doc(concat!(
+            "schema = 1\nid = \"blank\"\n\n",
+            "[[nodes]]\nid = \"m\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"\"\n",
+        ));
+        let problem = glb_url_of(&blank).unwrap_err();
+        assert!(
+            problem.contains("m") && problem.contains("names no asset"),
+            "the refusal names the node: {problem}"
+        );
+        // Two models on the SAME file are fine: the one uploaded mesh is the
+        // one both draws look up.
+        let same = doc(concat!(
+            "schema = 1\nid = \"same\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n",
+        ));
+        assert_eq!(glb_url_of(&same).as_deref(), Ok("cube.glb"));
+        // Two different files: refused, with both names in the message.
+        let two = doc(concat!(
+            "schema = 1\nid = \"two\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"a.glb\"\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"b.glb\"\n",
+        ));
+        let problem = glb_url_of(&two).unwrap_err();
+        assert!(
+            problem.contains("a.glb") && problem.contains("b.glb"),
+            "the refusal names both files: {problem}"
         );
     }
 

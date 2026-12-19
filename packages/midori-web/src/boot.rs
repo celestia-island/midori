@@ -3,12 +3,14 @@
 //! this fetches the scene, uploads its mesh, and draws every frame the browser
 //! asks for.
 //!
-//! The scene (`cube.toml`) and the glb (`cube.glb`) are both FETCHED from beside
+//! The scene (`cube.toml`) and the glb it names are both FETCHED from beside
 //! the page: the TOML through `tairitsu_web::fetch_text`, the binary through
 //! `tairitsu_web::fetch_bytes` (the WIT `fetch-promise-bytes` /
 //! `on-promise-resolved-bytes` pair — a text path would decode every non-UTF-8
-//! byte of the glb into U+FFFD, silently). The URLs and the manifest line that
-//! ships the files are in `asset.rs`, where the host can test them.
+//! byte of the glb into U+FFFD, silently). The scene is parsed first because it
+//! is what says which glb to fetch (`asset::glb_url_of`), and the manifest line
+//! that ships the whole `scenes/` directory is in `Cargo.toml` — both are
+//! pinned by tests in `asset.rs`, where the host can read them.
 
 #![deny(unsafe_code)]
 
@@ -33,9 +35,16 @@ struct State {
     tracks: crate::tracks::Tracks,
     /// The document's `anim.morph` nodes, parsed once.
     morphs: crate::morph::Morphs,
+    /// The glb's skin, when it carries one: every frame recomputes the joint
+    /// palette from the file's node tree x inverse bind matrices at the clock.
+    skinning: crate::skin::Skinning,
     /// The fetched mesh's morph targets: the names the weights are resolved
     /// against. (The cube has none today; the list is empty.)
     targets: Vec<crate::gltf::MorphTarget>,
+    /// The name the uploaded mesh answers to — the `asset` the document's
+    /// `model.gltf` node names. `scene::frame` looks a draw's mesh up by it, so
+    /// the name fetched and the name drawn are one string.
+    asset: String,
     /// The first animation-frame timestamp, pinned so the scene clock starts at
     /// 0 rather than at the page's age. `None` until the first callback.
     started: std::cell::Cell<Option<f64>>,
@@ -77,9 +86,29 @@ fn run() -> Result<(), String> {
                     return;
                 }
             };
-            let glb_url = crate::asset::GLB_URL;
+            // The document decides which glb to fetch: one component draws one
+            // mesh, and the name it is uploaded under is the name the frame's
+            // draws are matched by (`asset::glb_url_of` is both lookups). A
+            // document it cannot serve that way (a model naming no file, or two
+            // models naming different files) is refused here, by name, instead
+            // of fetched partly and drawn partly.
+            let document = match midori_scene::SceneDocument::from_text(&text) {
+                Ok(document) => document,
+                Err(error) => {
+                    publish("error", &format!("scene: {error}"));
+                    return;
+                }
+            };
+            let glb_url = match crate::asset::glb_url_of(&document) {
+                Ok(url) => url,
+                Err(error) => {
+                    publish("error", &error);
+                    return;
+                }
+            };
+            let fetch_url = glb_url.clone();
             tairitsu_web::fetch_bytes(
-                glb_url,
+                &fetch_url,
                 Box::new(move |answer| {
                     let bytes = match answer {
                         Ok(bytes) => bytes,
@@ -88,7 +117,7 @@ fn run() -> Result<(), String> {
                             return;
                         }
                     };
-                    let outcome = ready(gl, &text, &bytes);
+                    let outcome = ready(gl, &document, &bytes);
                     if let Err(error) = outcome {
                         publish("error", &error);
                     }
@@ -99,25 +128,31 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// The scene has arrived: parse it, size the canvas and the viewport, upload,
+/// The scene has arrived: upload its mesh, size the canvas and the viewport,
 /// draw, loop.
-fn ready(gl: HostGl, text: &str, glb: &[u8]) -> Result<(), String> {
-    let document =
-        midori_scene::SceneDocument::from_text(text).map_err(|e| format!("scene: {e}"))?;
+fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Result<(), String> {
+    let asset = crate::asset::glb_url_of(document)?;
     let program = Program::link(&gl)?;
-    let mesh = gltf::read_mesh(glb).map_err(|e| format!("{}: {e}", crate::asset::GLB_URL))?;
-    let cube = MeshOnGpu::upload(&gl, &mesh);
-    let tracks = crate::tracks::Tracks::of(&document);
-    let morphs = crate::morph::Morphs::of(&document);
+    let model = gltf::read_glb(glb).map_err(|e| format!("{asset}: {e}"))?;
+    let cube = MeshOnGpu::upload(&gl, &model.mesh);
+    let skinning = crate::skin::Skinning::of(model.skin);
+    let targets = model.mesh.morph_targets;
+    let tracks = crate::tracks::Tracks::of(document);
+    let morphs = crate::morph::Morphs::of(document);
     // Size the canvas AND the viewport to the scene's window, then draw the
     // first frame now; the frames after it come from `request_animation_frame`.
     // The canvas was mounted at a default size before the scene arrived, and a
     // viewport larger than the drawing buffer clips the frame to its corner.
     // The first frame is scene time 0: no track has moved anything yet, and
     // every morph weight is whatever its track holds at 0.
-    let frame = scene::frame(&document, 0.0, &|_| crate::tracks::Pose::STILL, &|node| {
-        morphs.weights_at(node, 0.0, &mesh.morph_targets)
-    });
+    let rest = skinning.palette(&|_| crate::tracks::Pose::STILL);
+    let frame = scene::frame(
+        document,
+        0.0,
+        &|_| crate::tracks::Pose::STILL,
+        &|node| morphs.weights_at(node, 0.0, &targets),
+        &|_| rest.clone(),
+    );
     gl.resize(frame.width, frame.height);
     gl.platform()
         .webgl_viewport(gl.context(), 0, 0, frame.width as i32, frame.height as i32);
@@ -125,16 +160,18 @@ fn ready(gl: HostGl, text: &str, glb: &[u8]) -> Result<(), String> {
         .webgl_enable(gl.context(), crate::gl::consts::DEPTH_TEST);
     gl.platform()
         .webgl_depth_func(gl.context(), crate::gl::consts::LESS);
-    draw_frame(&gl, &program, &frame, &[("cube.glb", &cube)]);
+    draw_frame(&gl, &program, &frame, &[(asset.as_str(), &cube)]);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             gl,
             program,
             cube,
-            document,
+            document: document.clone(),
             tracks,
             morphs,
-            targets: mesh.morph_targets,
+            skinning,
+            targets,
+            asset,
             started: std::cell::Cell::new(None),
             clock: std::cell::Cell::new(0.0),
             // The frame drawn just above was frame 0.
@@ -177,17 +214,23 @@ fn draw_now() {
                 seconds: at,
                 frame: f64::from(state.frames.get()),
             };
+            // The skin palette at this frame: each joint's world transform x
+            // its inverse bind matrix, recomputed from the glb's node tree with
+            // the joint's pose from the document's tracks (by the joint's glTF
+            // node name; `skin` says why no shipped document can name one yet).
+            let skinning = &state.skinning;
             let frame = scene::frame(
                 &state.document,
                 at,
                 &|node| tracks.pose_at(node, clock),
                 &|node| morphs.weights_at(node, clock, targets),
+                &|_| skinning.palette(&|joint| tracks.pose_at_joint(joint, clock)),
             );
             draw_frame(
                 &state.gl,
                 &state.program,
                 &frame,
-                &[("cube.glb", &state.cube)],
+                &[(state.asset.as_str(), &state.cube)],
             );
             // Count frames where the page can read them. The drawing buffer is
             // not preserved, so a pixel read after the fact proves nothing about
@@ -223,6 +266,15 @@ fn draw_now() {
                 &canvas,
                 "data-tracks",
                 &state.tracks.translation_tracks().to_string(),
+            );
+            // How many joints the loaded glb's skin has: 0 for a file with no
+            // skin, 2 for the `scenes/cube-skin.toml` fixture. The palette itself
+            // is proved by the picture; this is the number a probe reads to tell
+            // that the skinned file arrived at all.
+            state.gl.platform().set_attribute(
+                &canvas,
+                "data-joints",
+                &state.skinning.len().to_string(),
             );
             // The frame the tracks read, beside the clock: a `clock = "frame"`
             // track answers this number, and a probe that compares the two can

@@ -168,6 +168,11 @@ pub struct Tracks {
     /// The document's `anim.fsm`, if it carries one: the states and the fades
     /// between them that a track's `state` is weighed against.
     machine: Option<Machine>,
+    /// The ids of the document's own nodes. A `model.gltf`'s joints are not
+    /// document nodes, and native's anim plugin can only address document
+    /// nodes: a pose whose name a document node claims belongs to that node,
+    /// not to a joint that happens to share its name (`pose_at_joint`).
+    document_nodes: std::collections::BTreeSet<String>,
 }
 
 impl Tracks {
@@ -181,7 +186,9 @@ impl Tracks {
         let mut tracks = Vec::new();
         let mut bases = std::collections::BTreeMap::new();
         let mut machine = None;
+        let mut document_nodes = std::collections::BTreeSet::new();
         for node in doc.walk() {
+            document_nodes.insert(node.id.clone());
             if let Some(transform) = node.transform.as_ref() {
                 bases.insert(
                     node.id.clone(),
@@ -330,6 +337,7 @@ impl Tracks {
             tracks,
             bases,
             machine,
+            document_nodes,
         }
     }
 
@@ -372,6 +380,27 @@ impl Tracks {
             scale: self.blend_axes(node, Property::Scale, base.scale, at, &states),
             orientation: self.orientation_with(node, at, &states),
         }
+    }
+
+    /// The pose a JOINT of the fetched glb takes at `at`: the same lookup as
+    /// [`Tracks::pose_at`], except that a name a document node claims answers
+    /// the still pose.
+    ///
+    /// Native's anim plugin can only address document nodes, so a track whose
+    /// target is a document node id moves that node and nothing else. A joint
+    /// is not a document node; letting such a track move a same-named joint as
+    /// well would make one document mean different things in the two
+    /// renderers. A joint whose name no document node claims does follow a
+    /// track — a capability this renderer has and native does not yet, pinned
+    /// here rather than left to chance.
+    ///
+    /// MUT:joint-shares-the-document-namespace — dropping the `contains` guard
+    /// reds `a_track_naming_a_document_node_leaves_a_joint_of_that_name_alone`.
+    pub fn pose_at_joint(&self, joint: &str, at: impl Into<Clock>) -> Pose {
+        if self.document_nodes.contains(joint) {
+            return Pose::STILL;
+        }
+        self.pose_at(joint, at)
     }
 
     /// The machine's weight for every state at `seconds` — one state at full
@@ -1015,6 +1044,52 @@ mod tests {
     // and only the frame. Read here because a scene must never go unread.
     // MUT:frame-read-as-seconds — the `late` assertions redden; so does a
     // `tracked_position` that ignores its clock.
+
+    // A tilt is a document node; a glb's joint is not. One name, one owner: a
+    // track whose target is a document node id moves that node, and a joint
+    // that happens to share the name keeps the still pose — otherwise one
+    // document would mean two things in the two renderers (native's anim
+    // plugin can only address mounted nodes). A joint whose name no document
+    // node claims does follow a track: a capability this renderer has today
+    // and native does not, pinned rather than left to chance.
+    //
+    // MUT:joint-shares-the-document-namespace — dropping the `document_nodes`
+    // guard reds the first assertion (the joint would take the node's pose).
+    #[test]
+    fn a_track_naming_a_document_node_leaves_a_joint_of_that_name_alone() {
+        let text = concat!(
+            "schema = 1\nid = \"joints\"\n\n",
+            "[[nodes]]\nid = \"arm-a\"\nkind = \"mesh.cube\"\n[nodes.transform]\n",
+            "x = 0.0\ny = 0.0\nz = 0.0\n\n",
+            "[[nodes]]\nid = \"turn\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"arm-a\"\nproperty = \"position\"\naxis = \"x\"\nkeys = [[0.0, 0.0], [1.0, 4.0]]\n",
+        );
+        let doc = SceneDocument::from_text(text).expect("the probe document parses");
+        let tracks = Tracks::of(&doc);
+        assert_eq!(
+            tracks.pose_at("arm-a", 1.0).position,
+            Some([4.0, 0.0, 0.0]),
+            "the document node takes its track"
+        );
+        assert!(
+            tracks.pose_at_joint("arm-a", 1.0).position.is_none(),
+            "a joint of the same name gets the still pose, not the node's track"
+        );
+        // A name no document node claims still answers, which is how a glb
+        // joint can be animated at all.
+        let text = concat!(
+            "schema = 1\nid = \"joints\"\n\n",
+            "[[nodes]]\nid = \"turn\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"arm-b\"\nproperty = \"position\"\naxis = \"x\"\nkeys = [[0.0, 0.0], [1.0, 4.0]]\n",
+        );
+        let doc = SceneDocument::from_text(text).expect("the probe document parses");
+        let tracks = Tracks::of(&doc);
+        assert_eq!(
+            tracks.pose_at_joint("arm-b", 1.0).position,
+            Some([4.0, 0.0, 0.0])
+        );
+    }
+
     #[test]
     fn the_crate_s_own_frame_scene_counts_frames() {
         let text = std::fs::read_to_string("scenes/cube-frame.toml").unwrap();

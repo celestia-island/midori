@@ -54,6 +54,7 @@ FIXTURES = {
     "dielectric": "scenes/light/matte.glb",
     "morph": "scenes/anim/morph.glb",
     "animation": "scenes/anim/animated.glb",
+    "skin": "packages/midori-web/scenes/skin.glb",
 }
 
 
@@ -70,6 +71,8 @@ def bytes_of(fixture: str) -> bytes:
         return build_morph()
     if fixture == "animation":
         return build_animation()
+    if fixture == "skin":
+        return build_skin()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 # The sphere, as a scene about a material wants it: fine enough that a
@@ -391,6 +394,125 @@ def build_animation() -> bytes:
     return bytes(out)
 
 
+def build_skin() -> bytes:
+    """The glTF binary with ONE skin: two joints, a quad, four weights a vertex.
+
+    The quad is two triangles in the XY plane (wound so +Z is its front, which is
+    the side a scene's camera looks from) and the two joints are a two-link arm:
+    `arm-a` at (0, 1, 0) and its child `arm-b` at (1, 0, 0) under it, so the
+    joints are NOT at the origin and the inverse bind matrices are NOT the
+    identity. That is the point of the fixture: a reader that used the inverse
+    bind alone, or the node's world alone, or the wrong joint order, would move
+    the vertices of a bind pose that is supposed to be still — with identity
+    matrices a wrong answer and a right one are the same picture.
+
+    The weights are the second half: the bottom-left corner belongs to joint 0
+    alone, the two right-hand corners belong to joint 1 alone, and the
+    top-LEFT one (the second vertex) is half and half, so a shader that keeps
+    one slot and drops the other draws a quad pinned to one arm where a
+    correct one bends it. `JOINTS_0` is written as four `u8`
+    (what Blender and the corpus's Soldier write) and `WEIGHTS_0` as four `f32`.
+    """
+    # Two triangles over four corners, counter-clockwise seen from +Z.
+    positions = [(-1.0, -1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0)]
+    normals = [(0.0, 0.0, 1.0)] * 4
+    # Joint slots per vertex (four bytes a vertex) and their weights.
+    joints = [(0, 0, 0, 0), (0, 1, 0, 0), (1, 0, 0, 0), (1, 0, 0, 0)]
+    weights = [
+        (1.0, 0.0, 0.0, 0.0),
+        (0.5, 0.5, 0.0, 0.0),
+        (1.0, 0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0, 0.0),
+    ]
+    indices = (0, 2, 1, 1, 2, 3)
+    # Column-major inverse bind matrices: the inverse of each joint's world
+    # transform at the bind pose (arm-a at (0,1,0), arm-b at (1,1,0)).
+    inverse_bind = [
+        (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0),
+        (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0),
+    ]
+    chunks = [
+        ("positions", b"".join(struct.pack("<3f", *v) for v in positions)),
+        ("normals", b"".join(struct.pack("<3f", *v) for v in normals)),
+        ("joints", b"".join(bytes(v) for v in joints)),
+        ("weights", b"".join(struct.pack("<4f", *v) for v in weights)),
+        ("indices", b"".join(struct.pack("<H", i) for i in indices)),
+        ("inverse_bind", b"".join(struct.pack("<16f", *v) for v in inverse_bind)),
+    ]
+    binary = b''
+    views: dict[str, dict[str, int]] = {}
+    for name, payload in chunks:
+        # Every view starts on a four-byte boundary: an IBM is a matrix of
+        # floats, and the specification requires the accessor's alignment.
+        binary += b"\0" * ((4 - len(binary) % 4) % 4)
+        views[name] = {"offset": len(binary), "length": len(payload)}
+        binary += payload
+    binary += b"\0" * ((4 - len(binary) % 4) % 4)
+
+    def accessor(name: str, component: int, count: int, kind: str) -> dict:
+        return {
+            "bufferView": list(views).index(name),
+            "componentType": component,
+            "count": count,
+            "type": kind,
+        }
+
+    gltf = {
+        "asset": {"version": "2.0", "generator": "midori tools/make_glb.py"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        # 0 is the rig root, 1 and 2 are the joints (1 parents 2), and 3 is the
+        # node that draws the mesh and names the skin.
+        "nodes": [
+            {"name": "rig", "children": [1, 3]},
+            {"name": "arm-a", "translation": [0.0, 1.0, 0.0], "children": [2]},
+            {"name": "arm-b", "translation": [1.0, 0.0, 0.0]},
+            {"name": "body", "mesh": 0, "skin": 0},
+        ],
+        "meshes": [
+            {
+                "name": "skin",
+                "primitives": [
+                    {
+                        "attributes": {
+                            "POSITION": 0,
+                            "NORMAL": 1,
+                            "JOINTS_0": 2,
+                            "WEIGHTS_0": 3,
+                        },
+                        "indices": 4,
+                    }
+                ],
+            }
+        ],
+        "skins": [{"name": "arm", "joints": [1, 2], "inverseBindMatrices": 5}],
+        "accessors": [
+            accessor("positions", 5126, len(positions), "VEC3"),
+            accessor("normals", 5126, len(normals), "VEC3"),
+            accessor("joints", 5121, len(joints), "VEC4"),
+            accessor("weights", 5126, len(weights), "VEC4"),
+            accessor("indices", 5123, len(indices), "SCALAR"),
+            accessor("inverse_bind", 5126, len(inverse_bind), "MAT4"),
+        ],
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": views[name]["offset"],
+                "byteLength": views[name]["length"],
+            }
+            for name in views
+        ],
+        "buffers": [{"byteLength": len(binary)}],
+    }
+    document = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    document += b" " * ((4 - len(document) % 4) % 4)
+    total = 12 + 8 + len(document) + 8 + len(binary)
+    out = bytearray()
+    out += b"glTF" + struct.pack("<II", 2, total)
+    out += struct.pack("<I", len(document)) + b"JSON" + document
+    out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
+    return bytes(out)
+
 def build_morph() -> bytes:
     """The glTF binary with two morph targets, named `tall` and `wide`.
 
@@ -685,12 +807,50 @@ def selftest() -> int:
             targets == [34962, 34962, 34963, None, None, None, None],
             "only the vertex and index buffers carry a target",
         )
+        # The skin fixture: two joints in a parent chain, a quad, four
+        # influences a vertex, and inverse bind matrices that are NOT the
+        # identity — a bind pose comes back still only when the joint's world
+        # cancels them.
+        expect(
+            committed("skin") == ROOT / "packages/midori-web/scenes/skin.glb",
+            "the skin is the web component's scenes/skin.glb",
+        )
+        skin = bytes_of("skin")
+        skin_json_len = struct.unpack("<I", skin[12:16])[0]
+        skin_doc = json.loads(skin[20 : 20 + skin_json_len])
+        expect(skin_doc["skins"][0]["joints"] == [1, 2], "two joints, the second under the first")
+        expect(skin_doc["nodes"][1]["children"] == [2], "arm-a parents arm-b")
+        expect(skin_doc["nodes"][3]["skin"] == 0, "the drawing node names the skin")
+        attrs = skin_doc["meshes"][0]["primitives"][0]["attributes"]
+        expect(skin_doc["accessors"][attrs["JOINTS_0"]]["componentType"] == 5121, "JOINTS_0 is u8")
+        expect(skin_doc["accessors"][attrs["WEIGHTS_0"]]["componentType"] == 5126, "WEIGHTS_0 is f32")
+        ibm_accessor = skin_doc["accessors"][skin_doc["skins"][0]["inverseBindMatrices"]]
+        expect(ibm_accessor["type"] == "MAT4" and ibm_accessor["count"] == 2, "one inverse bind matrix a joint")
+        skin_binary = 20 + skin_json_len + 8
+        ibm_view = skin_doc["bufferViews"][ibm_accessor["bufferView"]]
+        ibm_at = skin_binary + ibm_view["byteOffset"]
+        ibm_floats = struct.unpack("<32f", skin[ibm_at : ibm_at + 128])
+        expect(
+            ibm_floats[12] == 0.0 and ibm_floats[13] == -1.0,
+            "arm-a's inverse bind is its (0,1,0) translation inverted",
+        )
+        expect(
+            ibm_floats[28] == -1.0 and ibm_floats[29] == -1.0,
+            "arm-b's is (1,1,0) inverted",
+        )
+        weight_view = skin_doc["bufferViews"][skin_doc["accessors"][attrs["WEIGHTS_0"]]["bufferView"]]
+        weight_at = skin_binary + weight_view["byteOffset"]
+        expect(
+            struct.unpack("<4f", skin[weight_at + 16 : weight_at + 32]) == (0.5, 0.5, 0.0, 0.0),
+            "the second vertex is half on each joint",
+        )
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
     expect(main(["dielectric", "--check"]) == EXIT_OK, "the committed matte.glb matches")
     expect(main(["morph", "--check"]) == EXIT_OK, "the committed morph.glb matches")
     expect(main(["animation", "--check"]) == EXIT_OK, "the committed animated.glb matches")
+    expect(main(["skin", "--check"]) == EXIT_OK, "the committed skin.glb matches")
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK
 
