@@ -12,6 +12,7 @@ Background #0b1020 is about (1, 1, 4) on the canvas; a lit cube is well above
 that, and a loop that runs puts the counter up while the probe watches.
 
 Usage: python3 tools/web_probe.py --dist <dist dir> [--port 0]
+       python3 tools/web_probe.py --selftest
 Exit codes: 0 the cube is on the canvas and the loop runs, 1 not, 2 could not run.
 """
 from __future__ import annotations
@@ -35,6 +36,7 @@ EXIT_OK, EXIT_FAILED, EXIT_ENV = 0, 1, 2
 # the canvas, so the sum is 6; a cube centre is far above it either way.
 LIT_SUM = 60
 
+
 def verdict_probe(last):
     """The page answer as (exit code, one line for stderr).
 
@@ -49,6 +51,8 @@ def verdict_probe(last):
         lines.append("the component reported: " + str(last["error"]))
     published = last.get("published") or []
     if len(published) != 3:
+        # Keep whatever the error line said: a scene that failed to load is the
+        # usual reason a pixel went missing, and dropping it hides the cause.
         lines.append("the component published no centre pixel")
         return EXIT_FAILED, chr(10).join(lines)
     lit = sum(published) > LIT_SUM
@@ -56,9 +60,11 @@ def verdict_probe(last):
     lines.append(f"published centre {published}: {verdict}")
     return (EXIT_OK if lit else EXIT_FAILED), chr(10).join(lines)
 
+
 def verdict_loop(before, after):
     """The frame counter has to advance while the probe watches."""
     return (EXIT_OK if after > before else EXIT_FAILED), f"frames: {before} -> {after}"
+
 
 def selftest() -> int:
     """The verdict negative controls, without a browser."""
@@ -72,6 +78,9 @@ def selftest() -> int:
         ("no published pixel", dict(green, published=[]), EXIT_FAILED),
         ("a short pixel", dict(green, published=[148, 148]), EXIT_FAILED),
         ("an error is reported but the cube is lit", dict(green, error="stale"), EXIT_OK),
+        # A missing pixel with an error attached: the reason has to survive
+        # the branch, which is what the seam seat caught it dropping.
+        ("no pixel but an error to explain it", dict(green, published=[], error="fetch failed"), EXIT_FAILED),
     ]
     for name, last, want in cases:
         got, line = verdict_probe(last)
@@ -80,6 +89,11 @@ def selftest() -> int:
             return EXIT_ENV
         if want == EXIT_FAILED and not line.strip():
             print(f"selftest: {name}: failed without a reason", file=sys.stderr)
+            return EXIT_ENV
+        # A failure that carries a built error line must keep it: the short-pixel
+        # branch used to drop it (seam report, PR #18).
+        if want == EXIT_FAILED and last.get("error") and last["error"] not in line:
+            print(f"selftest: {name}: dropped the error line", file=sys.stderr)
             return EXIT_ENV
     for before, after, want in [(6, 21, EXIT_OK), (6, 6, EXIT_FAILED), (9, 8, EXIT_FAILED)]:
         got, line = verdict_loop(before, after)
