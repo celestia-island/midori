@@ -22,12 +22,14 @@
 /// How many morph targets one mesh may carry, which is also how many attribute
 /// slots the shader gives them (`a_morph0..3` at locations 2..=5).
 ///
-/// Four is the budget: every WebGL context guarantees eight vertex attribute
-/// slots, and position and normal already hold two. Four morph deltas leave
-/// two — which is what a later slice's `TEXCOORD_0` and skin (joints and
-/// weights) will have to fit into, or trade against. A fifth target would
-/// need a second program or a texture-buffer scheme, and no scene in this
-/// repository asks for either; a file with more is refused by name rather
+/// Four is a budget chosen here, not a limit of the API: a WebGL 2 context
+/// guarantees sixteen vertex attribute slots (WebGL 1 guarantees eight, and
+/// this program is `#version 300 es` on a `Webgl2` context). Position and
+/// normal hold two, these four hold six, and the eight left over are what a
+/// later slice's `TEXCOORD_0`, tangent, colour and skin (joints and weights)
+/// will draw on. Raising the budget means a fifth `a_morph` attribute, its
+/// uniform and a fifth term in the vertex shader; no scene in this repository
+/// asks for one, and a file with more than four is refused by name rather
 /// than drawn with its last targets silently ignored.
 pub const MAX_MORPH: usize = 4;
 
@@ -452,23 +454,29 @@ fn read_targets(
 }
 
 /// The targets' names: `mesh.extras.targetNames`, or the primitive's own
-/// `extras.targetNames` when the mesh carries none (some exporters write it
-/// there). A slot the file does not name has no entry, so a document drives it
-/// by `index`.
+/// `extras.targetNames` when the mesh carries none (a fallback beyond the
+/// specification, which names it on the mesh; kept because the lookup is
+/// otherwise identical). A slot the file does not name has no entry, so a
+/// document drives it by `index`.
+///
+/// A list holding anything that is not a string is discarded WHOLE rather
+/// than compacted: dropping a `null` entry would slide every later name down a
+/// slot and silently point a document at the wrong vertices (three.js discards
+/// such a list too, with a warning). An unusable list leaves every slot
+/// unnamed, which is the honest reading: addresses by `#index` still work.
 fn target_names(json: &Json, prim: &Json) -> Vec<String> {
     fn strings(of: &Json) -> Option<Vec<String>> {
-        match of.get("extras")?.get("targetNames")? {
-            Json::Array(items) => Some(
-                items
-                    .iter()
-                    .filter_map(|item| match item {
-                        Json::String(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            _ => None,
+        let Json::Array(items) = of.get("extras")?.get("targetNames")? else {
+            return None;
+        };
+        let mut names = Vec::with_capacity(items.len());
+        for item in items {
+            let Json::String(name) = item else {
+                return None;
+            };
+            names.push(name.clone());
         }
+        Some(names)
     }
     json.get("meshes")
         .and_then(|m| m.at(0))
@@ -570,6 +578,9 @@ mod tests {
         targets: usize,
         /// Where the names ride: the mesh's `extras` or the primitive's.
         names: Option<(&'static str, Vec<&'static str>)>,
+        /// A name list written verbatim, for the shapes `names` cannot spell
+        /// (a non-string entry, say). Wins over `names` when set.
+        raw_names: Option<(&'static str, &'static str)>,
         /// Whether each target also carries a NORMAL delta.
         normals: bool,
         /// A slot whose POSITION delta has three vertices, not eight.
@@ -643,8 +654,12 @@ mod tests {
         while !bin.len().is_multiple_of(4) {
             bin.push(0);
         }
-        let names = match &spec.names {
-            Some((_, names)) => format!(
+        // A list written verbatim wins over the spelled-out one: it is how a
+        // shape `names` cannot express (a non-string entry) reaches the reader.
+        let written = spec.raw_names.map(|(_, raw)| raw.to_string());
+        let names = match (&spec.names, &written) {
+            (_, Some(raw)) => format!(r#""extras":{{"targetNames":{raw}}},"#),
+            (Some((_, names)), None) => format!(
                 r#""extras":{{"targetNames":[{}]}},"#,
                 names
                     .iter()
@@ -652,14 +667,18 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(",")
             ),
-            None => String::new(),
+            (None, None) => String::new(),
         };
-        let on_mesh = if matches!(spec.names, Some(("mesh", _))) {
+        let rides_on = spec
+            .raw_names
+            .map(|(where_, _)| where_)
+            .or(spec.names.as_ref().map(|(where_, _)| *where_));
+        let on_mesh = if rides_on == Some("mesh") {
             names.as_str()
         } else {
             ""
         };
-        let on_primitive = if matches!(spec.names, Some(("primitive", _))) {
+        let on_primitive = if rides_on == Some("primitive") {
             names.as_str()
         } else {
             ""
@@ -730,6 +749,38 @@ mod tests {
         );
     }
 
+    // A name list holding something that is not a string is discarded WHOLE:
+    // compacting it would slide every later name down a slot and point a
+    // document at the wrong vertices. `targetNames: ["tall", null, "wide"]`
+    // therefore names NOTHING, and `#0`/`#1` still address the targets.
+    // MUT:names-compacted — a `filter_map` that drops the bad entry reds this
+    // (the names come back `["tall", "wide"]` instead of none at all).
+    #[test]
+    fn a_target_names_list_with_a_non_string_names_nothing() {
+        let reader = |raw: &'static str| {
+            let spec = Spec {
+                targets: 2,
+                raw_names: Some(("mesh", raw)),
+                ..Spec::default()
+            };
+            let mesh = read_mesh(&glb_of(&spec)).unwrap();
+            assert_eq!(mesh.morph_targets.len(), 2);
+            mesh.morph_targets
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reader(r#"["tall", null, "wide"]"#),
+            vec![None, None],
+            "one bad entry discards the whole list, it does not shift the rest"
+        );
+        assert_eq!(
+            reader(r#"["tall", "wide"]"#),
+            vec![Some("tall".to_string()), Some("wide".to_string())],
+            "and a clean list is still read"
+        );
+    }
     // The names ride on the mesh's `extras` in the fixture; some exporters put
     // them on the primitive instead, and a reader that looked only in one
     // place would draw a named document as if its targets were unnamed.
