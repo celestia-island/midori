@@ -261,14 +261,14 @@ def selftest() -> int:
         expect(scene_files(respelled) == scene_files(base),
                f"two spellings of one root list its documents once ({scene_files(respelled)})")
 
-    # The shipped tree, read through the defaults. This runs from the
-    # repository root, which is where the justfile and `tools/gate.py` run it.
-    # MUT:native-root-only — ROOTS back to `(SCENES,)` reds both expects below
-    # (the turn scene goes missing, and the sum is three short);
-    # MUT:web-root-first — `(WEB_SCENES, SCENES)` reds the sum (the order).
     # The default root list itself, which main() uses when nobody names one:
     # the delivery path this whole change is about.
-    # MUT:default-single-root — ROOTS down to (SCENES,) reds the first expect.
+    # MUT:native-root-only — ROOTS back to `(SCENES,)`, and MUT:web-root-first
+    # — `(WEB_SCENES, SCENES)`, both red the first expect below (the list of
+    # roots main would walk); the shipped-tree sum further down is walked by
+    # absolute path and no longer goes through ROOTS.
+    # MUT:default-roots-dead — `scene_files()` with no argument answering the
+    # current directory instead of ROOTS reds the no-argument expect below.
     expect(roots_of(None) == [SCENES, WEB_SCENES],
            f"the default roots are both, in order ({roots_of(None)})")
     expect(roots_of([SCENES]) == [SCENES], "a named root is the only root")
@@ -277,8 +277,18 @@ def selftest() -> int:
     expect(scene_files([SCENES, SCENES]) == scene_files(SCENES),
            "a repeated root does not list its documents twice")
     # The shipped tree, walked by absolute paths: the selftest must hold from
-    # any working directory, not only the repository root.
+    # any working directory, not only the repository root. The no-argument
+    # walk is checked against the same list, so a default that forgot the
+    # second root — or read the working directory — reddens it from anywhere.
     everything = scene_files([REPO / SCENES, REPO / WEB_SCENES])
+    with_base = dict(globals())
+    try:
+        globals()["ROOTS"] = (REPO / SCENES, REPO / WEB_SCENES)
+        expect(scene_files() == everything,
+               f"the no-argument walk is the default roots ({len(scene_files())})")
+    finally:
+        globals().clear()
+        globals().update(with_base)
     expect(REPO / WEB_SCENES / "cube-turn.toml" in everything,
            "the web component's turn scene is among the documents checked")
     native, web = scene_files(REPO / SCENES), scene_files(REPO / WEB_SCENES)
