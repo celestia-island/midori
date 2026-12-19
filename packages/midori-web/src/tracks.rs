@@ -615,6 +615,24 @@ mod tests {
         let text = std::fs::read_to_string("scenes/cube-spin.toml").unwrap();
         let tracks = Tracks::of(&doc(&text));
         assert_eq!(tracks.len(), 1, "one anim.rotation");
+        // A quarter turn about y over two seconds, from the identity: the
+        // document's own numbers, pinned — 45 degrees at one second.
+        let start = tracks
+            .orientation_at("cube", 0.0)
+            .expect("the track turns the cube");
+        assert!(
+            start[1].abs() < 1e-9 && (start[3] - 1.0).abs() < 1e-9,
+            "identity at 0s: {start:?}"
+        );
+        let half = tracks.orientation_at("cube", 1.0).expect("and at 1s");
+        assert!(
+            (half[1] - 0.382_683).abs() < 1e-5,
+            "45 degrees at 1s: {half:?}"
+        );
+        assert!(
+            half[0].abs() < 1e-9 && half[2].abs() < 1e-9,
+            "about y only: {half:?}"
+        );
         let a = tracks
             .orientation_at("cube", 0.5)
             .expect("the track turns the cube");
@@ -661,6 +679,32 @@ mod tests {
         );
         let length = q.iter().map(|p| p * p).sum::<f64>().sqrt();
         assert!((length - 1.0).abs() < 1e-9, "unit length: {length}");
+    }
+
+    // A rotation track answers for its target and for nothing else: the
+    // target filter is the one thing that keeps a turn written for one node
+    // from turning every node in the document. The mutation seat found no
+    // document with a rotation track on one node and a question about another.
+    // MUT:rotation-ignores-target — dropping the target test reddens this.
+    #[test]
+    fn a_rotation_track_answers_only_its_target() {
+        let text = concat!(
+            "schema = 1\nid = \"targets\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"other\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"t\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert!(
+            tracks.orientation_at("box", 0.0).is_some(),
+            "the target is turned"
+        );
+        assert!(
+            tracks.orientation_at("other", 0.0).is_none(),
+            "a node the track does not name is left alone"
+        );
+        assert!(tracks.pose_at("other", 0.0).orientation.is_none());
     }
 
     // Two rotation tracks on one node are slerped by weight, not averaged:

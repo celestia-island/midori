@@ -462,6 +462,15 @@ mod tests {
             "+x lands on -z under a quarter turn: {m:?}"
         );
         assert!(m[0][0].abs() < 0.01, "and not on +x: {m:?}");
+        // And it lands at unit length: `trs` does not normalise, so the
+        // quaternion it is handed has to be unit already. A direction-only
+        // assertion let a non-unit answer through (the mutation seat scaled w
+        // by +0.5 and every test stayed green).
+        let length = (m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2]).sqrt();
+        assert!(
+            (length - 1.0).abs() < 1e-5,
+            "unit basis column: {length} in {m:?}"
+        );
     }
 
     // A node carries one orientation. When both an Euler-axis track and a
