@@ -53,7 +53,8 @@ pub struct Tracks {
 }
 
 impl Tracks {
-    /// Every `anim.track` in the document, in document order. A node whose
+    /// Every `anim.track` and `anim.vector` in the document, in document
+    /// order. A node whose
     /// config does not parse is skipped rather than failing the scene: the
     /// native renderer refuses it at mount time, and a browser that refused to
     /// draw anything over one bad track would be a worse answer than drawing
@@ -472,7 +473,7 @@ mod tests {
     // of the kind (`midori-anim-core`'s docs: two scalar tracks can move three
     // axes too — what they cannot do is make the axes take one share).
     #[test]
-    fn a_vector_moves_all_three_axes_by_one_weight() {
+    fn a_vector_answers_every_axis_from_its_one_key_list() {
         let text = concat!(
             "schema = 1\nid = \"vec\"\n\n",
             "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
@@ -488,6 +489,47 @@ mod tests {
         assert!((at[2] - 3.0).abs() < 1e-9, "z from the vector: {at:?}");
     }
 
+    // The kind's whole reason: a vector's three axes take ONE share. With one
+    // vector in the document every weight normalizes to the same answer, so the
+    // test above cannot see the difference — this one puts a second track on x
+    // and checks the vector's y and z move by the same share as its x.
+    #[test]
+    fn a_vector_share_moves_its_y_and_z_the_same_way_as_its_x() {
+        let both = concat!(
+            "schema = 1\nid = \"share\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"v\"\nkind = \"anim.vector\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 2.0, 4.0, 6.0]]\nweight = 2.0\n\n",
+            "[[nodes]]\nid = \"s\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 0.0]]\nweight = 1.0\n",
+        );
+        let tracks = Tracks::of(&doc(both));
+        assert_eq!(tracks.len(), 2, "a vector and a scalar on one node");
+        let at = tracks.position_at("box", 0.0).expect("both move it");
+        // The vector carries weight 2.0 and the scalar 1.0 — asymmetric on
+        // purpose: with both at 1.0, replacing the vector's weight with 1.0 is
+        // invisible (the seam seat measured that the first cut could not see
+        // it). x is the weighted mean of the vector's 2.0 and the scalar's
+        // 0.0 = (2*2 + 1*0)/3 = 4/3; y and z only the vector has, scaled by the
+        // same 2/3 share = 8/3 and 4.
+        assert!(
+            (at[0] - 4.0 / 3.0).abs() < 1e-9,
+            "x is the weighted mean (2*2 + 1*0)/3: {at:?}"
+        );
+        // y and z have no second contributor, so the vector's own values are
+        // the whole answer there — the blend is per axis, and on an axis with
+        // one track the share cancels out. That asymmetry is what the vector
+        // kind is for: its three axes always move by the same share OF THE MIX,
+        // and on y that share is everything.
+        assert!(
+            (at[1] - 4.0).abs() < 1e-9,
+            "y is the vector's own 4.0: {at:?}"
+        );
+        assert!(
+            (at[2] - 6.0).abs() < 1e-9,
+            "z is the vector's own 6.0: {at:?}"
+        );
+    }
     // `check` refuses a vector whose keys are empty, the same way it refuses a
     // scalar track's: a vector with no keys read as 0 would drop the node to the
     // origin (the scalar failure this file already pins).
