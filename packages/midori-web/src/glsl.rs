@@ -1,11 +1,19 @@
 //! The one program this renderer links: a lit PBR surface with a directional
 //! light and a flat ambient, in GLSL ES 3.00 (WebGL 2's language).
 //!
-//! Metallic-roughness with no textures: the base colour, metallic and
-//! roughness are uniforms per draw. The BRDF is the same Cook-Torrance glTF
-//! names (Lambert diffuse, GGX specular, Smith visibility, Schlick fresnel);
-//! the ambient is a flat colour rather than an environment map, which is the
-//! next slice.
+//! Metallic-roughness: the base colour is its factor uniform times the one
+//! `sampler2D` at texture coordinates `v_uv`, and metallic and roughness are
+//! uniforms per draw. The BRDF is the same Cook-Torrance glTF names (Lambert
+//! diffuse, GGX specular, Smith visibility, Schlick fresnel); the ambient is a
+//! flat colour rather than an environment map, which is the next slice.
+//!
+//! The sampler is **unconditional**: every mesh binds a texture to unit 0 (its
+//! glb's base-colour PNG, or `gl`'s 1×1 white fallback when the file names
+//! none), so there is no "has texture" uniform and no branch. The texel's RGB is
+//! used as a linear multiplier — the PNG's bytes are sRGB, and this stage does
+//! not undo that transfer, so a textured surface is drawn lighter than a
+//! specification sRGB pipeline would draw it. (The document's `#rrggbb` colours
+//! DO come in linear: the CPU side undoes the transfer before the uniform.)
 //!
 //! Morph targets: the vertex is the base position plus each target's delta
 //! times its weight (`u_morph[i]`, one per slot, set by every draw). The
@@ -28,8 +36,9 @@ precision highp float;
 // vertex buffers to 0 and 1 by convention, and a driver that ordered the
 // attributes differently would put a normal where a position belongs. GLSL ES
 // 3.00 lets the shader say which is which. The morph deltas follow at 2..5
-// (gl::MORPH_LOCATION), one slot per target, and a skin's joint indices and
-// weights at 6 and 7 (gl::JOINTS_LOCATION, gl::WEIGHTS_LOCATION).
+// (gl::MORPH_LOCATION), one slot per target, a skin's joint indices and
+// weights at 6 and 7 (gl::JOINTS_LOCATION, gl::WEIGHTS_LOCATION), and the
+// base-colour texture's coordinates at 8 (gl::UV_LOCATION).
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_morph0;
@@ -38,6 +47,7 @@ layout(location = 4) in vec3 a_morph2;
 layout(location = 5) in vec3 a_morph3;
 layout(location = 6) in vec4 a_joints0;
 layout(location = 7) in vec4 a_weights0;
+layout(location = 8) in vec2 a_uv0;
 
 uniform mat4 u_model;
 uniform mat4 u_view_projection;
@@ -48,6 +58,7 @@ uniform mat4 u_joints[32];
 
 out vec3 v_normal;
 out vec3 v_world;
+out vec2 v_uv;
 
 // A joint index rides in a float attribute (the host's one attribute op is
 // the floating-point vertexAttribPointer), so it is rounded back to an int —
@@ -83,6 +94,10 @@ void main() {
     // is the same thing and costs less than a mat3 inverse. The skin's upper
     // 3x3 goes with it, in the same weighted sum.
     v_normal = normalize(mat3(u_model) * mat3(skin) * a_normal);
+    // The UV passes through untouched; a mesh with no TEXCOORD_0 has the slot
+    // disabled and reads GL's (0,0,0,1), so v_uv is (0,0) — and such a mesh
+    // carries no texture either, only the 1×1 white fallback.
+    v_uv = a_uv0;
     gl_Position = u_view_projection * world;
 }
 "#;
@@ -93,8 +108,14 @@ precision highp float;
 
 in vec3 v_normal;
 in vec3 v_world;
+in vec2 v_uv;
 
-uniform vec4 u_base_color;
+// The factor the document's colour gives a draw, and the sampler every draw
+// binds to texture unit 0 (its glb's base-colour texture, or the 1×1 white
+// fallback). The texel's sRGB bytes are used as linear here — see the module
+// docs.
+uniform vec4 u_base_color_factor;
+uniform sampler2D u_base_color;
 uniform float u_metallic;
 uniform float u_roughness;
 uniform vec3 u_eye;
@@ -131,10 +152,11 @@ vec3 fresnel(float v_dot_h, vec3 f0) {
 void main() {
     vec3 n = normalize(v_normal);
     vec3 v = normalize(u_eye - v_world);
-    vec3 f0 = mix(vec3(0.04), u_base_color.rgb, u_metallic);
+    vec3 albedo = u_base_color_factor.rgb * texture(u_base_color, v_uv).rgb;
+    vec3 f0 = mix(vec3(0.04), albedo, u_metallic);
     float alpha = u_roughness * u_roughness;
 
-    vec3 color = u_ambient * u_base_color.rgb * (1.0 - u_metallic);
+    vec3 color = u_ambient * albedo * (1.0 - u_metallic);
     if (u_has_sun == 1) {
         vec3 l = normalize(-u_sun_direction);
         vec3 h = normalize(v + l);
@@ -147,7 +169,7 @@ void main() {
         float g = g_smith(n_dot_v, n_dot_l, u_roughness);
         vec3 specular = (d * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
         vec3 kd = (1.0 - f) * (1.0 - u_metallic);
-        vec3 diffuse = kd * u_base_color.rgb / PI;
+        vec3 diffuse = kd * albedo / PI;
         vec3 radiance = u_sun_color * u_sun_intensity;
         color += (diffuse + specular) * radiance * n_dot_l;
     }
@@ -156,7 +178,7 @@ void main() {
     // lit face: Reinhard in linear, then the sRGB transfer the canvas expects.
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
-    o_color = vec4(color, u_base_color.a);
+    o_color = vec4(color, u_base_color_factor.a);
 }
 "#;
 
@@ -173,6 +195,9 @@ mod tests {
     // host.rs binds the vertex buffers to these numbers by hand; a shader
     // that stopped spelling them would get its attributes in whatever order the
     // driver picked, and a normal would land where a position belongs.
+    //
+    // MUT:glsl-uv-location-nine — spelling `a_uv0` at 9 instead of
+    // `UV_LOCATION` (8) reds the `a_uv0` assertion below.
     #[test]
     fn the_attribute_locations_are_spelled_and_match_what_the_host_binds() {
         assert!(VERTEX.contains("layout(location = 0) in vec3 a_position"));
@@ -200,7 +225,97 @@ mod tests {
         // The two slots are distinct and inside the sixteen a WebGL 2 context
         // guarantees, together with every attribute the shader declares.
         assert_ne!(joints, weights);
-        assert!(weights < 16, "eight slots used, sixteen guaranteed");
+        // And the texture coordinates, at the number `gl` binds TEXCOORD_0 to.
+        let uv = crate::gl::UV_LOCATION;
+        assert!(
+            VERTEX.contains(&format!("layout(location = {uv}) in vec2 a_uv0")),
+            "a_uv0 is not at location {uv}"
+        );
+        assert_ne!(uv, weights);
+        assert!(uv < 16, "nine slots used, sixteen guaranteed");
+    }
+
+    // The vertex stage carries the base-colour texture's coordinate unchanged
+    // from the attribute to the fragment stage, and both stages name it
+    // `v_uv`: a vertex stage that declared `a_uv0` and never wrote it out
+    // would leave the fragment sampling `(0,0)` at every pixel — a flat colour
+    // no test of the attribute or the uniform names could tell from a texture.
+    //
+    // MUT:glsl-uv-not-written — deleting `v_uv = a_uv0;` reds this.
+    #[test]
+    fn the_vertex_shader_passes_the_uv_through_at_location_eight() {
+        assert!(VERTEX.contains("in vec2 a_uv0;"));
+        assert!(VERTEX.contains("out vec2 v_uv;"));
+        assert!(
+            VERTEX.contains("v_uv = a_uv0;"),
+            "the vertex stage does not pass the UV through"
+        );
+        assert!(
+            FRAGMENT.contains("in vec2 v_uv;"),
+            "the fragment stage does not read the UV"
+        );
+        assert_eq!(
+            VERTEX.matches("v_uv =").count(),
+            1,
+            "one assignment, not a second one overwriting it"
+        );
+    }
+
+    // The fragment stage multiplies the factor uniform by the sampled texel.
+    // A shader that renamed the vec4 uniform to `u_base_color_factor` and left
+    // a `u_base_color.rgb` term behind would not link at all, and a shader that
+    // sampled the texture and never multiplied it would draw the white fallback
+    // for every texture.
+    //
+    // MUT:glsl-albedo-untextured — dropping `* texture(u_base_color, v_uv).rgb`
+    // from the albedo line reds the term assertion.
+    #[test]
+    fn the_fragment_shader_samples_the_base_color_texture() {
+        assert!(
+            FRAGMENT.contains("uniform vec4 u_base_color_factor;"),
+            "the factor uniform is declared"
+        );
+        assert!(
+            FRAGMENT.contains("uniform sampler2D u_base_color;"),
+            "the sampler is declared"
+        );
+        assert!(
+            FRAGMENT.contains(
+                "vec3 albedo = u_base_color_factor.rgb * texture(u_base_color, v_uv).rgb;"
+            ),
+            "the albedo is the factor times the sampled texel"
+        );
+        // The old vec4's name is gone: no term may read the sampler as a vec4.
+        assert!(
+            !FRAGMENT.contains("u_base_color.rgb") && !FRAGMENT.contains("u_base_color.a"),
+            "a leftover u_base_color.rgb/.a term is the sampler read as a vector"
+        );
+        // The three later uses read that albedo rather than the factor's rgb
+        // again: a factor-only f0, ambient or diffuse keeps the albedo line
+        // green while ignoring the texture in that term.
+        //
+        // MUT:glsl-f0-untextured — mixing u_base_color_factor.rgb into f0 reds
+        // the f0 term. MUT:glsl-ambient-untextured — multiplying the ambient by
+        // the factor reds the ambient term. MUT:glsl-diffuse-untextured — using
+        // the factor in diffuse reds the diffuse term.
+        for term in [
+            "vec3 f0 = mix(vec3(0.04), albedo, u_metallic);",
+            "vec3 color = u_ambient * albedo * (1.0 - u_metallic);",
+            "vec3 diffuse = kd * albedo / PI;",
+        ] {
+            assert!(FRAGMENT.contains(term), "missing {term:?}");
+        }
+        assert_eq!(
+            FRAGMENT.matches("u_base_color_factor.rgb").count(),
+            1,
+            "the factor's rgb is used only where albedo is defined"
+        );
+        // The alpha still comes from the factor, not from the texture's alpha:
+        // this stage writes an opaque fragment whose only alpha is the draw's.
+        assert!(
+            FRAGMENT.contains("o_color = vec4(color, u_base_color_factor.a);"),
+            "the fragment's alpha is the factor's"
+        );
     }
 
     // The vertex stage weighs every slot by its own uniform, each term spelled
@@ -307,6 +422,7 @@ mod tests {
         for name in [
             "u_model",
             "u_view_projection",
+            "u_base_color_factor",
             "u_base_color",
             "u_metallic",
             "u_roughness",

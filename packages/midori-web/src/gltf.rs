@@ -1,6 +1,7 @@
 //! The smallest glTF 2.0 binary reader that draws something: one mesh, one
-//! primitive, `POSITION` / `NORMAL` / u16-or-u32 indices, up to [`MAX_MORPH`]
-//! morph targets and one skin of at most [`MAX_JOINTS`] joints, no textures.
+//! primitive, `POSITION` / `NORMAL` / `TEXCOORD_0` / u16-or-u32 indices, up to
+//! [`MAX_MORPH`] morph targets, one skin of at most [`MAX_JOINTS`] joints, and
+//! one base-colour PNG embedded in the file.
 //!
 //! Why not a crate: `gltf` pulls `gltf-json` and a hundred types this never
 //! names, and the whole point of this crate is a closure that compiles on
@@ -29,6 +30,21 @@
 //! name, and the file's own `animations` are not read at all — a joint stays
 //! where the file's node tree puts it until a pose (or the clip slice this
 //! reader is waiting on) moves it.
+//!
+//! What the texture half reads, and what it leaves on the table: the
+//! primitive's material, the `pbrMetallicRoughness.baseColorTexture` index on
+//! it, the `textures[i].source` / `.sampler` that name an image and a sampler,
+//! and the image itself — a `bufferView` with `mimeType: "image/png"`, decoded
+//! to RGBA8 by [`minipng`]. What it does not read is refused by name: an image
+//! written as a `uri` ([`GlbError::ExternalImage`] — this component reads the
+//! glb's own bytes and nothing beside them), a `mimeType` that is not PNG
+//! (JPEG, WebP and KTX2 are later slices), an interlaced PNG (minipng decodes
+//! non-interlaced only), a side past [`MAX_TEXTURE`], and a
+//! `baseColorTexture.texCoord` other than 0 (this reader carries one UV set).
+//! `pbrMetallicRoughness.baseColorFactor` is not read either: a draw's colour
+//! is still the document's `color`, so folding the file's factor in is the
+//! slice that adds it — the same slice that would read `metallicFactor` and
+//! `roughnessFactor`, which this reader also leaves to the document.
 
 #![forbid(unsafe_code)]
 
@@ -40,13 +56,14 @@ use crate::math::Mat4;
 /// Four is a budget chosen here, not a limit of the API: a WebGL 2 context
 /// guarantees sixteen vertex attribute slots (WebGL 1 guarantees eight, and
 /// this program is `#version 300 es` on a `Webgl2` context). Position and
-/// normal hold two, these four hold six, one skin's `a_joints0` / `a_weights0`
-/// hold two more (`gl::JOINTS_LOCATION`, `gl::WEIGHTS_LOCATION`), and the
-/// eight left over are what a later slice's `TEXCOORD_0`, tangent and colour will
-/// draw on. Raising the budget means a fifth `a_morph` attribute, its uniform
-/// and a fifth term in the vertex shader; no scene in this repository asks for
-/// one, and a file with more than four is refused by name rather than drawn
-/// with its last targets silently ignored.
+/// normal hold 0 and 1, these four hold 2..=5, one skin's `a_joints0` /
+/// `a_weights0` hold 6 and 7 (`gl::JOINTS_LOCATION`, `gl::WEIGHTS_LOCATION`),
+/// and `TEXCOORD_0` holds 8 (`gl::UV_LOCATION`): nine slots in use, leaving
+/// 9..=15 (seven) for the tangents and colours a later slice will draw on.
+/// Raising the budget means a fifth `a_morph` attribute, its uniform and a
+/// fifth term in the vertex shader; no scene in this repository asks for one,
+/// and a file with more than four is refused by name rather than drawn with
+/// its last targets silently ignored.
 pub const MAX_MORPH: usize = 4;
 
 /// How many joints one skin may carry, which is also how long the vertex
@@ -65,6 +82,17 @@ pub const MAX_MORPH: usize = 4;
 /// per element can upload.
 pub const MAX_JOINTS: usize = 32;
 
+/// The largest side of a base-colour image this reader decodes: 1024 texels, so
+/// one image is at most four megabytes of RGBA8.
+///
+/// A budget chosen here, not a limit of WebGL 2 (a context's `MAX_TEXTURE_SIZE`
+/// is at least 2048). The image is decoded into the component's own linear
+/// memory before the GPU sees it, and the glb arrives over the page's fetch, so
+/// an image this reader cannot afford is refused by name
+/// ([`GlbError::TooLargeImage`]) from the PNG's own header — before a byte of
+/// pixel data is allocated.
+pub const MAX_TEXTURE: u32 = 1024;
+
 /// A triangle mesh as the GPU takes it: positions and normals interleaved per
 /// vertex, the index buffer, and the morph targets.
 #[allow(missing_docs)] // a field or variant is its own name
@@ -72,6 +100,11 @@ pub const MAX_JOINTS: usize = 32;
 pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// `TEXCOORD_0` per vertex, the base-colour texture's coordinates. Empty
+    /// when the primitive carries none — and a material that names a texture
+    /// without them is refused ([`GlbError::TextureWithoutUv`]) rather than
+    /// drawn sampling one texel forever.
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     /// The morph targets in the file's order: slot `i` is `a_morph{i}`.
     /// Empty for a mesh with no `targets`.
@@ -101,6 +134,98 @@ pub struct MorphTarget {
     pub normals: Vec<[f32; 3]>,
 }
 
+/// How a texture's coordinates are wrapped when they leave `0..1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wrap {
+    /// `CLAMP_TO_EDGE` — glTF's 33071.
+    ClampToEdge,
+    /// `REPEAT` — glTF's 10497, and the specification's default.
+    Repeat,
+}
+
+/// A filter that names one texel or blends its neighbours: glTF's 9728
+/// (`NEAREST`) and 9729 (`LINEAR`), which is also the whole domain of
+/// `magFilter` — magnification never samples a mip level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    /// `NEAREST` (9728).
+    Nearest,
+    /// `LINEAR` (9729), the specification's default.
+    Linear,
+}
+
+/// The minification filter: glTF's two plain values and its four mipmapped
+/// ones.
+///
+/// The mipmapped four are kept apart rather than folded into [`Filter`]
+/// because they ask for a mip chain: a texture whose min filter is one of them
+/// and that has no mipmaps is *incomplete* in GL, and an incomplete texture
+/// samples as black. `gl` therefore generates the chain when [`Self::mipmapped`]
+/// answers true, and never otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinFilter {
+    /// `NEAREST` (9728).
+    Nearest,
+    /// `LINEAR` (9729).
+    Linear,
+    /// `NEAREST_MIPMAP_NEAREST` (9984).
+    NearestMipmapNearest,
+    /// `LINEAR_MIPMAP_NEAREST` (9985).
+    LinearMipmapNearest,
+    /// `NEAREST_MIPMAP_LINEAR` (9986).
+    NearestMipmapLinear,
+    /// `LINEAR_MIPMAP_LINEAR` (9987), and the default.
+    LinearMipmapLinear,
+}
+
+impl MinFilter {
+    /// Whether this filter samples a mip level, so the texture must carry one.
+    pub fn mipmapped(self) -> bool {
+        !matches!(self, MinFilter::Nearest | MinFilter::Linear)
+    }
+}
+
+/// The sampler that reads a texture, with the specification's answer for every
+/// field the file leaves out: repeat wrapping and auto filtering, i.e.
+/// `REPEAT` + `LINEAR_MIPMAP_LINEAR` minification + `LINEAR` magnification
+/// (glTF 2.0's sampler section says a missing sampler means "repeat wrapping and
+/// auto filtering SHOULD be used").
+#[allow(missing_docs)] // a field is its own name
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sampler {
+    pub wrap_s: Wrap,
+    pub wrap_t: Wrap,
+    pub min_filter: MinFilter,
+    pub mag_filter: Filter,
+}
+
+impl Default for Sampler {
+    fn default() -> Sampler {
+        Sampler {
+            wrap_s: Wrap::Repeat,
+            wrap_t: Wrap::Repeat,
+            min_filter: MinFilter::LinearMipmapLinear,
+            mag_filter: Filter::Linear,
+        }
+    }
+}
+
+/// One decoded base-colour image and the sampler that reads it: RGBA8, one byte
+/// a channel, `width * height * 4` bytes in row-major order, the first row being
+/// the one `texImage2D` stores at `v = 0`. A PNG writes its rows top-down and
+/// glTF puts `v = 0` at the top of the image, so `texImage2D`'s
+/// first-row-is-`v = 0` convention already matches the file: this reader keeps
+/// the file's rows as written and does not flip them. (The WIT upload has no
+/// `UNPACK_FLIP_Y_WEBGL` switch, and none is needed.)
+#[allow(missing_docs)] // a field is its own name
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Texture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub sampler: Sampler,
+}
+
 /// A glb as this renderer reads it: the one mesh the primitive draws, and the
 /// skin that poses its vertices when the file carries one.
 #[allow(missing_docs)] // a field or variant is its own name
@@ -112,6 +237,11 @@ pub struct Model {
     /// otherwise (`WeightsWithoutSkin`, `SkinWithoutWeights`), because either
     /// half alone draws vertices weighted by a matrix nothing computed.
     pub skin: Option<Skin>,
+    /// The base-colour texture the primitive's material names, decoded. `None`
+    /// when the material (or the primitive) names none: a draw then binds a 1×1
+    /// white texture, which is what makes the shader's one sampler complete
+    /// whatever the file carries.
+    pub texture: Option<Texture>,
 }
 
 /// One file's skin: which scene nodes are its joints, and the inverse bind
@@ -195,7 +325,7 @@ pub enum GlbError {
     #[error("the primitive has no POSITION")]
     NoPosition,
     #[error(
-        "accessor {0} is {1}, this reader reads VEC3 f32, VEC4 f32 or u8 or u16, MAT4 f32 and SCALAR u16 or u32"
+        "accessor {0} is {1}, this reader reads VEC2 or VEC3 f32, VEC4 f32 or u8 or u16, MAT4 f32 and SCALAR u16 or u32"
     )]
     UnsupportedAccessor(usize, String),
     #[error("mesh {0} has {1} morph targets; this reader draws at most 4")]
@@ -236,6 +366,54 @@ pub enum GlbError {
     WeightNotFinite(usize),
     #[error("vertex {0} has a negative skin weight ({1}); glTF's weights are not negative")]
     WeightNegative(usize, f32),
+    #[error("the primitive carries a baseColorTexture and no TEXCOORD_0")]
+    TextureWithoutUv,
+    #[error("TEXCOORD_0 has {0} vertices; the mesh has {1}")]
+    UvVertexCount(usize, usize),
+    #[error("material {0} does not exist")]
+    MaterialMissing(usize),
+    #[error("material {0}'s baseColorTexture names no texture index")]
+    TextureIndex(usize),
+    #[error("material {0} names texture {1} and the file has no such texture")]
+    TextureMissing(usize, usize),
+    #[error("material {0}'s baseColorTexture names TEXCOORD_{1}; this reader reads TEXCOORD_0")]
+    TexCoordSet(usize, usize),
+    #[error("texture {0} names no image source")]
+    ImageSource(usize),
+    #[error("texture {0} names image {1} and the file has no such image")]
+    ImageMissing(usize, usize),
+    #[error("texture {0} names sampler {1} and the file has no such sampler")]
+    SamplerMissing(usize, usize),
+    #[error(
+        "image {0} is written as a uri ({1:?}); this reader reads the PNG embedded in the glb's bufferView"
+    )]
+    ExternalImage(usize, String),
+    #[error("image {0} is {1:?}; this reader decodes image/png")]
+    UnsupportedMime(usize, String),
+    #[error("image {0} has no bufferView")]
+    ImageWithoutData(usize),
+    #[error("image {0} is {1}x{2}; this reader decodes at most {3}x{3}")]
+    TooLargeImage(usize, u32, u32, u32),
+    #[error("image {0} is an interlaced PNG (Adam7); this reader decodes non-interlaced PNGs")]
+    Interlaced(usize),
+    #[error("image {0} is not a PNG: the signature starts {1:?}")]
+    NotPng(usize, [u8; 4]),
+    #[error("image {0}'s PNG does not decode: {1}")]
+    Png(usize, String),
+    #[error("image {0} decodes to {1} bytes; {2}x{3} RGBA8 is {4}")]
+    ImageLength(usize, usize, u32, u32, usize),
+    #[error("image {0} names bufferView {1} and the file has no such view")]
+    ImageView(usize, usize),
+    #[error("image {0}'s bufferView ends at byte {1} and the binary chunk is {2} bytes")]
+    ImageBuffer(usize, usize, usize),
+    #[error("{0} is present but not a non-negative integer")]
+    Malformed(&'static str),
+    #[error(
+        "sampler {0} wraps with {1}; this reader reads REPEAT (10497) and CLAMP_TO_EDGE (33071)"
+    )]
+    UnsupportedWrap(usize, f64),
+    #[error("sampler {0}'s {1} is {2}; this reader reads the glTF 2.0 filter values")]
+    UnsupportedFilter(usize, &'static str, f64),
 }
 
 /// A JSON value, read by hand: the glb's JSON is a few hundred bytes and one
@@ -516,6 +694,8 @@ fn view<'a>(
         })
         .unwrap_or("");
     let width = match (component, kind) {
+        // TEXCOORD_0: two f32.
+        (5126, "VEC2") => 8,
         (5126, "VEC3") => 12,
         // WEIGHTS_0: four f32.
         (5126, "VEC4") => 16,
@@ -577,6 +757,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
     let (json, bin) = chunks(bytes)?;
     let mesh = read_primitive(&json, bin)?;
     let skin = read_skin(&json, bin)?;
+    let texture = read_texture(&json, bin, !mesh.uvs.is_empty())?;
     let drawn = mesh_node(&json, 0);
     match (&skin, mesh.joints.is_empty()) {
         (Some(_), true) => {
@@ -605,7 +786,11 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
             }
         }
     }
-    Ok(Model { mesh, skin })
+    Ok(Model {
+        mesh,
+        skin,
+        texture,
+    })
 }
 
 /// Mesh 0, primitive 0: positions, normals, indices, morph targets and the
@@ -631,6 +816,7 @@ fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
         .ok_or(GlbError::NoPosition)?;
     let normal_index = attributes.get("NORMAL").and_then(Json::as_usize);
     let index_index = prim.get("indices").and_then(Json::as_usize);
+    let uv_index = attributes.get("TEXCOORD_0").and_then(Json::as_usize);
 
     let positions = read_vec3(view(bin, json, position_index)?.0);
     let normals = match normal_index {
@@ -649,6 +835,29 @@ fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
         }
         None => (0..positions.len() as u32).collect(),
     };
+    // TEXCOORD_0 is VEC2 FLOAT. The declared pair is checked before the bytes
+    // are read for the same reason WEIGHTS_0's is: the width table would take
+    // four bytes of a normalised u8 pair as one f32 pair (half the vertices),
+    // and would take a VEC3's first eight bytes as a VEC2.
+    let uvs = match uv_index {
+        Some(index) => {
+            let (component, kind) = declared(json, index)?;
+            if (component, kind.as_str()) != (5126, "VEC2") {
+                return Err(GlbError::UnsupportedAccessor(
+                    index,
+                    format!("TEXCOORD_0 {kind} {component}"),
+                ));
+            }
+            read_vec2(view(bin, json, index)?.0)
+        }
+        None => Vec::new(),
+    };
+    if !uvs.is_empty() && uvs.len() != positions.len() {
+        // One coordinate pair a vertex: a shorter array is a WebGL
+        // INVALID_OPERATION at draw time, and a longer one means the two
+        // attributes are not the same vertex stream.
+        return Err(GlbError::UvVertexCount(uvs.len(), positions.len()));
+    }
     let morph_targets = read_targets(json, bin, prim, positions.len())?;
     // One joint set of four influences. glTF allows a second (`JOINTS_1` /
     // `WEIGHTS_1`) for eight; this shader has one `a_joints0` / `a_weights0`,
@@ -753,11 +962,313 @@ fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
     Ok(Mesh {
         positions,
         normals,
+        uvs,
         indices,
         morph_targets,
         joints,
         weights,
     })
+}
+
+/// The primitive's base-colour texture: the image its material names, decoded
+/// to RGBA8, and the sampler that reads it.
+///
+/// `None` when the primitive has no material, or its material names no
+/// `baseColorTexture`. Everything else the chain could get wrong is refused by
+/// name before a pixel is decoded: a field that is present but not a
+/// non-negative integer (`Malformed`), a material or texture or image index
+/// that names nothing, a texture with no `source`, an image written as a `uri`,
+/// a `mimeType` that is not `image/png`, a missing `bufferView`, and (in
+/// `decode_png_rgba8`) an interlaced PNG or a side past [`MAX_TEXTURE`].
+///
+/// `has_uv` is whether the primitive carries `TEXCOORD_0`: a texture with no
+/// coordinates samples one texel at every vertex, so the pair is refused
+/// together rather than drawn as a flat colour.
+fn read_texture(json: &Json, bin: &[u8], has_uv: bool) -> Result<Option<Texture>, GlbError> {
+    let Some(primitive) = json
+        .get("meshes")
+        .and_then(|meshes| meshes.at(0))
+        .and_then(|mesh| mesh.get("primitives"))
+        .and_then(|primitives| primitives.at(0))
+    else {
+        return Ok(None);
+    };
+    let Some(material_index) = index_of(primitive, "material", "material")? else {
+        return Ok(None);
+    };
+    let material = json
+        .get("materials")
+        .and_then(|materials| materials.at(material_index))
+        .ok_or(GlbError::MaterialMissing(material_index))?;
+    let Some(base_color) = material
+        .get("pbrMetallicRoughness")
+        .and_then(|pbr| pbr.get("baseColorTexture"))
+    else {
+        return Ok(None);
+    };
+    let texture_index = base_color
+        .get("index")
+        .and_then(Json::as_usize)
+        .ok_or(GlbError::TextureIndex(material_index))?;
+    if !has_uv {
+        return Err(GlbError::TextureWithoutUv);
+    }
+    // glTF lets a texture name a UV set; this reader carries TEXCOORD_0 only,
+    // so a material asking for another one is refused rather than sampled from
+    // the wrong coordinates.
+    if let Some(set) = index_of(base_color, "texCoord", "baseColorTexture.texCoord")?
+        && set != 0
+    {
+        return Err(GlbError::TexCoordSet(material_index, set));
+    }
+    let texture = json
+        .get("textures")
+        .and_then(|textures| textures.at(texture_index))
+        .ok_or(GlbError::TextureMissing(material_index, texture_index))?;
+    let image_index = index_of(texture, "source", "texture.source")?
+        .ok_or(GlbError::ImageSource(texture_index))?;
+    let image = json
+        .get("images")
+        .and_then(|images| images.at(image_index))
+        .ok_or(GlbError::ImageMissing(texture_index, image_index))?;
+    // An image is either embedded in the glb's BIN chunk or named by a `uri`
+    // beside the file. The component fetches one glb and reads its bytes; it
+    // has no URL to resolve a `uri` against, so that half is refused by name.
+    if let Some(Json::String(uri)) = image.get("uri") {
+        return Err(GlbError::ExternalImage(image_index, uri.clone()));
+    }
+    let mime = match image.get("mimeType") {
+        Some(Json::String(mime)) => mime.as_str(),
+        _ => "",
+    };
+    if mime != "image/png" {
+        return Err(GlbError::UnsupportedMime(image_index, mime.to_owned()));
+    }
+    let view_index = index_of(image, "bufferView", "image.bufferView")?
+        .ok_or(GlbError::ImageWithoutData(image_index))?;
+    let png = image_bytes(json, bin, image_index, view_index)?;
+    let (width, height, pixels) = decode_png_rgba8(image_index, png)?;
+    let sampler = read_sampler(json, texture_index, texture)?;
+    Ok(Some(Texture {
+        width,
+        height,
+        pixels,
+        sampler,
+    }))
+}
+
+/// An image's bytes: its bufferView, which is a byte range of the one BIN chunk
+/// a glb carries. No accessor stands in front of an image, so this is the plain
+/// `byteOffset` / `byteLength` pair.
+fn image_bytes<'a>(
+    json: &Json,
+    bin: &'a [u8],
+    image: usize,
+    view_index: usize,
+) -> Result<&'a [u8], GlbError> {
+    let view = json
+        .get("bufferViews")
+        .and_then(|views| views.at(view_index))
+        .ok_or(GlbError::ImageView(image, view_index))?;
+    let offset = view.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
+    let length = view.get("byteLength").and_then(Json::as_usize).unwrap_or(0);
+    let end = offset.saturating_add(length);
+    if end > bin.len() {
+        return Err(GlbError::ImageBuffer(image, end, bin.len()));
+    }
+    Ok(&bin[offset..end])
+}
+
+/// A JSON number as an integer, when it is one: a filter or wrap is written as
+/// an integer constant, and `as usize` would accept 10497.5 as 10497.
+fn integer(value: f64) -> Option<i64> {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() <= 9.0e15 {
+        Some(value as i64)
+    } else {
+        None
+    }
+}
+
+/// One optional integer member of a JSON object: `Ok(None)` when the key is
+/// absent, so the caller takes its default, and `Ok(Some(index))` when it is a
+/// non-negative integer. A field that is present and is anything else — a
+/// fractional number, a negative one, a string, `null` — is a malformed file
+/// this reader refuses by name, not a missing field to fill with a default.
+fn index_of(node: &Json, key: &str, name: &'static str) -> Result<Option<usize>, GlbError> {
+    match node.get(key) {
+        None => Ok(None),
+        Some(Json::Number(number)) => integer(*number)
+            .and_then(|value| usize::try_from(value).ok())
+            .map(Some)
+            .ok_or(GlbError::Malformed(name)),
+        Some(_) => Err(GlbError::Malformed(name)),
+    }
+}
+
+/// The sampler a texture names, with the specification's defaults for every
+/// field it leaves out ([`Sampler::default`]) and a refusal by name for a wrap
+/// or filter this reader does not implement.
+///
+/// `MIRRORED_REPEAT` (33648) is refused, not approximated: the WIT
+/// `tex-parameter-i` passes any `s32` the host's GL accepts, so the value would
+/// reach the context — but nothing in this repository's fixtures uses it, and a
+/// mode no test renders is a mode nobody would notice going wrong.
+fn read_sampler(json: &Json, texture: usize, texture_json: &Json) -> Result<Sampler, GlbError> {
+    let mut sampler = Sampler::default();
+    let Some(index) = index_of(texture_json, "sampler", "texture.sampler")? else {
+        return Ok(sampler);
+    };
+    let node = json
+        .get("samplers")
+        .and_then(|samplers| samplers.at(index))
+        .ok_or(GlbError::SamplerMissing(texture, index))?;
+    let field = |key: &str, name: &'static str| -> Result<Option<f64>, GlbError> {
+        match node.get(key) {
+            None => Ok(None),
+            Some(Json::Number(number)) => Ok(Some(*number)),
+            Some(_) => Err(GlbError::Malformed(name)),
+        }
+    };
+    if let Some(value) = field("wrapS", "sampler.wrapS")? {
+        sampler.wrap_s = match integer(value) {
+            Some(10497) => Wrap::Repeat,
+            Some(33071) => Wrap::ClampToEdge,
+            _ => return Err(GlbError::UnsupportedWrap(index, value)),
+        };
+    }
+    if let Some(value) = field("wrapT", "sampler.wrapT")? {
+        sampler.wrap_t = match integer(value) {
+            Some(10497) => Wrap::Repeat,
+            Some(33071) => Wrap::ClampToEdge,
+            _ => return Err(GlbError::UnsupportedWrap(index, value)),
+        };
+    }
+    if let Some(value) = field("magFilter", "sampler.magFilter")? {
+        sampler.mag_filter = match integer(value) {
+            Some(9728) => Filter::Nearest,
+            Some(9729) => Filter::Linear,
+            _ => return Err(GlbError::UnsupportedFilter(index, "magFilter", value)),
+        };
+    }
+    if let Some(value) = field("minFilter", "sampler.minFilter")? {
+        sampler.min_filter = match integer(value) {
+            Some(9728) => MinFilter::Nearest,
+            Some(9729) => MinFilter::Linear,
+            Some(9984) => MinFilter::NearestMipmapNearest,
+            Some(9985) => MinFilter::LinearMipmapNearest,
+            Some(9986) => MinFilter::NearestMipmapLinear,
+            Some(9987) => MinFilter::LinearMipmapLinear,
+            _ => return Err(GlbError::UnsupportedFilter(index, "minFilter", value)),
+        };
+    }
+    Ok(sampler)
+}
+
+/// What this reader takes from a PNG's own header before handing the bytes to
+/// [`minipng`]: the two sides and the interlace method.
+///
+/// minipng's own header exposes the sides but not the interlace byte (it
+/// refuses an interlaced file inside `decode_png`), and the size budget has to
+/// be answered before a buffer is allocated — so the IHDR is read here,
+/// directly.
+struct PngIhdr {
+    width: u32,
+    height: u32,
+    interlace: u8,
+}
+
+fn png_ihdr(image: usize, bytes: &[u8]) -> Result<PngIhdr, GlbError> {
+    const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 8 || bytes[..8] != SIGNATURE {
+        let mut seen = [0u8; 4];
+        let known = 4.min(bytes.len());
+        seen[..known].copy_from_slice(&bytes[..known]);
+        return Err(GlbError::NotPng(image, seen));
+    }
+    // IHDR is the first chunk: four bytes of length, the type, then thirteen
+    // bytes of data — width, height, bit depth, colour type, compression, the
+    // filter method, and the interlace method at offset 28.
+    if bytes.len() < 29 || &bytes[12..16] != b"IHDR" {
+        return Err(GlbError::Png(
+            image,
+            "no IHDR at the start of the file".into(),
+        ));
+    }
+    Ok(PngIhdr {
+        width: u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        height: u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        interlace: bytes[28],
+    })
+}
+
+/// The RGBA8 length self-check: `width * height * 4` bytes, one byte a channel.
+///
+/// minipng documents that `pixels()` after `convert_to_rgba8bpc()` is exactly
+/// that long; this is the one place the shape this reader hands `texImage2D`
+/// is pinned, so a decoder that answered a different layout fails here instead
+/// of uploading too few bytes to the GPU.
+fn rgba8_len_checked(
+    image: usize,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> Result<Vec<u8>, GlbError> {
+    let want = width as usize * height as usize * 4;
+    if pixels.len() != want {
+        return Err(GlbError::ImageLength(
+            image,
+            pixels.len(),
+            width,
+            height,
+            want,
+        ));
+    }
+    Ok(pixels)
+}
+
+/// Decode one embedded PNG to RGBA8.
+///
+/// The IHDR is read first — a non-PNG, a missing IHDR, an interlaced file or a
+/// side past [`MAX_TEXTURE`] is refused by name before anything is allocated —
+/// then minipng decompresses the image and widens it to four eight-bit
+/// channels. Chunk CRCs and the zlib Adler-32 are not checked: minipng does not
+/// check them by default (its `adler` feature would, and this crate does not
+/// enable it), so an image corrupted in a way that still decodes reaches the
+/// GPU as whatever it decodes to.
+fn decode_png_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), GlbError> {
+    let ihdr = png_ihdr(image, bytes)?;
+    if ihdr.interlace != 0 {
+        return Err(GlbError::Interlaced(image));
+    }
+    if ihdr.width > MAX_TEXTURE || ihdr.height > MAX_TEXTURE {
+        return Err(GlbError::TooLargeImage(
+            image,
+            ihdr.width,
+            ihdr.height,
+            MAX_TEXTURE,
+        ));
+    }
+    let header = minipng::decode_png_header(bytes)
+        .map_err(|error| GlbError::Png(image, error.to_string()))?;
+    if header.width() != ihdr.width || header.height() != ihdr.height {
+        return Err(GlbError::Png(
+            image,
+            format!(
+                "IHDR is {}x{}, the decoder read {}x{}",
+                ihdr.width,
+                ihdr.height,
+                header.width(),
+                header.height()
+            ),
+        ));
+    }
+    let mut buffer = vec![0u8; header.required_bytes_rgba8bpc()];
+    let mut data = minipng::decode_png(bytes, &mut buffer)
+        .map_err(|error| GlbError::Png(image, error.to_string()))?;
+    data.convert_to_rgba8bpc()
+        .map_err(|error| GlbError::Png(image, error.to_string()))?;
+    let pixels = rgba8_len_checked(image, ihdr.width, ihdr.height, data.pixels().to_vec())?;
+    Ok((ihdr.width, ihdr.height, pixels))
 }
 
 /// The node that draws `mesh`: its index and its JSON. The first one, when a
@@ -995,6 +1506,17 @@ fn read_u16(bytes: &[u8]) -> Vec<u32> {
     chunks
         .iter()
         .map(|c| u16::from_le_bytes(*c) as u32)
+        .collect()
+}
+
+fn read_vec2(bytes: &[u8]) -> Vec<[f32; 2]> {
+    let (chunks, _rest) = bytes.as_chunks::<8>();
+    chunks
+        .iter()
+        .map(|c| {
+            let f = |i: usize| f32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
+            [f(0), f(4)]
+        })
         .collect()
 }
 
@@ -2168,5 +2690,1008 @@ mod tests {
             read_nodes(&parse_json("{\"nodes\":[{\"matrix\":[1,2]}]}").unwrap()).unwrap_err(),
             GlbError::NodeMatrix(0, 2)
         );
+    }
+
+    // ----------------------------------------------------------------
+    // The texture half
+    // ----------------------------------------------------------------
+
+    /// A PNG of eight-bit RGBA texels, filter 0 on every row and a stored
+    /// (uncompressed) DEFLATE stream, so its bytes depend on nothing but the
+    /// texels. Chunk CRCs and the zlib Adler-32 are zero: minipng checks
+    /// neither (its adler feature is off), and a refusal test wants a PNG that
+    /// differs in exactly one thing.
+    fn png_of(
+        width: u32,
+        height: u32,
+        interlace: u8,
+        texel: impl Fn(u32, u32) -> [u8; 4],
+    ) -> Vec<u8> {
+        png_colour(width, height, 6, interlace, |x, y| texel(x, y).to_vec())
+    }
+
+    /// The same PNG writer for any eight-bit colour type: `6` is RGBA (what
+    /// `png_of` writes), `2` is RGB and `0` is grey. `texel` returns one
+    /// sample's channel bytes as that colour type writes them.
+    fn png_colour(
+        width: u32,
+        height: u32,
+        colour_type: u8,
+        interlace: u8,
+        texel: impl Fn(u32, u32) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for y in 0..height {
+            raw.push(0); // the filter byte: none
+            for x in 0..width {
+                raw.extend_from_slice(&texel(x, y));
+            }
+        }
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, colour_type, 0, 0, interlace]);
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png_chunk(b"IHDR", &ihdr, &mut out);
+        png_chunk(b"IDAT", &stored_zlib(&raw), &mut out);
+        png_chunk(b"IEND", &[], &mut out);
+        out
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        // The CRC is not checked by minipng with default features.
+        out.extend_from_slice(&[0, 0, 0, 0]);
+    }
+
+    fn stored_zlib(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        let mut at = 0usize;
+        loop {
+            let end = (at + 0xFFFF).min(raw.len());
+            let block = &raw[at..end];
+            at = end;
+            let last = at >= raw.len();
+            out.push(u8::from(last));
+            let len = block.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(block);
+            if last {
+                break;
+            }
+        }
+        out.extend_from_slice(&[0, 0, 0, 0]); // Adler-32, unchecked
+        out
+    }
+
+    /// The repository's texture fixture's JSON text and BIN chunk, split at the
+    /// lengths its container header states.
+    fn texture_parts() -> (String, Vec<u8>) {
+        let bytes = include_bytes!("../scenes/texture.glb");
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let bin_at = 20 + json_len;
+        let bin_len = u32::from_le_bytes(bytes[bin_at..bin_at + 4].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&bytes[20..bin_at]).unwrap().to_owned();
+        let bin = bytes[bin_at + 8..bin_at + 8 + bin_len].to_vec();
+        (json, bin)
+    }
+
+    /// The repository's texture fixture with one JSON substring replaced, the
+    /// container rebuilt so both chunk lengths follow the edit. The BIN chunk
+    /// is the fixture's own: every test here changes the document only.
+    fn texture_json(from: &str, to: &str) -> Vec<u8> {
+        let (json, bin) = texture_parts();
+        assert!(json.contains(from), "the fixture's JSON has {from:?}");
+        glb(&json.replacen(from, to, 1), &bin)
+    }
+
+    /// A hand-built textured glb: one quad with POSITION and NORMAL (and
+    /// TEXCOORD_0 when the spec asks for it), one material naming texture 0.
+    /// Each switch is one refusal's only difference.
+    struct TexSpec {
+        /// One entry per image in the file's images array.
+        pngs: Vec<Vec<u8>>,
+        /// The mimeType written on every image.
+        mime: &'static str,
+        /// A uri instead of an embedded bufferView (and no image bytes).
+        uri: Option<&'static str>,
+        /// The sampler: None writes no samplers and no sampler on the texture;
+        /// Some((json, index)) writes one sampler and names it by index.
+        sampler: Option<(String, usize)>,
+        /// TEXCOORD_0: None writes no attribute; Some((component, type, count))
+        /// writes it and declares that pair (the bytes stay four VEC2 rows).
+        uvs: Option<(u32, &'static str, usize)>,
+        /// The image index the texture names; None writes no source.
+        source: Option<usize>,
+        /// The texture index the material names (the file always has one
+        /// texture, so 1 is the out-of-range case).
+        texture: usize,
+        /// baseColorTexture.texCoord, when written.
+        tex_coord: Option<usize>,
+    }
+
+    impl Default for TexSpec {
+        fn default() -> TexSpec {
+            TexSpec {
+                pngs: vec![png_of(2, 2, 0, |x, y| {
+                    if x == y {
+                        [255, 0, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    }
+                })],
+                mime: "image/png",
+                uri: None,
+                sampler: Some((
+                    r#"{"magFilter":9729,"minFilter":9729,"wrapS":33071,"wrapT":33071}"#.to_owned(),
+                    0,
+                )),
+                uvs: Some((5126, "VEC2", 4)),
+                source: Some(0),
+                texture: 0,
+                tex_coord: None,
+            }
+        }
+    }
+
+    fn tex_glb(spec: &TexSpec) -> Vec<u8> {
+        let positions: [[f32; 3]; 4] = [
+            [-1.0, -1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let normals = [[0.0, 0.0, 1.0]; 4];
+        let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]];
+        let indices: [u16; 6] = [0, 2, 1, 1, 2, 3];
+        let mut bin: Vec<u8> = Vec::new();
+        let mut views: Vec<(usize, usize)> = Vec::new();
+        fn push(bin: &mut Vec<u8>, views: &mut Vec<(usize, usize)>, bytes: &[u8]) -> usize {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let at = bin.len();
+            bin.extend_from_slice(bytes);
+            views.push((at, bytes.len()));
+            views.len() - 1
+        }
+        let f32_bytes = |values: &Vec<f32>| -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+        };
+        let position = push(
+            &mut bin,
+            &mut views,
+            &f32_bytes(&positions.iter().flatten().copied().collect()),
+        );
+        let normal = push(
+            &mut bin,
+            &mut views,
+            &f32_bytes(&normals.iter().flatten().copied().collect()),
+        );
+        let uv = push(
+            &mut bin,
+            &mut views,
+            &f32_bytes(&uvs.iter().flatten().copied().collect()),
+        );
+        let index = push(
+            &mut bin,
+            &mut views,
+            &indices
+                .iter()
+                .flat_map(|i| i.to_ne_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let image_views: Vec<usize> = if spec.uri.is_some() {
+            Vec::new()
+        } else {
+            spec.pngs
+                .iter()
+                .map(|png| push(&mut bin, &mut views, png))
+                .collect()
+        };
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let (component, kind, count) = spec.uvs.unwrap_or((5126, "VEC2", 4));
+        let attributes = match spec.uvs {
+            Some(_) => {
+                format!(r#"{{"POSITION":{position},"NORMAL":{normal},"TEXCOORD_0":{uv}}}"#)
+            }
+            None => format!(r#"{{"POSITION":{position},"NORMAL":{normal}}}"#),
+        };
+        let accessors = [
+            format!(r#"{{"bufferView":{position},"componentType":5126,"count":4,"type":"VEC3"}}"#),
+            format!(r#"{{"bufferView":{normal},"componentType":5126,"count":4,"type":"VEC3"}}"#),
+            format!(
+                r#"{{"bufferView":{uv},"componentType":{component},"count":{count},"type":"{kind}"}}"#
+            ),
+            format!(r#"{{"bufferView":{index},"componentType":5123,"count":6,"type":"SCALAR"}}"#),
+        ]
+        .join(",");
+        let images = if let Some(uri) = spec.uri {
+            spec.pngs
+                .iter()
+                .map(|_| format!(r#"{{"uri":"{uri}","mimeType":"{}"}}"#, spec.mime))
+                .collect::<Vec<String>>()
+                .join(",")
+        } else {
+            spec.pngs
+                .iter()
+                .zip(image_views.iter())
+                .map(|(_, view)| format!(r#"{{"bufferView":{view},"mimeType":"{}"}}"#, spec.mime))
+                .collect::<Vec<String>>()
+                .join(",")
+        };
+        let samplers = match &spec.sampler {
+            Some((text, _)) => format!(r#""samplers":[{text}],"#),
+            None => String::new(),
+        };
+        let mut texture_fields: Vec<String> = Vec::new();
+        if let Some(source) = spec.source {
+            texture_fields.push(format!(r#""source":{source}"#));
+        }
+        if let Some((_, index)) = &spec.sampler {
+            texture_fields.push(format!(r#""sampler":{index}"#));
+        }
+        let textures = format!(r#"[{{{}}}]"#, texture_fields.join(","));
+        let tex_coord = match spec.tex_coord {
+            Some(set) => format!(r#","texCoord":{set}"#),
+            None => String::new(),
+        };
+        let base = format!(
+            r#""baseColorTexture":{{"index":{}{tex_coord}}}"#,
+            spec.texture
+        );
+        let views_json = views
+            .iter()
+            .map(|(offset, length)| {
+                format!(r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{length}}}"#)
+            })
+            .collect::<Vec<String>>()
+            .join(",");
+        let json = format!(
+            concat!(
+                r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"#,
+                r#""meshes":[{{"primitives":[{{"attributes":{attributes},"indices":{index},"material":0}}]}}],"#,
+                r#""materials":[{{"pbrMetallicRoughness":{{{base}}}}}],"#,
+                r#"{samplers}"textures":{textures},"images":[{images}],"#,
+                r#""accessors":[{accessors}],"bufferViews":[{views_json}],"buffers":[{{"byteLength":{length}}}]}}"#
+            ),
+            attributes = attributes,
+            index = index,
+            base = base,
+            samplers = samplers,
+            textures = textures,
+            images = images,
+            accessors = accessors,
+            views_json = views_json,
+            length = bin.len(),
+        );
+        glb(&json, &bin)
+    }
+
+    // The web component's own texture fixture: a quad with TEXCOORD_0, an 8x8
+    // PNG whose 2x2-texel cells alternate red and blue, and a sampler asking
+    // for clamp wrapping, LINEAR magnification and LINEAR_MIPMAP_LINEAR
+    // minification. Every texel is checked, and the four around the centre are
+    // two of each colour - what a LINEAR sample there averages into purple.
+    //
+    // MUT:gltf-texture-channels-swapped - swapping the decoded R and B bytes
+    // reds the texel assertions (the checker has red and blue cells).
+    #[test]
+    fn the_texture_fixture_reads_its_eight_by_eight_checker() {
+        let model = read_glb(include_bytes!("../scenes/texture.glb")).unwrap();
+        assert!(model.skin.is_none(), "the quad carries no skin");
+        assert_eq!(model.mesh.positions.len(), 4);
+        assert_eq!(model.mesh.positions[0], [-1.0, -1.0, 0.0]);
+        assert_eq!(model.mesh.normals, vec![[0.0, 0.0, 1.0]; 4]);
+        assert_eq!(
+            model.mesh.uvs,
+            vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+        );
+        assert_eq!(model.mesh.indices, vec![0, 2, 1, 1, 2, 3]);
+        let texture = model.texture.unwrap();
+        assert_eq!((texture.width, texture.height), (8, 8));
+        assert_eq!(texture.pixels.len(), 8 * 8 * 4);
+        let texel = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 8 + x) * 4;
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&texture.pixels[at..at + 4]);
+            out
+        };
+        for y in 0..8 {
+            for x in 0..8 {
+                let expected = if ((x / 2) + (y / 2)) % 2 == 0 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
+                assert_eq!(texel(x, y), expected, "texel ({x}, {y})");
+            }
+        }
+        let around_centre = [texel(3, 3), texel(4, 3), texel(3, 4), texel(4, 4)];
+        assert_eq!(
+            around_centre
+                .iter()
+                .filter(|texel| **texel == [255, 0, 0, 255])
+                .count(),
+            2,
+            "two red texels around the centre"
+        );
+        assert_eq!(
+            around_centre
+                .iter()
+                .filter(|texel| **texel == [0, 0, 255, 255])
+                .count(),
+            2,
+            "and two blue ones"
+        );
+        assert_eq!(texture.sampler.wrap_s, Wrap::ClampToEdge);
+        assert_eq!(texture.sampler.wrap_t, Wrap::ClampToEdge);
+        assert_eq!(texture.sampler.mag_filter, Filter::Linear);
+        assert_eq!(texture.sampler.min_filter, MinFilter::LinearMipmapLinear);
+        assert!(texture.sampler.min_filter.mipmapped());
+    }
+
+    // minipng widens the other eight-bit PNG colour types to RGBA8 too: a
+    // colour-type-2 (RGB) image gains an opaque alpha, so an RGB image in a
+    // glb's images array reaches `texImage2D` in the one layout it takes.
+    //
+    // MUT:png-rgba8-conversion-dropped — skipping convert_to_rgba8bpc leaves
+    // twelve packed RGB bytes and reds the RGBA8 length self-check.
+    #[test]
+    fn an_rgb_png_is_widened_to_rgba8() {
+        let rgb = png_colour(2, 2, 2, 0, |x, y| match (x, y) {
+            (0, 0) => vec![255, 0, 0],
+            (1, 0) => vec![0, 255, 0],
+            (0, 1) => vec![0, 0, 255],
+            _ => vec![255, 255, 255],
+        });
+        let spec = TexSpec {
+            pngs: vec![rgb],
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(
+            texture.pixels,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255
+            ]
+        );
+    }
+
+    // And a colour-type-0 (grey) sample is repeated on R, G and B with an
+    // opaque alpha, byte for byte in the fixture's row order.
+    //
+    // MUT:png-rgba8-conversion-dropped — the packed grey bytes are four long
+    // and red this assertion through the RGBA8 length self-check as well.
+    #[test]
+    fn a_grey_png_is_widened_to_rgba8() {
+        let grey = png_colour(2, 2, 0, 0, |x, y| {
+            vec![match (x, y) {
+                (0, 0) => 0,
+                (1, 0) => 85,
+                (0, 1) => 170,
+                _ => 255,
+            }]
+        });
+        let spec = TexSpec {
+            pngs: vec![grey],
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(
+            texture.pixels,
+            vec![
+                0, 0, 0, 255, 85, 85, 85, 255, 170, 170, 170, 255, 255, 255, 255, 255
+            ]
+        );
+    }
+
+    // A texture that names no sampler takes the specification's answer:
+    // repeat wrapping and auto filtering, which is REPEAT + LINEAR_MIPMAP_LINEAR
+    // + LINEAR. A reader that defaulted the min filter to plain LINEAR would
+    // leave a file whose sampler is omitted without the mip chain it implies.
+    //
+    // MUT:sampler-default-plain-linear - defaulting min_filter to Linear reds
+    // the default assertion and mipmapped().
+    #[test]
+    fn a_missing_sampler_takes_the_specifications_defaults() {
+        let spec = TexSpec {
+            sampler: None,
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!(texture.sampler, Sampler::default());
+        assert_eq!(texture.sampler.wrap_s, Wrap::Repeat);
+        assert_eq!(texture.sampler.wrap_t, Wrap::Repeat);
+        assert_eq!(texture.sampler.min_filter, MinFilter::LinearMipmapLinear);
+        assert_eq!(texture.sampler.mag_filter, Filter::Linear);
+        // And a sampler that writes only one field keeps the defaults for the
+        // other three.
+        let spec = TexSpec {
+            sampler: Some((r#"{"wrapS":33071}"#.to_owned(), 0)),
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!(texture.sampler.wrap_s, Wrap::ClampToEdge);
+        assert_eq!(texture.sampler.wrap_t, Wrap::Repeat);
+        assert_eq!(texture.sampler.min_filter, MinFilter::LinearMipmapLinear);
+        assert_eq!(texture.sampler.mag_filter, Filter::Linear);
+    }
+
+    // Every wrap value and both plain filters glTF names are read as
+    // themselves, including a file that mixes clamp on one axis with repeat on
+    // the other.
+    #[test]
+    fn every_sampler_wrap_and_plain_filter_is_read() {
+        let cases = [
+            (
+                r#"{"wrapS":33071,"wrapT":33071,"magFilter":9728,"minFilter":9728}"#,
+                Wrap::ClampToEdge,
+                Wrap::ClampToEdge,
+                Filter::Nearest,
+                MinFilter::Nearest,
+            ),
+            (
+                r#"{"wrapS":10497,"wrapT":33071,"magFilter":9729,"minFilter":9729}"#,
+                Wrap::Repeat,
+                Wrap::ClampToEdge,
+                Filter::Linear,
+                MinFilter::Linear,
+            ),
+            (
+                r#"{"wrapS":33071,"wrapT":10497,"magFilter":9728,"minFilter":9987}"#,
+                Wrap::ClampToEdge,
+                Wrap::Repeat,
+                Filter::Nearest,
+                MinFilter::LinearMipmapLinear,
+            ),
+        ];
+        for (text, wrap_s, wrap_t, mag, min) in cases {
+            let spec = TexSpec {
+                sampler: Some((text.to_owned(), 0)),
+                ..TexSpec::default()
+            };
+            let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+            assert_eq!(texture.sampler.wrap_s, wrap_s, "{text}");
+            assert_eq!(texture.sampler.wrap_t, wrap_t, "{text}");
+            assert_eq!(texture.sampler.mag_filter, mag, "{text}");
+            assert_eq!(texture.sampler.min_filter, min, "{text}");
+        }
+    }
+
+    // All four mipmapped minification filters are distinct values, not folded
+    // into one another: each is its own enum variant and each answers mipmapped.
+    //
+    // MUT:min-filter-ignores-mipmap - reading only the nearest/linear bit reds
+    // the four-way assertion (9984 and 9986 would both read Nearest).
+    #[test]
+    fn each_mipmapped_min_filter_is_its_own_value() {
+        let cases = [
+            (9984, MinFilter::NearestMipmapNearest),
+            (9985, MinFilter::LinearMipmapNearest),
+            (9986, MinFilter::NearestMipmapLinear),
+            (9987, MinFilter::LinearMipmapLinear),
+        ];
+        for (value, expected) in cases {
+            let text = format!(r#"{{"minFilter":{value}}}"#);
+            let spec = TexSpec {
+                sampler: Some((text, 0)),
+                ..TexSpec::default()
+            };
+            let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+            assert_eq!(texture.sampler.min_filter, expected, "{value}");
+            assert!(expected.mipmapped(), "{value} asks for a mip chain");
+        }
+        assert!(!MinFilter::Nearest.mipmapped());
+        assert!(!MinFilter::Linear.mipmapped());
+    }
+
+    // The chain from material to pixels: pbrMetallicRoughness.baseColorTexture
+    // names a texture, that texture's source names an image, and the pixels are
+    // that image's. Two same-sized images of different colours make every link
+    // of the chain observable: a reader that decoded image 0, or that ignored
+    // source, would answer green instead of blue.
+    //
+    // MUT:gltf-texture-source-ignored - always decoding images[0] reds this.
+    #[test]
+    fn the_material_chain_reads_the_texture_and_image_it_names() {
+        let first = png_of(2, 2, 0, |_, _| [0, 255, 0, 255]);
+        let second = png_of(2, 2, 0, |_, _| [0, 0, 255, 255]);
+        let spec = TexSpec {
+            pngs: vec![first, second],
+            source: Some(1),
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!(texture.pixels, [0u8, 0, 255, 255].repeat(4));
+        // And with source 0, the same file answers the first image.
+        let spec = TexSpec {
+            pngs: vec![
+                png_of(2, 2, 0, |_, _| [0, 255, 0, 255]),
+                png_of(2, 2, 0, |_, _| [0, 0, 255, 255]),
+            ],
+            source: Some(0),
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!(texture.pixels, [0u8, 255, 0, 255].repeat(4));
+        // A primitive that names no material reads no texture at all.
+        let bytes = tex_glb(&TexSpec::default());
+        let without = blank(&bytes, r#","material":0"#);
+        assert!(read_glb(&without).unwrap().texture.is_none());
+    }
+
+    // An image named by a uri is a second file beside the glb. The component
+    // fetches the glb's bytes and resolves no other URL, so this is refused by
+    // name rather than fetched partly or drawn black.
+    //
+    // MUT:external-uri-accepted - ignoring the uri branch reds this (the image
+    // has no bufferView and would be reported as missing data instead).
+    #[test]
+    fn an_external_image_uri_is_refused_by_name() {
+        let spec = TexSpec {
+            uri: Some("albedo.png"),
+            ..TexSpec::default()
+        };
+        let error = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert_eq!(error, GlbError::ExternalImage(0, "albedo.png".into()));
+        assert_eq!(
+            error.to_string(),
+            r#"image 0 is written as a uri ("albedo.png"); this reader reads the PNG embedded in the glb's bufferView"#
+        );
+    }
+
+    // Only image/png is decoded. A JPEG or WebP image is legal glTF and a later
+    // slice; today it is refused by its own mimeType, before its bytes are read.
+    //
+    // MUT:mime-unchecked - dropping the mime comparison makes the PNG bytes
+    // decode and reds this.
+    #[test]
+    fn a_non_png_mime_type_is_refused_by_name() {
+        for mime in ["image/jpeg", "image/webp", "image/ktx2", ""] {
+            let spec = TexSpec {
+                mime,
+                ..TexSpec::default()
+            };
+            assert_eq!(
+                read_glb(&tex_glb(&spec)).unwrap_err(),
+                GlbError::UnsupportedMime(0, mime.to_owned()),
+                "{mime:?}"
+            );
+        }
+    }
+
+    // Adam7 interlacing is not decoded. The interlace byte is read from IHDR
+    // here, before minipng is called, so the refusal names the interlace rather
+    // than the decoder's own error.
+    //
+    // MUT:interlace-unchecked - dropping the IHDR interlace test lets minipng
+    // answer UnsupportedInterlace inside Png(0, ...) and reds this.
+    #[test]
+    fn an_interlaced_png_is_refused_by_name() {
+        let spec = TexSpec {
+            pngs: vec![png_of(2, 2, 1, |_, _| [255, 0, 0, 255])],
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::Interlaced(0)
+        );
+    }
+
+    // A side past MAX_TEXTURE is refused from the PNG's header, before the
+    // texel buffer is allocated; a side of exactly MAX_TEXTURE is read.
+    //
+    // MUT:max-texture-unchecked - dropping the size comparison decodes the
+    // 1025-wide image and reds the unwrap_err() here.
+    // MUT:max-texture-literal - lowering MAX_TEXTURE to 512 keeps the two
+    // sides of the comparison consistent and would stay green; the literal
+    // assertions below red it.
+    #[test]
+    fn an_image_larger_than_the_budget_is_refused_by_name() {
+        assert_eq!(MAX_TEXTURE, 1024, "the budget's own literal");
+        let wide = png_of(MAX_TEXTURE + 1, 1, 0, |_, _| [255, 255, 255, 255]);
+        let spec = TexSpec {
+            pngs: vec![wide],
+            ..TexSpec::default()
+        };
+        let error = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert_eq!(
+            error,
+            GlbError::TooLargeImage(0, MAX_TEXTURE + 1, 1, MAX_TEXTURE)
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "image 0 is {}x1; this reader decodes at most {MAX_TEXTURE}x{MAX_TEXTURE}",
+                MAX_TEXTURE + 1
+            )
+        );
+        assert!(
+            error.to_string().contains("at most 1024x1024"),
+            "the refusal's message spells the budget literally: {error}"
+        );
+        let fits = png_of(MAX_TEXTURE, 1, 0, |_, _| [255, 0, 0, 255]);
+        let spec = TexSpec {
+            pngs: vec![fits],
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!((texture.width, texture.height), (MAX_TEXTURE, 1));
+        // The height is checked too, not only the width.
+        let tall = png_of(1, MAX_TEXTURE + 1, 0, |_, _| [255, 0, 0, 255]);
+        let spec = TexSpec {
+            pngs: vec![tall],
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::TooLargeImage(0, 1, MAX_TEXTURE + 1, MAX_TEXTURE)
+        );
+    }
+
+    // A baseColorTexture with no TEXCOORD_0 cannot be sampled: every vertex
+    // would read one texel. The pair is refused together rather than drawn as a
+    // flat colour.
+    //
+    // MUT:texture-without-uv-accepted - dropping the has_uv check reds this.
+    #[test]
+    fn a_base_color_texture_without_texcoord_is_refused_by_name() {
+        let spec = TexSpec {
+            uvs: None,
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::TextureWithoutUv
+        );
+        assert!(
+            read_glb(&tex_glb(&TexSpec::default()))
+                .unwrap()
+                .texture
+                .is_some(),
+            "the same file with TEXCOORD_0 carries its texture"
+        );
+    }
+
+    // TEXCOORD_0 has one pair a vertex: a shorter array would make the GPU skip
+    // the whole draw, and a longer one means the coordinates and positions are
+    // not the same vertex stream.
+    //
+    // MUT:uv-count-unchecked - dropping the length check reds this.
+    #[test]
+    fn a_texcoord_array_with_fewer_vertices_than_the_mesh_is_refused() {
+        let spec = TexSpec {
+            uvs: Some((5126, "VEC2", 3)),
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::UvVertexCount(3, 4)
+        );
+    }
+
+    // The other direction: five pairs for four vertices. A check written as
+    // `uvs.len() < positions.len()` would let this file through and bind an
+    // attribute array longer than the vertex stream it is drawn with.
+    //
+    // MUT:uv-longer-array-accepted - `!=` narrowed to `<` accepts five pairs for
+    // four vertices and reds the unwrap_err() here.
+    #[test]
+    fn a_texcoord_array_with_more_vertices_than_the_mesh_is_refused() {
+        let spec = TexSpec {
+            uvs: Some((5126, "VEC2", 5)),
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::UvVertexCount(5, 4)
+        );
+    }
+
+    // TEXCOORD_0 is VEC2 FLOAT. A normalised u8 pair would be read as one f32
+    // pair by the width table alone (half the vertices), and a VEC3's first
+    // eight bytes as a VEC2 - so the declared pair is checked first.
+    //
+    // MUT:uv-type-unchecked - dropping the declared-pair check reds this.
+    #[test]
+    fn a_texcoord_accessor_that_is_not_vec2_f32_is_refused_by_name() {
+        for (component, kind) in [(5121, "VEC2"), (5126, "VEC3")] {
+            let spec = TexSpec {
+                uvs: Some((component, kind, 4)),
+                ..TexSpec::default()
+            };
+            assert_eq!(
+                read_glb(&tex_glb(&spec)).unwrap_err(),
+                GlbError::UnsupportedAccessor(2, format!("TEXCOORD_0 {kind} {component}"))
+            );
+        }
+    }
+
+    // Two different ways an image is not a decodable PNG: bytes that are not a
+    // PNG at all (named by signature), and a valid IHDR whose data never comes
+    // (named by the decoder's own refusal).
+    #[test]
+    fn a_png_that_does_not_decode_is_refused_by_name() {
+        let spec = TexSpec {
+            pngs: vec![b"not a png at all".to_vec()],
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::NotPng(0, *b"not ")
+        );
+        let mut truncated = png_of(2, 2, 0, |_, _| [255, 0, 0, 255]);
+        truncated.truncate(33); // signature and IHDR, and not one IDAT byte
+        let spec = TexSpec {
+            pngs: vec![truncated],
+            ..TexSpec::default()
+        };
+        let error = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert!(matches!(error, GlbError::Png(0, _)), "{error:?}");
+    }
+
+    // The RGBA8 length self-check. minipng cannot produce a short buffer (its
+    // own contract), so the guard is pinned directly: it is what stands between
+    // a decoder change and uploading fewer than width*height*4 bytes.
+    //
+    // MUT:rgba8-length-unchecked - returning the buffer unchecked reds the
+    // unwrap_err() here.
+    #[test]
+    fn the_rgba8_length_self_check_refuses_a_short_buffer() {
+        assert_eq!(
+            rgba8_len_checked(0, 2, 2, vec![0u8; 15]).unwrap_err(),
+            GlbError::ImageLength(0, 15, 2, 2, 16)
+        );
+        assert_eq!(
+            rgba8_len_checked(0, 2, 2, vec![0u8; 15])
+                .unwrap_err()
+                .to_string(),
+            "image 0 decodes to 15 bytes; 2x2 RGBA8 is 16"
+        );
+        assert_eq!(
+            rgba8_len_checked(0, 2, 2, vec![7u8; 16]).unwrap(),
+            vec![7u8; 16]
+        );
+    }
+
+    // A wrap mode or filter this reader does not implement is refused by name
+    // rather than passed to GL as whatever the number happened to be. In
+    // particular a fractional value is not truncated into a valid constant.
+    //
+    // MUT:wrap-unknown-accepted - mapping an unknown wrap to Repeat reds the
+    // 33648 case; MUT:filter-value-truncated - casting the number to usize reds
+    // the 10497.5 case.
+    #[test]
+    fn a_sampler_value_this_reader_does_not_implement_is_refused_by_name() {
+        for (text, expected) in [
+            (r#"{"wrapS":33648}"#, GlbError::UnsupportedWrap(0, 33648.0)),
+            (r#"{"wrapT":33648}"#, GlbError::UnsupportedWrap(0, 33648.0)),
+            (
+                r#"{"wrapS":10497.5}"#,
+                GlbError::UnsupportedWrap(0, 10497.5),
+            ),
+            (
+                r#"{"magFilter":9987}"#,
+                GlbError::UnsupportedFilter(0, "magFilter", 9987.0),
+            ),
+            (
+                r#"{"minFilter":9730}"#,
+                GlbError::UnsupportedFilter(0, "minFilter", 9730.0),
+            ),
+        ] {
+            let spec = TexSpec {
+                sampler: Some((text.to_owned(), 0)),
+                ..TexSpec::default()
+            };
+            assert_eq!(read_glb(&tex_glb(&spec)).unwrap_err(), expected, "{text}");
+        }
+    }
+
+    // Every index on the chain that names nothing is refused by name: the
+    // material's texture, the texture's source, the texture's sampler.
+    #[test]
+    fn a_texture_index_that_names_nothing_is_refused_by_name() {
+        let spec = TexSpec {
+            texture: 1,
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::TextureMissing(0, 1)
+        );
+        let spec = TexSpec {
+            source: None,
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::ImageSource(0)
+        );
+        let spec = TexSpec {
+            source: Some(1),
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::ImageMissing(0, 1)
+        );
+        let spec = TexSpec {
+            sampler: Some((r#"{}"#.to_owned(), 1)),
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::SamplerMissing(0, 1)
+        );
+    }
+
+    // The five branches that have no happy-path counterpart: a material index
+    // past the materials list, a baseColorTexture with no index, an image with
+    // no bufferView, an image bufferView past the views list, and an image
+    // bufferView whose range ends past the BIN chunk. Each names what it could
+    // not resolve.
+    //
+    // MUT:material-missing-accepted — a missing material answered as no texture
+    // reds the first assertion. MUT:texture-index-missing-defaulted — a missing
+    // index defaulted to 0 reds the second. MUT:image-without-data-defaulted —
+    // a missing bufferView defaulted to 0 reds the third.
+    // MUT:image-view-missing-defaulted — a missing view replaced by an empty
+    // one reds the fourth. MUT:image-buffer-overflow-accepted — an image range
+    // past the BIN answered as an empty slice reds the fifth.
+    #[test]
+    fn the_five_texture_chain_refusals_are_each_named() {
+        let error = read_glb(&texture_json(r#""material":0"#, r#""material":1"#)).unwrap_err();
+        assert_eq!(error, GlbError::MaterialMissing(1));
+        assert_eq!(error.to_string(), "material 1 does not exist");
+
+        let error = read_glb(&texture_json(
+            r#""baseColorTexture":{"index":0}"#,
+            r#""baseColorTexture":{}"#,
+        ))
+        .unwrap_err();
+        assert_eq!(error, GlbError::TextureIndex(0));
+        assert_eq!(
+            error.to_string(),
+            "material 0's baseColorTexture names no texture index"
+        );
+
+        let error = read_glb(&texture_json(
+            r#""bufferView":4,"mimeType""#,
+            r#""mimeType""#,
+        ))
+        .unwrap_err();
+        assert_eq!(error, GlbError::ImageWithoutData(0));
+        assert_eq!(error.to_string(), "image 0 has no bufferView");
+
+        let error = read_glb(&texture_json(
+            r#""bufferView":4,"mimeType""#,
+            r#""bufferView":9,"mimeType""#,
+        ))
+        .unwrap_err();
+        assert_eq!(error, GlbError::ImageView(0, 9));
+
+        let error =
+            read_glb(&texture_json(r#""byteLength":332"#, r#""byteLength":999"#)).unwrap_err();
+        assert_eq!(error, GlbError::ImageBuffer(0, 1139, 472));
+        assert_eq!(
+            error.to_string(),
+            "image 0's bufferView ends at byte 1139 and the binary chunk is 472 bytes"
+        );
+    }
+
+    // A field that is present and is not a non-negative integer is refused by
+    // name: reading it as absent would silently take the default (`material` 0,
+    // `texCoord` 0, the sampler default, texture 0, bufferView 0) and draw a
+    // different image than the file names.
+    //
+    // MUT:malformed-material-read-as-absent — the material field read with
+    // `Json::as_usize` again (silent default) reds the material rows.
+    // MUT:malformed-texcoord-read-as-absent — the texCoord field read with
+    // `Json::as_usize` again reds the texCoord rows.
+    // MUT:malformed-texcoord-fraction-truncated — `integer` without its
+    // `fract() == 0.0` test reads 1.5 as 1 and reds the 1.5 row.
+    // MUT:malformed-negative-index-truncated — turning a negative index into 0
+    // reds the -1 row.
+    // MUT:malformed-sampler-read-as-absent — the sampler field read with
+    // `Json::as_usize` again reds the sampler rows.
+    // MUT:malformed-source-read-as-absent — the source field read with
+    // `Json::as_usize` again reds the source rows.
+    // MUT:malformed-buffer-view-read-as-absent — the bufferView field read with
+    // `Json::as_usize` again reds the bufferView row.
+    // MUT:malformed-sampler-value-read-as-absent — a non-number sampler field
+    // read as absent (the old `field()`) reds the wrap/filter rows.
+    #[test]
+    fn a_present_but_malformed_texture_field_is_refused_by_name() {
+        let cases = [
+            (
+                r#""baseColorTexture":{"index":0}"#,
+                r#""baseColorTexture":{"index":0,"texCoord":1.5}"#,
+                "baseColorTexture.texCoord",
+            ),
+            (
+                r#""baseColorTexture":{"index":0}"#,
+                r#""baseColorTexture":{"index":0,"texCoord":-1}"#,
+                "baseColorTexture.texCoord",
+            ),
+            (r#""material":0"#, r#""material":0.5"#, "material"),
+            (r#""sampler":0"#, r#""sampler":0.5"#, "texture.sampler"),
+            (r#""wrapS":33071"#, r#""wrapS":"33071""#, "sampler.wrapS"),
+            (r#""source":0"#, r#""source":0.5"#, "texture.source"),
+            (
+                r#""bufferView":4"#,
+                r#""bufferView":0.5"#,
+                "image.bufferView",
+            ),
+            (r#""wrapT":33071"#, r#""wrapT":null"#, "sampler.wrapT"),
+            (
+                r#""minFilter":9987"#,
+                r#""minFilter":"9987""#,
+                "sampler.minFilter",
+            ),
+            (
+                r#""magFilter":9729"#,
+                r#""magFilter":true"#,
+                "sampler.magFilter",
+            ),
+            (r#""material":0"#, r#""material":-1"#, "material"),
+            (r#""sampler":0"#, r#""sampler":-1"#, "texture.sampler"),
+            (r#""source":0"#, r#""source":-1"#, "texture.source"),
+        ];
+        for (from, to, field) in cases {
+            let error = read_glb(&texture_json(from, to)).unwrap_err();
+            assert_eq!(error, GlbError::Malformed(field), "{from:?} -> {to:?}");
+            assert!(
+                error.to_string().contains(field),
+                "the message names {field}: {error}"
+            );
+        }
+    }
+
+    // baseColorTexture.texCoord names the UV set it samples. This reader
+    // carries TEXCOORD_0 only, so a texture naming another set is refused
+    // rather than sampled from the wrong coordinates; texCoord 0 is read.
+    //
+    // MUT:texcoord-set-ignored - dropping the texCoord check reds this.
+    #[test]
+    fn a_base_color_texture_naming_another_uv_set_is_refused() {
+        let spec = TexSpec {
+            tex_coord: Some(1),
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::TexCoordSet(0, 1)
+        );
+        let spec = TexSpec {
+            tex_coord: Some(0),
+            ..TexSpec::default()
+        };
+        assert!(read_glb(&tex_glb(&spec)).unwrap().texture.is_some());
+    }
+
+    // read_mesh is the geometry-only half: it reads TEXCOORD_0 and decodes no
+    // image, so a glb past the texture budget is still a mesh.
+    #[test]
+    fn the_geometry_only_reader_reads_the_uvs_and_decodes_no_image() {
+        let mesh = read_mesh(include_bytes!("../scenes/texture.glb")).unwrap();
+        assert_eq!(mesh.uvs.len(), 4);
+        let wide = png_of(MAX_TEXTURE + 1, 1, 0, |_, _| [255, 255, 255, 255]);
+        let bytes = tex_glb(&TexSpec {
+            pngs: vec![wide],
+            ..TexSpec::default()
+        });
+        assert_eq!(read_mesh(&bytes).unwrap().uvs.len(), 4);
+        assert!(matches!(
+            read_glb(&bytes).unwrap_err(),
+            GlbError::TooLargeImage(0, _, _, _)
+        ));
     }
 }

@@ -20,6 +20,9 @@ ignore = []
 # 编码/解码核心同理（H.264/H.265/AAC 一律否决）——AGPL / GPL / LGPL 不在此列即为拒绝。
 allow = [
     "MIT",
+    # Zero-Clause BSD（无署名条款、无 copyleft）：`minipng`，midori-web 在
+    # wasm32-wasip2 上解码 glb 内嵌 PNG 的那一个依赖（见 packages/midori-web/src/gltf.rs）。
+    "0BSD",
     # MIT No Attribution（去掉署名条款的 MIT，OSI 认可，无 copyleft）：wgpu 的缓冲区编码库
     # `encase` 一族（encase / encase_derive / encase_derive_impl）经 Bevy 无条件进入依赖树。
     "MIT-0",

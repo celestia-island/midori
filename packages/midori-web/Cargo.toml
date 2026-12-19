@@ -22,6 +22,12 @@ midori-scene = { workspace = true }
 midori-anim-core = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+# A glb's embedded PNGs, decoded to RGBA8 inside the component. `minipng` has
+# no dependencies at all, is 0BSD, and needs no allocator (the caller passes
+# the buffer), so it keeps the `wasm32-wasip2` closure free of the png crate's
+# decoder chain. What it does not read, this reader refuses by name; see
+# `gltf::decode_png_rgba8`.
+minipng = "^1"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The WIT bindings and the platform that drives them. Taken from git until the

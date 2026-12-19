@@ -29,6 +29,26 @@ pub mod consts {
     pub const FRAGMENT_SHADER: u32 = 0x8B30;
     pub const COMPILE_STATUS: u32 = 0x8B81;
     pub const LINK_STATUS: u32 = 0x8B82;
+    // -- textures: the one base-colour sampler this program reads.
+    pub const TEXTURE_2D: u32 = 0x0DE1;
+    /// `TEXTURE0` — the registry value `activeTexture` takes, not the unit
+    /// index: the WIT op hands its argument straight to GL.
+    pub const TEXTURE0: u32 = 0x84C0;
+    pub const TEXTURE_MIN_FILTER: u32 = 0x2801;
+    pub const TEXTURE_MAG_FILTER: u32 = 0x2800;
+    pub const TEXTURE_WRAP_S: u32 = 0x2802;
+    pub const TEXTURE_WRAP_T: u32 = 0x2803;
+    pub const NEAREST: u32 = 0x2600;
+    pub const LINEAR: u32 = 0x2601;
+    pub const NEAREST_MIPMAP_NEAREST: u32 = 0x2700;
+    pub const LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
+    pub const NEAREST_MIPMAP_LINEAR: u32 = 0x2702;
+    pub const LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
+    pub const CLAMP_TO_EDGE: u32 = 0x812F;
+    pub const REPEAT: u32 = 0x2901;
+    pub const RGBA: u32 = 0x1908;
+    pub const RGBA8: u32 = 0x8058;
+    pub const UNSIGNED_BYTE: u32 = 0x1401;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,12 +69,69 @@ impl Handle {
 pub const MORPH_LOCATION: u32 = 2;
 
 /// The attribute location of a skin's four joint indices (`a_joints0`) and of
-/// its four weights (`a_weights0`): the two slots right after the morph deltas.
-/// A WebGL 2 context guarantees sixteen attribute slots, so 0..=7 leaves eight
-/// for the textures, tangents and colours this crate does not read yet.
+/// its four weights (`a_weights0`): the two slots right after the morph deltas,
+/// 6 and 7. A WebGL 2 context guarantees sixteen attribute slots; the slot
+/// above this pair is the texture coordinates at 8 (`UV_LOCATION`), and the
+/// seven above that (9..=15) are tangents and colours this crate does not read
+/// yet.
 pub const JOINTS_LOCATION: u32 = MORPH_LOCATION + crate::gltf::MAX_MORPH as u32;
 /// The attribute location of a skin's four weights (`a_weights0`).
 pub const WEIGHTS_LOCATION: u32 = JOINTS_LOCATION + 1;
+
+/// The attribute location of `a_uv0`, the base-colour texture's coordinates:
+/// `WEIGHTS_LOCATION + 1`, which is 8: position 0, normal 1, the four morph
+/// deltas 2..=5, the joint indices 6 and the weights 7 are all below it. The
+/// shader spells it in a layout qualifier and the glsl tests read this constant
+/// to cross-check them, exactly as they do for the morph and skin slots. A
+/// WebGL 2 context guarantees sixteen attribute slots, so seven (9..=15) remain
+/// for tangents and colours.
+pub const UV_LOCATION: u32 = WEIGHTS_LOCATION + 1;
+
+/// One `vertexAttribPointer` call's arguments: the location the shader reads,
+/// how many components a vertex has there, whether they are normalised (never
+/// here), and the stride and byte offset into the bound buffer.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VertexAttrib {
+    pub(crate) location: u32,
+    pub(crate) size: u32,
+    pub(crate) normalized: bool,
+    pub(crate) stride: u32,
+    pub(crate) offset: u32,
+}
+
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+impl VertexAttrib {
+    const fn new(location: u32, size: u32, stride: u32) -> VertexAttrib {
+        VertexAttrib {
+            location,
+            size,
+            normalized: false,
+            stride,
+            offset: 0,
+        }
+    }
+}
+
+// The one attribute table both `host::wit` (which passes these numbers to the
+// platform's `webgl_vertex_attrib_pointer`) and the recorder (which logs them
+// for the tests) read. A test that pins a slot therefore pins the numbers the
+// host gives GL, not a copy typed into the test.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const POSITION_ATTRIB: VertexAttrib = VertexAttrib::new(0, 3, 12);
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const NORMAL_ATTRIB: VertexAttrib = VertexAttrib::new(1, 3, 12);
+/// `a_morph{slot}`: three `f32` at `MORPH_LOCATION + slot`.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const fn morph_attrib(slot: u32) -> VertexAttrib {
+    VertexAttrib::new(MORPH_LOCATION + slot, 3, 12)
+}
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const JOINTS_ATTRIB: VertexAttrib = VertexAttrib::new(JOINTS_LOCATION, 4, 16);
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const WEIGHTS_ATTRIB: VertexAttrib = VertexAttrib::new(WEIGHTS_LOCATION, 4, 16);
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) const UV_ATTRIB: VertexAttrib = VertexAttrib::new(UV_LOCATION, 2, 8);
 
 /// What the renderer needs from a GL context. One method per WIT op it calls,
 /// with the handle types this crate owns.
@@ -66,14 +143,19 @@ pub trait Gl {
     fn buffer(&self, target: u32, bytes: &[u8], usage: u32) -> Handle;
     /// Build the VAO: position at 0, normal at 1, each morph delta at
     /// `MORPH_LOCATION + its slot`, the joint indices at `JOINTS_LOCATION` and
-    /// the weights at `WEIGHTS_LOCATION` when the mesh carries a skin. A slot
+    /// the weights at `WEIGHTS_LOCATION` when the mesh carries a skin, and the
+    /// texture coordinates at `UV_LOCATION` when it carries `TEXCOORD_0`. A slot
     /// the mesh does not have is left disabled, and GL's default for a
     /// DISABLED attribute is the constant `(0, 0, 0, 1)` for every slot — so
     /// a disabled `a_joints0` reads `(0,0,0,1)` and its `.w` names joint **1**
     /// while a disabled `a_weights0` weighs `.w` at 1. `draw_frame` therefore
     /// uploads the identity in EVERY `u_joints` slot, not just the first: the
     /// slot a skinless draw happens to name is then the identity whatever it
-    /// is, and no stale matrix from an earlier draw is reachable.
+    /// is, and no stale matrix from an earlier draw is reachable. The same
+    /// default makes a disabled `a_uv0` read `(0,0,0,1)`, i.e. the coordinate
+    /// `(0,0)` — harmless because a mesh with no coordinates has no texture to
+    /// sample either (the reader refuses that pairing), so every draw of it
+    /// samples the 1×1 white fallback, which is white at every coordinate.
     fn vertex_array(
         &self,
         positions: Handle,
@@ -81,7 +163,37 @@ pub trait Gl {
         indices: Handle,
         morphs: &[Handle],
         skin: Option<(Handle, Handle)>,
+        uv: Option<Handle>,
     ) -> Handle;
+    /// `createTexture()`.
+    fn create_texture(&self) -> Handle;
+    /// `activeTexture(unit)`, where `unit` is a `TEXTURE0 + n` constant — the
+    /// registry value, not the index: the WIT op hands it to `gl.activeTexture`
+    /// unchanged, and the host would get `activeTexture(0)` (an `INVALID_ENUM`)
+    /// from a unit index.
+    fn active_texture(&self, unit: u32);
+    /// `bindTexture(target, texture)`.
+    fn bind_texture(&self, target: u32, texture: Handle);
+    /// `texImage2D(target, level, internalformat, width, height, border, format,
+    /// type, pixels)`. `pixels` is RGBA8 in row-major order for the one call
+    /// this crate makes.
+    #[allow(clippy::too_many_arguments)]
+    fn tex_image_2d(
+        &self,
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: i32,
+        kind: u32,
+        pixels: &[u8],
+    );
+    /// `texParameteri(target, pname, param)`.
+    fn tex_parameter_i(&self, target: u32, pname: u32, param: i32);
+    /// `generateMipmap(target)`.
+    fn generate_mipmap(&self, target: u32);
     fn clear(&self, color: [f32; 4]);
     fn use_program(&self, program: Handle);
     fn bind_vertex_array(&self, array: Handle);
@@ -96,6 +208,139 @@ pub trait Gl {
     fn read_center_pixel(&self, width: u32, height: u32) -> [u8; 4];
 }
 
+/// A texture uploaded once: RGBA8 texels, the sampler's parameters applied, and
+/// whether a mip chain was generated.
+#[allow(missing_docs)] // a field or variant is its own name
+pub struct TextureOnGpu {
+    pub handle: Handle,
+    pub width: u32,
+    pub height: u32,
+    /// True for the 1×1 white fallback a mesh with no base-colour texture
+    /// carries; false when the bytes came from the file. `boot` publishes this
+    /// distinction as `data-texture`.
+    pub fallback: bool,
+    /// Whether `generateMipmap` ran, i.e. whether the min filter samples a mip
+    /// level (a texture whose min filter is a mipmap one and that has no mip
+    /// chain is incomplete in GL and samples black).
+    pub mipmapped: bool,
+}
+
+impl TextureOnGpu {
+    /// The 1×1 opaque white texture a mesh with no base-colour texture binds to
+    /// unit 0: clamp wrapping, LINEAR both ways, no mip chain. White at every
+    /// coordinate is what lets the one program sample a `sampler2D`
+    /// unconditionally — no branch, no condition uniform — while an untextured
+    /// draw still gets its document colour through `u_base_color_factor`.
+    pub fn white(gl: &dyn Gl) -> TextureOnGpu {
+        let mut texture = TextureOnGpu::upload_rgba(
+            gl,
+            1,
+            1,
+            &[255, 255, 255, 255],
+            crate::gltf::Sampler {
+                wrap_s: crate::gltf::Wrap::ClampToEdge,
+                wrap_t: crate::gltf::Wrap::ClampToEdge,
+                min_filter: crate::gltf::MinFilter::Linear,
+                mag_filter: crate::gltf::Filter::Linear,
+            },
+        );
+        texture.fallback = true;
+        texture
+    }
+
+    /// Upload a decoded texture: one `texImage2D` of RGBA8 bytes at level 0,
+    /// its four `texParameteri` values, and `generateMipmap` when the min
+    /// filter asks for a mip chain.
+    pub fn upload(gl: &dyn Gl, texture: &crate::gltf::Texture) -> TextureOnGpu {
+        TextureOnGpu::upload_rgba(
+            gl,
+            texture.width,
+            texture.height,
+            &texture.pixels,
+            texture.sampler,
+        )
+    }
+
+    fn upload_rgba(
+        gl: &dyn Gl,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        sampler: crate::gltf::Sampler,
+    ) -> TextureOnGpu {
+        // Unit 0 is the one unit this program samples, and the texture is bound
+        // there while its parameters are set: `texParameteri` and
+        // `generateMipmap` both act on the texture bound to the ACTIVE unit.
+        gl.active_texture(consts::TEXTURE0);
+        let handle = gl.create_texture();
+        gl.bind_texture(consts::TEXTURE_2D, handle);
+        gl.tex_image_2d(
+            consts::TEXTURE_2D,
+            0,
+            consts::RGBA8 as i32,
+            width as i32,
+            height as i32,
+            0,
+            consts::RGBA as i32,
+            consts::UNSIGNED_BYTE,
+            pixels,
+        );
+        let wrap = |wrap: crate::gltf::Wrap| match wrap {
+            crate::gltf::Wrap::Repeat => consts::REPEAT,
+            crate::gltf::Wrap::ClampToEdge => consts::CLAMP_TO_EDGE,
+        };
+        gl.tex_parameter_i(
+            consts::TEXTURE_2D,
+            consts::TEXTURE_WRAP_S,
+            wrap(sampler.wrap_s) as i32,
+        );
+        gl.tex_parameter_i(
+            consts::TEXTURE_2D,
+            consts::TEXTURE_WRAP_T,
+            wrap(sampler.wrap_t) as i32,
+        );
+        gl.tex_parameter_i(
+            consts::TEXTURE_2D,
+            consts::TEXTURE_MIN_FILTER,
+            min_filter_of(sampler.min_filter) as i32,
+        );
+        gl.tex_parameter_i(
+            consts::TEXTURE_2D,
+            consts::TEXTURE_MAG_FILTER,
+            mag_filter_of(sampler.mag_filter) as i32,
+        );
+        let mipmapped = sampler.min_filter.mipmapped();
+        if mipmapped {
+            gl.generate_mipmap(consts::TEXTURE_2D);
+        }
+        TextureOnGpu {
+            handle,
+            width,
+            height,
+            fallback: false,
+            mipmapped,
+        }
+    }
+}
+
+fn mag_filter_of(filter: crate::gltf::Filter) -> u32 {
+    match filter {
+        crate::gltf::Filter::Nearest => consts::NEAREST,
+        crate::gltf::Filter::Linear => consts::LINEAR,
+    }
+}
+
+fn min_filter_of(filter: crate::gltf::MinFilter) -> u32 {
+    match filter {
+        crate::gltf::MinFilter::Nearest => consts::NEAREST,
+        crate::gltf::MinFilter::Linear => consts::LINEAR,
+        crate::gltf::MinFilter::NearestMipmapNearest => consts::NEAREST_MIPMAP_NEAREST,
+        crate::gltf::MinFilter::LinearMipmapNearest => consts::LINEAR_MIPMAP_NEAREST,
+        crate::gltf::MinFilter::NearestMipmapLinear => consts::NEAREST_MIPMAP_LINEAR,
+        crate::gltf::MinFilter::LinearMipmapLinear => consts::LINEAR_MIPMAP_LINEAR,
+    }
+}
+
 /// A mesh uploaded once and drawn many times.
 #[allow(missing_docs)] // a field or variant is its own name
 pub struct MeshOnGpu {
@@ -104,7 +349,11 @@ pub struct MeshOnGpu {
     pub index_type: u32,
     /// How many morph targets the VAO binds: the mesh's first `MAX_MORPH`.
     pub morph_count: usize,
-    /// Every buffer the VAO reads: position, normal, indices, then the deltas.
+    /// The base-colour texture this mesh's draws sample on unit 0: the file's
+    /// own, or the 1×1 white fallback when it names none.
+    pub texture: TextureOnGpu,
+    /// Every buffer the VAO reads: position, normal, indices, the morph deltas,
+    /// the skin's two when present, and the UV pair when present.
     _buffers: Vec<Handle>,
 }
 
@@ -112,8 +361,15 @@ impl MeshOnGpu {
     /// Upload a mesh once: two vertex buffers, one buffer per morph target
     /// (at most `MAX_MORPH`; `read_mesh` refuses more by name, so a longer
     /// list can only be a hand-built `Mesh`, and the shader has no slot for
-    /// it), an index buffer, and a VAO binding them.
-    pub fn upload(gl: &dyn Gl, mesh: &crate::Mesh) -> MeshOnGpu {
+    /// it), an index buffer, the skin's and UV attributes when the mesh carries
+    /// them, and a VAO binding them. `texture` is the file's base-colour image;
+    /// `None` uploads the 1×1 white fallback so the program's sampler is always
+    /// complete.
+    pub fn upload(
+        gl: &dyn Gl,
+        mesh: &crate::Mesh,
+        texture: Option<&crate::gltf::Texture>,
+    ) -> MeshOnGpu {
         let positions: Vec<f32> = mesh
             .positions
             .iter()
@@ -190,18 +446,41 @@ impl MeshOnGpu {
         } else {
             None
         };
-        let vertex_array = gl.vertex_array(p, n, i, &morphs, skin);
+        // TEXCOORD_0: two f32 a vertex, bound at `UV_LOCATION` when the mesh
+        // carries the attribute. A mesh with none leaves it disabled; GL then
+        // reads `(0,0,0,1)` for the slot, i.e. the coordinate `(0,0)`, which is
+        // harmless because such a mesh has no texture either.
+        let uv = if mesh.uvs.is_empty() {
+            None
+        } else {
+            let bytes: Vec<u8> = mesh
+                .uvs
+                .iter()
+                .flatten()
+                .flat_map(|coordinate| coordinate.to_ne_bytes())
+                .collect();
+            Some(gl.buffer(consts::ARRAY_BUFFER, &bytes, consts::STATIC_DRAW))
+        };
+        let vertex_array = gl.vertex_array(p, n, i, &morphs, skin, uv);
+        let texture = match texture {
+            Some(texture) => TextureOnGpu::upload(gl, texture),
+            None => TextureOnGpu::white(gl),
+        };
         let mut buffers = vec![p, n, i];
         buffers.extend(morphs);
         if let Some((joints, weights)) = skin {
             buffers.push(joints);
             buffers.push(weights);
         }
+        if let Some(uv) = uv {
+            buffers.push(uv);
+        }
         MeshOnGpu {
             vertex_array,
             index_count: mesh.indices.len(),
             index_type,
             morph_count,
+            texture,
             _buffers: buffers,
         }
     }
@@ -213,6 +492,9 @@ pub struct Program {
     pub handle: Handle,
     pub model: Handle,
     pub view_projection: Handle,
+    /// `u_base_color_factor`: the vec4 the document's `color` gives a draw.
+    pub base_color_factor: Handle,
+    /// `u_base_color`: the `sampler2D` on texture unit 0 every draw binds.
     pub base_color: Handle,
     pub metallic: Handle,
     pub roughness: Handle,
@@ -251,6 +533,7 @@ impl Program {
             handle,
             model: at("u_model")?,
             view_projection: at("u_view_projection")?,
+            base_color_factor: at("u_base_color_factor")?,
             base_color: at("u_base_color")?,
             metallic: at("u_metallic")?,
             roughness: at("u_roughness")?,
@@ -293,7 +576,7 @@ pub fn draw_frame(
             continue;
         };
         gl.uniform_matrix(program.model, &crate::math::Mat4(draw.model).to_columns());
-        gl.uniform_4f(program.base_color, draw.base_color);
+        gl.uniform_4f(program.base_color_factor, draw.base_color);
         gl.uniform_1f(program.metallic, draw.metallic);
         gl.uniform_1f(program.roughness, draw.roughness);
         gl.bind_vertex_array(mesh.vertex_array);
@@ -327,6 +610,18 @@ pub fn draw_frame(
                 .unwrap_or(crate::math::Mat4::IDENTITY.0);
             gl.uniform_matrix(*location, &crate::math::Mat4(columns).to_columns());
         }
+        // The base-colour texture on unit 0, and its unit number in every
+        // draw: the program is shared, so a draw that skipped this would sample
+        // whatever the previous one left bound (or unit 0 before any draw,
+        // which is the incomplete texture — opaque black). Every mesh carries
+        // one, the file's own or the 1×1 white fallback, so the fragment stage
+        // has no branch and no "is there a texture" uniform. The UV slot of a
+        // mesh with no TEXCOORD_0 reads GL's disabled-attribute constant
+        // `(0,0,0,1)`, i.e. coordinate `(0,0)`, which on the 1×1 white texture
+        // is white.
+        gl.active_texture(consts::TEXTURE0);
+        gl.bind_texture(consts::TEXTURE_2D, mesh.texture.handle);
+        gl.uniform_1i(program.base_color, 0);
         gl.draw_elements(mesh.index_count, mesh.index_type);
     }
 }
@@ -420,22 +715,72 @@ pub mod recorder {
             i: Handle,
             morphs: &[Handle],
             skin: Option<(Handle, Handle)>,
+            uv: Option<Handle>,
         ) -> Handle {
             self.push(format!("vertexArray {p:?} {n:?} {i:?}"));
-            // One line per morph slot the VAO enables, with its location, so
-            // a test can count the slots bound against the shader's four.
-            for (slot, buffer) in morphs.iter().enumerate() {
+            // One line per `vertexAttribPointer`: the location the shader
+            // reads, the component count, the normalised flag, the stride, the
+            // byte offset and the buffer. The numbers come from the same table
+            // `host::wit` passes to the platform, so a test pins what the host
+            // gives GL.
+            let record = |attrib: VertexAttrib, buffer: Handle| {
                 self.push(format!(
-                    "attrib {} {buffer:?}",
-                    MORPH_LOCATION as usize + slot
+                    "attrib {} {} {} {} {} {buffer:?}",
+                    attrib.location, attrib.size, attrib.normalized, attrib.stride, attrib.offset
                 ));
+            };
+            record(POSITION_ATTRIB, p);
+            record(NORMAL_ATTRIB, n);
+            for (slot, buffer) in morphs.iter().enumerate() {
+                record(morph_attrib(slot as u32), *buffer);
             }
-            // And the skin's two slots, at the numbers the shader spells.
             if let Some((joints, weights)) = skin {
-                self.push(format!("attrib {JOINTS_LOCATION} {joints:?}"));
-                self.push(format!("attrib {WEIGHTS_LOCATION} {weights:?}"));
+                record(JOINTS_ATTRIB, joints);
+                record(WEIGHTS_ATTRIB, weights);
+            }
+            if let Some(uv) = uv {
+                record(UV_ATTRIB, uv);
             }
             self.mint()
+        }
+        fn create_texture(&self) -> Handle {
+            self.push("createTexture".to_owned());
+            self.mint()
+        }
+        fn active_texture(&self, unit: u32) {
+            self.push(format!("activeTexture {unit:#x}"));
+        }
+        fn bind_texture(&self, target: u32, texture: Handle) {
+            self.push(format!("bindTexture {target:#x} {texture:?}"));
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn tex_image_2d(
+            &self,
+            target: u32,
+            level: i32,
+            internal_format: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+            format: i32,
+            kind: u32,
+            pixels: &[u8],
+        ) {
+            // The byte count plus the sum of the bytes: a texture uploaded from
+            // the wrong image has the same length (two checker images of one
+            // size do) but almost never the same sum, and a test that read only
+            // the length would call it green.
+            let sum: u64 = pixels.iter().map(|byte| u64::from(*byte)).sum();
+            self.push(format!(
+                "texImage2D {target:#x} level={level} internal={internal_format:#x} {width}x{height} border={border} format={format:#x} kind={kind:#x} len={} sum={sum}",
+                pixels.len()
+            ));
+        }
+        fn tex_parameter_i(&self, target: u32, pname: u32, param: i32) {
+            self.push(format!("texParameteri {target:#x} {pname:#x} {param}"));
+        }
+        fn generate_mipmap(&self, target: u32) {
+            self.push(format!("generateMipmap {target:#x}"));
         }
         fn clear(&self, color: [f32; 4]) {
             self.push(format!("clear {color:?}"));
@@ -499,6 +844,13 @@ mod tests {
             .collect()
     }
 
+    /// One `vertexAttribPointer` line as the recorder writes it: the location,
+    /// the component count, `normalized = false`, the stride, `offset = 0`, and
+    /// the buffer handle.
+    fn attrib_line(location: u32, size: u32, stride: u32, buffer: u64) -> String {
+        format!("attrib {location} {size} false {stride} 0 Handle({buffer})")
+    }
+
     /// Every morph weight the log shows uploaded, in order: the `uniform1f`
     /// lines on the program's four `u_morph` locations, as numbers.
     fn morph_uploads(r: &recorder::Recorder, program: &Program) -> Vec<f32> {
@@ -532,12 +884,13 @@ mod tests {
         let mesh = crate::Mesh {
             positions: vec![[0.0; 3]; 3],
             normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![],
             indices: vec![0, 1, 2],
             morph_targets: vec![],
             joints: vec![],
             weights: vec![],
         };
-        let gpu = MeshOnGpu::upload(&r, &mesh);
+        let gpu = MeshOnGpu::upload(&r, &mesh, None);
         let frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
         draw_frame(&r, &program, &frame, &[("morph.glb", &gpu)]);
         assert_eq!(r.draws(), 1, "one model, one draw");
@@ -606,7 +959,7 @@ mod tests {
     fn a_morph_buffer_carries_the_target_s_delta_not_the_base_positions() {
         let r = recorder::Recorder::default();
         let mesh = morph_mesh();
-        MeshOnGpu::upload(&r, &mesh);
+        MeshOnGpu::upload(&r, &mesh, None);
         let buffers = lines_starting(&r, "buffer");
         // position, normal, indices, tall, wide
         assert_eq!(buffers.len(), 5, "{buffers:?}");
@@ -651,7 +1004,7 @@ mod tests {
         let r = recorder::Recorder::default();
         let mut wide = morph_mesh();
         wide.indices = vec![0, 1, 70_000];
-        let gpu = MeshOnGpu::upload(&r, &wide);
+        let gpu = MeshOnGpu::upload(&r, &wide, None);
         assert_eq!(gpu.index_type, consts::UNSIGNED_INT, "u32 index type");
         assert_eq!(gpu.index_count, 3);
         let buffers = lines_starting(&r, "buffer");
@@ -664,7 +1017,7 @@ mod tests {
         let r = recorder::Recorder::default();
         let narrow = morph_mesh();
         assert!(narrow.indices.iter().all(|&i| i <= u16::MAX as u32));
-        let gpu = MeshOnGpu::upload(&r, &narrow);
+        let gpu = MeshOnGpu::upload(&r, &narrow, None);
         assert_eq!(gpu.index_type, consts::UNSIGNED_SHORT);
         assert!(
             lines_starting(&r, "buffer")[2].contains(&format!("{} ", narrow.indices.len() * 2)),
@@ -686,7 +1039,7 @@ mod tests {
         let r = recorder::Recorder::default();
         let mesh = morph_mesh();
         assert_eq!(mesh.morph_targets.len(), 2, "the fixture has two targets");
-        let gpu = MeshOnGpu::upload(&r, &mesh);
+        let gpu = MeshOnGpu::upload(&r, &mesh, None);
         assert_eq!(gpu.morph_count, 2);
         // position, normal, indices, tall, wide: three buffers would be a
         // mesh whose deltas were never uploaded.
@@ -699,20 +1052,23 @@ mod tests {
         assert_eq!(
             lines_starting(&r, "attrib"),
             vec![
-                "attrib 2 Handle(4)".to_owned(),
-                "attrib 3 Handle(5)".to_owned()
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(2, 3, 12, 4),
+                attrib_line(3, 3, 12, 5),
             ],
-            "two of the four slots, at 2 and 3, each on its own buffer"
+            "position and normal, then two of the four morph slots at 2 and 3"
         );
         // The mesh with no target binds none.
         let plain = crate::Mesh {
             morph_targets: vec![],
             ..morph_mesh()
         };
-        MeshOnGpu::upload(&r, &plain);
+        let plain_r = recorder::Recorder::default();
+        MeshOnGpu::upload(&plain_r, &plain, None);
         assert_eq!(
-            lines_starting(&r, "attrib").len(),
-            2,
+            lines_starting(&plain_r, "attrib"),
+            vec![attrib_line(0, 3, 12, 1), attrib_line(1, 3, 12, 2)],
             "and still only the two"
         );
     }
@@ -729,7 +1085,7 @@ mod tests {
     fn every_draw_sets_all_four_morph_uniforms_even_the_zeros() {
         let r = recorder::Recorder::default();
         let program = Program::link(&r).unwrap();
-        let gpu = MeshOnGpu::upload(&r, &morph_mesh());
+        let gpu = MeshOnGpu::upload(&r, &morph_mesh(), None);
         // Link looks the four locations up by the names the shader spells.
         for slot in 0..crate::gltf::MAX_MORPH {
             assert!(
@@ -782,14 +1138,26 @@ mod tests {
         let mesh = crate::Mesh {
             positions: vec![[0.0; 3]; 3],
             normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![],
             indices: vec![0, 1, 2],
             morph_targets: vec![delta; crate::gltf::MAX_MORPH + 2],
             joints: vec![],
             weights: vec![],
         };
-        let gpu = MeshOnGpu::upload(&r, &mesh);
+        let gpu = MeshOnGpu::upload(&r, &mesh, None);
         assert_eq!(gpu.morph_count, crate::gltf::MAX_MORPH);
-        assert_eq!(lines_starting(&r, "attrib").len(), crate::gltf::MAX_MORPH);
+        assert_eq!(
+            lines_starting(&r, "attrib"),
+            vec![
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(2, 3, 12, 4),
+                attrib_line(3, 3, 12, 5),
+                attrib_line(4, 3, 12, 6),
+                attrib_line(5, 3, 12, 7),
+            ],
+            "position, normal and four of the six targets"
+        );
         // position, normal, indices and four deltas — not six.
         assert_eq!(
             lines_starting(&r, "buffer").len(),
@@ -847,14 +1215,16 @@ mod tests {
         let mesh = skinned_mesh();
         assert_eq!(mesh.joints.len(), mesh.weights.len(), "one row a vertex");
         assert_eq!(mesh.joints.len(), 4);
-        MeshOnGpu::upload(&r, &mesh);
+        MeshOnGpu::upload(&r, &mesh, None);
         assert_eq!(
             lines_starting(&r, "attrib"),
             vec![
-                format!("attrib {} Handle(4)", JOINTS_LOCATION),
-                format!("attrib {} Handle(5)", WEIGHTS_LOCATION),
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(JOINTS_LOCATION, 4, 16, 4),
+                attrib_line(WEIGHTS_LOCATION, 4, 16, 5),
             ],
-            "the two skin slots, each on its own buffer"
+            "position and normal, then the two skin slots on their own buffers"
         );
         let buffers = lines_starting(&r, "buffer");
         assert_eq!(
@@ -887,15 +1257,72 @@ mod tests {
         // And a mesh with no skin binds neither slot (it does bind its morph
         // slots, so this is not a VAO that enabled nothing at all).
         let r = recorder::Recorder::default();
-        MeshOnGpu::upload(&r, &morph_mesh());
+        MeshOnGpu::upload(&r, &morph_mesh(), None);
         let attribs = lines_starting(&r, "attrib");
-        assert_eq!(attribs.len(), crate::gltf::MAX_MORPH - 2, "{attribs:?}");
+        assert_eq!(
+            attribs,
+            vec![
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(2, 3, 12, 4),
+                attrib_line(3, 3, 12, 5),
+            ],
+            "the plain mesh has no skin slot"
+        );
         assert!(
-            attribs
-                .iter()
-                .all(|line| !line.contains(&format!("attrib {JOINTS_LOCATION} "))
-                    && !line.contains(&format!("attrib {WEIGHTS_LOCATION} "))),
+            attribs.iter().all(
+                |line| !line.starts_with(&format!("attrib {JOINTS_LOCATION} "))
+                    && !line.starts_with(&format!("attrib {WEIGHTS_LOCATION} "))
+            ),
             "the plain mesh binds neither skin slot: {attribs:?}"
+        );
+    }
+
+    // One `vertexAttribPointer` per enabled slot, each with the size, stride
+    // and offset that slot's data has: three f32 for position, normal and each
+    // morph delta (12 bytes a vertex), four for the joint indices and weights
+    // (16 bytes), and two for the UV pair (8 bytes), none normalised and none
+    // offset into its buffer. A slot bound with another slot's stride reads
+    // the next vertex's components into this one.
+    //
+    // MUT:position-attrib-stride — POSITION_ATTRIB stride 12 -> 16 reds slot 0.
+    // MUT:normal-attrib-stride — NORMAL_ATTRIB stride 12 -> 16 reds slot 1.
+    // MUT:morph-attrib-stride — morph_attrib's stride 12 -> 16 reds slots 2/3.
+    // MUT:joint-attrib-stride — JOINTS_ATTRIB stride 16 -> 12 reds slot 6.
+    // MUT:uv-attrib-size-stride — UV_ATTRIB (2, 8) -> (3, 12) reds slot 8.
+    #[test]
+    fn the_vao_binds_every_attribute_with_its_own_size_stride_and_offset() {
+        let r = recorder::Recorder::default();
+        let delta = |positions: Vec<[f32; 3]>| crate::gltf::MorphTarget {
+            name: None,
+            positions,
+            normals: vec![],
+        };
+        let mesh = crate::Mesh {
+            positions: vec![[0.0; 3]; 3],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            morph_targets: vec![
+                delta(vec![[0.0, 1.0, 0.0]; 3]),
+                delta(vec![[1.0, 0.0, 0.0]; 3]),
+            ],
+            joints: vec![[0, 1, 0, 0]; 3],
+            weights: vec![[0.5, 0.5, 0.0, 0.0]; 3],
+        };
+        MeshOnGpu::upload(&r, &mesh, None);
+        assert_eq!(
+            lines_starting(&r, "attrib"),
+            vec![
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(2, 3, 12, 4),
+                attrib_line(3, 3, 12, 5),
+                attrib_line(6, 4, 16, 6),
+                attrib_line(7, 4, 16, 7),
+                attrib_line(8, 2, 8, 8),
+            ],
+            "position, normal, two morph deltas, joints, weights and uv, each with its own size/stride"
         );
     }
 
@@ -914,7 +1341,7 @@ mod tests {
     fn every_draw_sets_the_whole_palette_and_the_identity_past_it() {
         let r = recorder::Recorder::default();
         let program = Program::link(&r).unwrap();
-        let gpu = MeshOnGpu::upload(&r, &skinned_mesh());
+        let gpu = MeshOnGpu::upload(&r, &skinned_mesh(), None);
         let mut frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
         assert_eq!(frame.draws.len(), 1);
         let first = crate::math::Mat4::trs([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]).0;
@@ -944,6 +1371,307 @@ mod tests {
         assert!(
             two.iter().all(|matrix| *matrix == identity),
             "a draw with no palette is the identity everywhere"
+        );
+    }
+
+    // A textured mesh uploads a fourth vertex buffer for TEXCOORD_0 (bound at
+    // slot 8), then the texture itself: one createTexture, activeTexture on
+    // TEXTURE0, bindTexture, one texImage2D of the file's decoded RGBA8 bytes
+    // at level 0 with an RGBA8 internal format, the sampler's four
+    // texParameteri values, and generateMipmap because the file's min filter is
+    // LINEAR_MIPMAP_LINEAR.
+    //
+    // MUT:upload-skips-uv-buffer — passing None to vertex_array reds the attrib
+    // line. MUT:active-texture-uses-unit-index — activeTexture with a unit index
+    // (0, not 0x84c0) reds the unit assertion.
+    #[test]
+    fn a_textured_mesh_uploads_its_uvs_and_its_sampler() {
+        let r = recorder::Recorder::default();
+        let model = crate::gltf::read_glb(include_bytes!("../scenes/texture.glb")).unwrap();
+        let texture = model.texture.clone().unwrap();
+        let gpu = MeshOnGpu::upload(&r, &model.mesh, Some(&texture));
+        assert!(!gpu.texture.fallback, "the file's own texture");
+        assert_eq!((gpu.texture.width, gpu.texture.height), (8, 8));
+        assert!(gpu.texture.mipmapped);
+        // position, normal, indices, then the UV pair: four buffers.
+        let buffers = lines_starting(&r, "buffer");
+        assert_eq!(buffers.len(), 4, "{buffers:?}");
+        let uv_q: f32 = model.mesh.uvs.iter().flatten().map(|v| v * v).sum();
+        assert!(
+            buffers[3].ends_with(&format!("q={uv_q:.3}")),
+            "the fourth buffer is the UV pair ({uv_q}): {}",
+            buffers[3]
+        );
+        assert_eq!(
+            lines_starting(&r, "attrib"),
+            vec![
+                attrib_line(0, 3, 12, 1),
+                attrib_line(1, 3, 12, 2),
+                attrib_line(8, 2, 8, 4),
+            ],
+            "position and normal, then the UV attribute at slot 8 (two floats a vertex)"
+        );
+        assert_eq!(lines_starting(&r, "createTexture").len(), 1);
+        assert_eq!(
+            lines_starting(&r, "activeTexture"),
+            vec!["activeTexture 0x84c0".to_owned()]
+        );
+        assert_eq!(
+            lines_starting(&r, "bindTexture"),
+            vec![format!("bindTexture 0xde1 {:?}", gpu.texture.handle)]
+        );
+        let sum: u64 = texture.pixels.iter().map(|byte| u64::from(*byte)).sum();
+        assert_eq!(
+            lines_starting(&r, "texImage2D"),
+            vec![format!(
+                "texImage2D 0xde1 level=0 internal=0x8058 8x8 border=0 format=0x1908 kind=0x1401 len=256 sum={sum}"
+            )],
+            "one RGBA8 upload of the decoded bytes"
+        );
+        assert_eq!(
+            lines_starting(&r, "texParameteri"),
+            vec![
+                "texParameteri 0xde1 0x2802 33071".to_owned(),
+                "texParameteri 0xde1 0x2803 33071".to_owned(),
+                "texParameteri 0xde1 0x2801 9987".to_owned(),
+                "texParameteri 0xde1 0x2800 9729".to_owned(),
+            ],
+            "wrap S, wrap T, min filter, mag filter — each its own value"
+        );
+        assert_eq!(
+            lines_starting(&r, "generateMipmap"),
+            vec!["generateMipmap 0xde1".to_owned()],
+            "a mipmapped min filter generates the chain"
+        );
+    }
+
+    // The same upload with a plain min filter: no mip chain, and the sampler's
+    // parameters carry REPEAT (0x2901) and NEAREST (0x2600) where the fixture
+    // carries clamp and linear — every value reachable, not only the ones one
+    // file happens to use.
+    //
+    // MUT:upload-always-generates-mipmaps — dropping the mipmapped() test reds
+    // the empty generateMipmap assertion.
+    #[test]
+    fn a_texture_with_a_plain_min_filter_generates_no_mip_chain() {
+        let r = recorder::Recorder::default();
+        let mesh = crate::Mesh {
+            positions: vec![[0.0; 3]; 3],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            morph_targets: vec![],
+            joints: vec![],
+            weights: vec![],
+        };
+        let texture = crate::gltf::Texture {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 255, 255, 255],
+            sampler: crate::gltf::Sampler {
+                wrap_s: crate::gltf::Wrap::Repeat,
+                wrap_t: crate::gltf::Wrap::Repeat,
+                min_filter: crate::gltf::MinFilter::Linear,
+                mag_filter: crate::gltf::Filter::Nearest,
+            },
+        };
+        let gpu = MeshOnGpu::upload(&r, &mesh, Some(&texture));
+        assert!(!gpu.texture.mipmapped);
+        assert!(
+            lines_starting(&r, "generateMipmap").is_empty(),
+            "{:?}",
+            lines_starting(&r, "generateMipmap")
+        );
+        assert_eq!(
+            lines_starting(&r, "texParameteri"),
+            vec![
+                "texParameteri 0xde1 0x2802 10497".to_owned(),
+                "texParameteri 0xde1 0x2803 10497".to_owned(),
+                "texParameteri 0xde1 0x2801 9729".to_owned(),
+                "texParameteri 0xde1 0x2800 9728".to_owned(),
+            ]
+        );
+    }
+
+    // A mesh whose glb names no base-colour texture gets the 1×1 white fallback:
+    // RGBA8 255,255,255,255, clamp + LINEAR both ways, no mip chain (a min
+    // filter of LINEAR_MIPMAP_LINEAR with no chain is an incomplete texture and
+    // samples black). The fallback flag is what boot publishes as "none".
+    //
+    // MUT:fallback-not-white — uploading [0,0,0,255] reds the sum (1020) assertion,
+    // and a black fallback would darken every untextured scene.
+    #[test]
+    fn a_mesh_with_no_texture_gets_the_white_fallback() {
+        let r = recorder::Recorder::default();
+        let mesh = skinned_mesh();
+        let gpu = MeshOnGpu::upload(&r, &mesh, None);
+        assert!(gpu.texture.fallback);
+        assert_eq!((gpu.texture.width, gpu.texture.height), (1, 1));
+        assert!(!gpu.texture.mipmapped);
+        assert_eq!(
+            lines_starting(&r, "texImage2D"),
+            vec![
+                "texImage2D 0xde1 level=0 internal=0x8058 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum=1020".to_owned()
+            ],
+            "one opaque white texel"
+        );
+        assert_eq!(
+            lines_starting(&r, "texParameteri"),
+            vec![
+                "texParameteri 0xde1 0x2802 33071".to_owned(),
+                "texParameteri 0xde1 0x2803 33071".to_owned(),
+                "texParameteri 0xde1 0x2801 9729".to_owned(),
+                "texParameteri 0xde1 0x2800 9729".to_owned(),
+            ]
+        );
+    }
+
+    // The two wrap axes are separate parameters: clamp on S (33071) and repeat
+    // on T (10497) must reach TEXTURE_WRAP_S (0x2802) and TEXTURE_WRAP_T
+    // (0x2803) respectively. The file fixtures have both axes equal, so only
+    // an asymmetric sampler tells a swapped pair from a correct one.
+    //
+    // MUT:sampler-wrap-axes-swapped — uploading wrap_t to 0x2802 and wrap_s to
+    // 0x2803 reds the first two texParameteri lines.
+    #[test]
+    fn the_two_wrap_axes_take_their_own_parameters() {
+        let r = recorder::Recorder::default();
+        let texture = crate::gltf::Texture {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 255, 255, 255],
+            sampler: crate::gltf::Sampler {
+                wrap_s: crate::gltf::Wrap::ClampToEdge,
+                wrap_t: crate::gltf::Wrap::Repeat,
+                min_filter: crate::gltf::MinFilter::Linear,
+                mag_filter: crate::gltf::Filter::Linear,
+            },
+        };
+        TextureOnGpu::upload(&r, &texture);
+        assert_eq!(
+            lines_starting(&r, "texParameteri"),
+            vec![
+                "texParameteri 0xde1 0x2802 33071".to_owned(),
+                "texParameteri 0xde1 0x2803 10497".to_owned(),
+                "texParameteri 0xde1 0x2801 9729".to_owned(),
+                "texParameteri 0xde1 0x2800 9729".to_owned(),
+            ],
+            "wrap S is clamp, wrap T is repeat, min and mag are linear"
+        );
+    }
+
+    // All six glTF minification filters are six distinct GL constants, and
+    // only the four mipmapped ones generate a mip chain. The reader tests pin
+    // the enum; this pins what leaves for GL: TEXTURE_MIN_FILTER (0x2801) gets
+    // each of 9728..=9987, and generateMipmap runs for the four mipmapped
+    // values and for neither of the two plain ones.
+    //
+    // MUT:min-filter-constant — mapping one arm of min_filter_of to another
+    // constant (e.g. LINEAR_MIPMAP_NEAREST -> LINEAR_MIPMAP_LINEAR) reds that
+    // row's parameter line.
+    // MUT:min-filter-mipmap-flag — answering `mipmapped()` true for Linear
+    // reds that row's `gpu.mipmapped` flag, and the generateMipmap count with it.
+    #[test]
+    fn every_min_filter_reaches_its_own_constant_and_mip_decision() {
+        let cases = [
+            (crate::gltf::MinFilter::Nearest, 9728u32, false),
+            (crate::gltf::MinFilter::Linear, 9729, false),
+            (crate::gltf::MinFilter::NearestMipmapNearest, 9984, true),
+            (crate::gltf::MinFilter::LinearMipmapNearest, 9985, true),
+            (crate::gltf::MinFilter::NearestMipmapLinear, 9986, true),
+            (crate::gltf::MinFilter::LinearMipmapLinear, 9987, true),
+        ];
+        for (min_filter, constant, mipmapped) in cases {
+            let r = recorder::Recorder::default();
+            let texture = crate::gltf::Texture {
+                width: 1,
+                height: 1,
+                pixels: vec![255, 255, 255, 255],
+                sampler: crate::gltf::Sampler {
+                    wrap_s: crate::gltf::Wrap::Repeat,
+                    wrap_t: crate::gltf::Wrap::Repeat,
+                    min_filter,
+                    mag_filter: crate::gltf::Filter::Linear,
+                },
+            };
+            let gpu = TextureOnGpu::upload(&r, &texture);
+            assert_eq!(gpu.mipmapped, mipmapped, "{min_filter:?}");
+            let want = format!("texParameteri 0xde1 0x2801 {constant}");
+            let parameters = lines_starting(&r, "texParameteri");
+            assert!(
+                parameters.contains(&want),
+                "{min_filter:?}: {want:?} not in {parameters:?}"
+            );
+            assert_eq!(
+                lines_starting(&r, "generateMipmap").len(),
+                usize::from(mipmapped),
+                "{min_filter:?}"
+            );
+        }
+    }
+
+    // Every draw binds a texture to unit 0 and sets the sampler's unit to 0:
+    // the program is shared, so a draw that skipped the bind would sample
+    // whatever the previous one left bound (or the incomplete texture before any
+    // draw, which reads opaque black). The draw's colour goes to the factor
+    // uniform, never to the sampler.
+    //
+    // MUT:draw-skips-texture-bind — removing the bind block reds both the bind
+    // count and the sampler-uniform count.
+    #[test]
+    fn every_draw_binds_the_texture_to_unit_zero_and_its_sampler() {
+        let uploads = recorder::Recorder::default();
+        let model = crate::gltf::read_glb(include_bytes!("../scenes/texture.glb")).unwrap();
+        let gpu = MeshOnGpu::upload(&uploads, &model.mesh, model.texture.as_ref());
+        let r = recorder::Recorder::default();
+        let program = Program::link(&r).unwrap();
+        let mut frame = frame_of(&std::fs::read_to_string("scenes/cube-texture.toml").unwrap());
+        assert_eq!(frame.draws.len(), 1, "the fixture draws one model");
+        assert_eq!(frame.draws[0].asset, "texture.glb");
+        assert!(
+            std::path::Path::new("scenes/texture.glb").is_file(),
+            "the scene names a glb beside it, and the file is there"
+        );
+        frame.draws.push(frame.draws[0].clone());
+        draw_frame(&r, &program, &frame, &[("texture.glb", &gpu)]);
+        assert_eq!(r.draws(), 2);
+        assert_eq!(
+            lines_starting(&r, "bindTexture"),
+            vec![
+                format!("bindTexture 0xde1 {:?}", gpu.texture.handle),
+                format!("bindTexture 0xde1 {:?}", gpu.texture.handle),
+            ]
+        );
+        assert_eq!(
+            lines_starting(&r, "activeTexture"),
+            vec!["activeTexture 0x84c0".to_owned(); 2],
+            "TEXTURE0 is the registry value, not a unit index"
+        );
+        let sampler: Vec<String> = r
+            .log()
+            .into_iter()
+            .filter(|line| line.starts_with(&format!("uniform1i {:?} ", program.base_color)))
+            .collect();
+        assert_eq!(sampler.len(), 2, "one sampler upload a draw: {sampler:?}");
+        assert!(
+            sampler.iter().all(|line| line.ends_with(" 0")),
+            "the sampler reads unit 0: {sampler:?}"
+        );
+        assert_eq!(
+            r.log()
+                .iter()
+                .filter(
+                    |line| line.starts_with(&format!("uniform4f {:?} ", program.base_color_factor))
+                )
+                .count(),
+            2,
+            "the draw's colour reaches the factor"
+        );
+        assert!(
+            !r.log()
+                .iter()
+                .any(|line| line.starts_with(&format!("uniform4f {:?} ", program.base_color))),
+            "and never the sampler's location"
         );
     }
 }

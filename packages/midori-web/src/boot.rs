@@ -134,7 +134,10 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
     let asset = crate::asset::glb_url_of(document)?;
     let program = Program::link(&gl)?;
     let model = gltf::read_glb(glb).map_err(|e| format!("{asset}: {e}"))?;
-    let cube = MeshOnGpu::upload(&gl, &model.mesh);
+    // The mesh and its base-colour texture: the glb's own PNG when its material
+    // names one, the 1×1 white fallback otherwise. Both are uploaded once; the
+    // draw loop binds the texture to unit 0 on every frame.
+    let cube = MeshOnGpu::upload(&gl, &model.mesh, model.texture.as_ref());
     let skinning = crate::skin::Skinning::of(model.skin);
     let targets = model.mesh.morph_targets;
     let tracks = crate::tracks::Tracks::of(document);
@@ -276,6 +279,19 @@ fn draw_now() {
                 "data-joints",
                 &state.skinning.len().to_string(),
             );
+            // The base-colour texture the glb carried: `WxH` for a file with one,
+            // `none` for the 1×1 white fallback a textureless glb binds. The
+            // centre pixel proves the picture; this tells a probe whether the
+            // texture arrived at all.
+            let texture = if state.cube.texture.fallback {
+                "none".to_owned()
+            } else {
+                format!("{}x{}", state.cube.texture.width, state.cube.texture.height)
+            };
+            state
+                .gl
+                .platform()
+                .set_attribute(&canvas, "data-texture", &texture);
             // The frame the tracks read, beside the clock: a `clock = "frame"`
             // track answers this number, and a probe that compares the two can
             // tell a frame-clocked scene from a seconds-clocked one.
