@@ -54,6 +54,11 @@ EXIT_UNUSABLE = 2
 # outside this check until it was listed: two of its documents were parsed by
 # `midori-web`'s unit tests as track fixtures and the third only checked for
 # existing, and none of the three went through `midori validate`.
+# The repository root, so the selftest reads the shipped documents wherever
+# it is started from (the justfile and tools/gate.py both run from there, but
+# a person may not).
+REPO = Path(__file__).resolve().parent.parent
+
 SCENES = Path("scenes")
 WEB_SCENES = Path("packages/midori-web/scenes")
 ROOTS = (SCENES, WEB_SCENES)
@@ -71,27 +76,56 @@ def scene_files(roots: Path | Sequence[Path] = ROOTS) -> list[Path]:
     the roots keep the order given, so the default is every example under
     `scenes/` followed by the web component's scenes.
     """
-    if isinstance(roots, (str, Path)):
-        roots = (roots,)
     found: list[Path] = []
-    for root in roots:
-        found.extend(
-            path
-            for path in sorted(Path(root).rglob("*.toml"))
-            if not path.name.endswith(OTHERS)
-        )
+    seen: set[Path] = set()
+    for root in roots_of(roots):
+        for path in sorted(Path(root).rglob("*.toml")):
+            # A root given twice, or two roots one inside the other, must not
+            # make the same document be checked twice: the summary line would
+            # claim six documents where there are three.
+            if path.name.endswith(OTHERS) or path in seen:
+                continue
+            seen.add(path)
+            found.append(path)
     return found
+
+
+def roots_of(roots: Path | Sequence[Path] | None) -> list[Path]:
+    """The roots to walk, in the order given, each named once.
+
+    No roots given (None) means every default root: the examples under
+    scenes/ and the web component's own. A repeat is dropped, so the summary
+    cannot count one document twice.
+    """
+    if roots is None:
+        given: Sequence[Path] = ROOTS
+    elif isinstance(roots, (str, Path)):
+        given = (Path(roots),)
+    else:
+        given = tuple(Path(root) for root in roots)
+    ordered: list[Path] = []
+    for path in given:
+        if path not in ordered:
+            ordered.append(path)
+    return ordered
 
 
 def declared_id(text: str) -> str | None:
     """The scene's own `id`, read the way a reader of the file would see it.
 
-    Only a top-level `id = "..."` counts; `[nodes]` children have their own
-    `id` after a `[[nodes]]` header, and those are not the scene's.
+    Only a top-level `id = "..."` counts: the value has to appear before any
+    table header, because `[window]`, `[camera]` and `[[cameras]]` have an
+    `id`-shaped key of their own and none of them is the scene's. Both quote
+    styles TOML allows are read, since a document may write either.
     """
-    body = text.split("\n[[nodes]]", 1)[0]
-    match = re.search(r'^id\s*=\s*"([^"]+)"', body, re.MULTILINE)
-    return match.group(1) if match else None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            return None  # a table header: nothing above declared the id
+        match = re.match(r"""id\s*=\s*(["'])(.+?)\1""", stripped)
+        if match:
+            return match.group(2)
+    return None
 
 
 def verdict(report: str, binary: str) -> tuple[bool, str]:
@@ -152,12 +186,19 @@ def selftest() -> int:
            "a node id after [[nodes]] is not mistaken for the document id")
     expect(declared_id('schema = 1\n[[nodes]]\nid = "n"\n') is None,
            "a document with no id of its own reports none")
+    # A table's `id` is not the document's, and TOML allows both quote styles.
+    # MUT:table-id-mistaken — reading the first id-shaped line anywhere reds
+    # the first expect below (it answers 'side', a camera's id).
+    expect(declared_id('schema = 1\n[[cameras]]\nid = "side"\n[[nodes]]\nid = "n"\n') is None,
+           "a camera's id before [[nodes]] is not the document's id")
+    expect(declared_id("schema = 1\nid = 'single'\n") == "single",
+           "a single-quoted id is read too")
 
     # `declared_id` reads the web component's turn scene past its comment
     # header and its nodes' ids: the shipped document, not a fixture.
     # MUT:turn-scene-loses-its-id — deleting its `id = "cube-turn"` line reds
     # this (the reader then answers None).
-    turn = (WEB_SCENES / "cube-turn.toml").read_text(encoding="utf-8")
+    turn = (REPO / WEB_SCENES / "cube-turn.toml").read_text(encoding="utf-8")
     expect(declared_id(turn) == "cube-turn", f"the web turn scene's id is read, not {declared_id(turn)!r}")
 
     # `scene_files` skips the checklists beside a scene and keeps everything else.
@@ -195,12 +236,29 @@ def selftest() -> int:
                         Path("packages/midori-web/scenes/cube.toml")],
                f"both roots are walked, the first before the second, each sorted ({found})")
         expect(scene_files(web) == [web / "cube.toml"], "one root is still one root")
+        # Two roots where one contains the other: the same document is under
+        # both, and must still be listed once — otherwise the summary counts
+        # it twice and it is validated twice.
+        # MUT:walk-dedup-dropped — dropping the `seen` test in scene_files reds this.
+        nested = scene_files([base, native])
+        expect(nested == scene_files(base),
+               f"a root inside another does not list its documents twice ({nested})")
 
     # The shipped tree, read through the defaults. This runs from the
     # repository root, which is where the justfile and `tools/gate.py` run it.
     # MUT:native-root-only — ROOTS back to `(SCENES,)` reds both expects below
     # (the turn scene goes missing, and the sum is three short);
     # MUT:web-root-first — `(WEB_SCENES, SCENES)` reds the sum (the order).
+    # The default root list itself, which main() uses when nobody names one:
+    # the delivery path this whole change is about.
+    # MUT:default-single-root — ROOTS down to (SCENES,) reds the first expect.
+    expect(roots_of(None) == [SCENES, WEB_SCENES],
+           f"the default roots are both, in order ({roots_of(None)})")
+    expect(roots_of([SCENES]) == [SCENES], "a named root is the only root")
+    expect(roots_of([SCENES, SCENES, WEB_SCENES]) == [SCENES, WEB_SCENES],
+           "a root named twice is walked once")
+    expect(scene_files([SCENES, SCENES]) == scene_files(SCENES),
+           "a repeated root does not list its documents twice")
     everything = scene_files()
     expect(WEB_SCENES / "cube-turn.toml" in everything,
            "the web component's turn scene is among the documents checked")
@@ -225,7 +283,17 @@ def selftest() -> int:
         root.mkdir()
         (root / "one.toml").write_text('schema = 1\nid = "one"\n')
         fake = base / "midori"
-        fake.write_text("#!/bin/sh\necho 'scene `one` (schema 1): 0 node(s)'\n")
+        # The fake answers with the id the document itself declares, so a tree of
+        # several documents passes the id cross-check and the test is about the
+        # roots, not the fixture. It is Python, not sh: a backtick inside a shell
+        # double-quoted string is command substitution, and the id would be run.
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "lines = open(sys.argv[2], encoding='utf-8').read().splitlines()\n"
+            "name = next(line.split('=', 1)[1].strip().strip(chr(34)) for line in lines if line.startswith('id ='))\n"
+            "print('scene ' + chr(96) + name + chr(96) + ' (schema 1): 0 node(s)')\n"
+        )
         fake.chmod(0o755)
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -234,11 +302,47 @@ def selftest() -> int:
         expect(out.getvalue().rstrip().endswith("scenes-validate: 1 of 1 scene documents validate"),
                out.getvalue())
         expect(f"{root}: 1 scene document(s)" in err.getvalue(), f"each root's count is on stderr, got: {err.getvalue()!r}")
+        # main() with no --root at all: the default path, over a tree whose two
+        # roots each hold one document.
+        # MUT:default-roots-ignored — walking only the first root reds this, and
+        # so does files = per_root[roots[0]] (the total goes to 1).
+        native, web = base / "native", base / "web"
+        native.mkdir()
+        web.mkdir()
+        (native / "one.toml").write_text('schema = 1\nid = "one"\n')
+        (web / "two.toml").write_text('schema = 1\nid = "two"\n')
+        out, err = io.StringIO(), io.StringIO()
+        saved_roots, saved_scenes, saved_web = ROOTS, SCENES, WEB_SCENES
+        try:
+            globals()["SCENES"], globals()["WEB_SCENES"] = native, web
+            globals()["ROOTS"] = (native, web)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                outcome = main(["--binary", str(fake)])
+        finally:
+            globals()["ROOTS"] = saved_roots
+            globals()["SCENES"], globals()["WEB_SCENES"] = saved_scenes, saved_web
+        expect(outcome == EXIT_OK, f"the default roots are green, not {outcome}: {err.getvalue()}")
+        expect(out.getvalue().rstrip().endswith("scenes-validate: 2 of 2 scene documents validate"),
+               f"both default roots are walked ({out.getvalue()!r})")
         empty = base / "nowhere"
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             outcome = main(["--binary", str(fake), "--root", str(empty)])
         expect(outcome == EXIT_FAILED and f"✗ {empty}: no scene documents" in err.getvalue(),
                f"an empty root is refused by name, not {outcome}: {err.getvalue()}")
+        # An empty root beside a full one is still a failure: the hole would be
+        # hidden by the other root's count. MUT:empty-root-beside-full — taking
+        # `empty` out of the return lets this pass.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            outcome = main(["--binary", str(fake), "--root", str(root), "--root", str(empty)])
+        expect(outcome == EXIT_FAILED and f"✗ {empty}: no scene documents" in err.getvalue(),
+               f"an empty root beside a full one is refused, not {outcome}: {err.getvalue()}")
+        # And when every root is empty the summary line must not read like a
+        # pass ("0 of 0 scene documents validate").
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            outcome = main(["--binary", str(fake), "--root", str(empty)])
+        expect(outcome == EXIT_FAILED and "no scene documents under any root" in out.getvalue(),
+               f"an all-empty run says so instead of 0 of 0: {out.getvalue()!r}")
 
     print(f"scenes-validate selftest: {checks} assertions passed", file=sys.stderr)
     return EXIT_OK
@@ -259,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     if not Path(binary).is_file():
         print(f"scenes-validate: {binary} is not there", file=sys.stderr)
         return EXIT_UNUSABLE
-    roots = arguments.root if arguments.root else list(ROOTS)
+    roots = roots_of(arguments.root)
     per_root = {root: scene_files(root) for root in roots}
     files = scene_files(roots)
     for root, found in per_root.items():
@@ -270,6 +374,11 @@ def main(argv: list[str] | None = None) -> int:
     failed = check(binary, files)
     for failure in empty + failed:
         print(f"✗ {failure}", file=sys.stderr)
+    if not files:
+        # "0 of 0 scene documents validate" over a hole reads as a pass to
+        # anyone grepping stdout for the word; say what happened instead.
+        print("scenes-validate: no scene documents under any root")
+        return EXIT_FAILED
     print(f"scenes-validate: {len(files) - len(failed)} of {len(files)} scene documents validate")
     return EXIT_FAILED if empty or failed else EXIT_OK
 

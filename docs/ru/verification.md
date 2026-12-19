@@ -119,7 +119,7 @@ min_correlation = 0.93
 этого дефекта вообще не увидит.
 
 Та же логика породила `tools/scenes_validate.py`, который прогоняет
-`midori validate` по каждому `scenes/**/*.toml`, являющемуся документом сцены, потому
+`midori validate` по каждому `{scenes,packages/midori-web/scenes}/**/*.toml`, являющемуся документом сцены, потому
 что сцена, которую никто не читает, может сгнить на месте. Он пропускает по
 имени `*.still.toml`, `*.board.toml`, `*.av.toml`, `*.session.toml` и
 `*.film.toml`: это документы *рядом* со сценой.

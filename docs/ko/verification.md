@@ -106,7 +106,7 @@ min_correlation = 0.93
 두 카운트 중 하나가 0이 된다; 모델 하나짜리 장면은 그 결함을 아예 볼 수 없다.
 
 같은 논리에서 `tools/scenes_validate.py`가 나왔다. 이것은 장면 문서인 모든
-`scenes/**/*.toml`에 대해 `midori validate`를 실행한다. 아무도 읽지 않는 장면은 제자리에서
+`{scenes,packages/midori-web/scenes}/**/*.toml`에 대해 `midori validate`를 실행한다. 아무도 읽지 않는 장면은 제자리에서
 썩을 수 있기 때문이다. 이름으로 `*.still.toml`, `*.board.toml`, `*.av.toml`,
 `*.session.toml`, `*.film.toml`은 건너뛴다: 그것들은 장면 *옆의* 문서들이다.
 

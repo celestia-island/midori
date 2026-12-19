@@ -101,7 +101,7 @@ min_correlation = 0.93
 الساكن إلى الصفر؛ ومشهد بنموذج واحد لا يستطيع رؤية ذلك العيب أصلًا.
 
 والاستدلال نفسه أنتج `tools/scenes_validate.py`، الذي يشغّل `midori
-validate` على كل `scenes/**/*.toml` يكون مستند مشهد، لأن مشهدًا لا يقرأه أحد يمكن أن يتعفّن في مكانه.
+validate` على كل `{scenes,packages/midori-web/scenes}/**/*.toml` يكون مستند مشهد، لأن مشهدًا لا يقرأه أحد يمكن أن يتعفّن في مكانه.
 وهو يتخطى `*.still.toml` و`*.board.toml` و`*.av.toml` و`*.session.toml` و`*.film.toml`
 بالاسم: فهي مستندات *بجانب* المشهد.
 
