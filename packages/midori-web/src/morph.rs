@@ -219,7 +219,7 @@ mod tests {
             "target = \"shape\"\ntarget_name = \"tall\"\nclock = \"frame\"\n",
             "keys = [[0.0, 0.0], [60.0, 1.0]]\n",
         );
-        let doc = doc(&text);
+        let doc = doc(text);
         let weights =
             |at: crate::tracks::Clock| Morphs::of(&doc).weights_at("shape", at, &tall_wide());
         // Half a second at the reference 60 fps is frame 30: weight 0.5.

@@ -1,0 +1,65 @@
+# A cube that walks, then runs, with a cross-fade between the two poses — the
+# web counterpart of `scenes/anim/gait.toml`. `walk` holds the cube at
+# x = -1.5 and `run` at +1.5. The machine starts on `walk` and switches to
+# `run` at two seconds with a one-second fade, so between 2 s and 3 s the cube
+# is between the two poses.
+#
+# The machine is written above the tracks that name its states: document order
+# is the answer to which machine a state belongs to. The component publishes
+# the playing state as `data-state` and every state's weight as `data-weights`.
+schema = 1
+id = "cube-gait"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "cube"
+kind = "model.gltf"
+[nodes.config]
+asset = "cube.glb"
+
+[[nodes]]
+id = "gait"
+kind = "anim.fsm"
+[nodes.config]
+fade = 1.0
+keys = [["walk", 0.0], ["run", 2.0]]
+
+[[nodes]]
+id = "walk"
+kind = "anim.track"
+[nodes.config]
+target = "cube"
+axis = "x"
+keys = [[0.0, -1.5]]
+state = "walk"
+
+[[nodes]]
+id = "run"
+kind = "anim.track"
+[nodes.config]
+target = "cube"
+axis = "x"
+keys = [[0.0, 1.5]]
+state = "run"

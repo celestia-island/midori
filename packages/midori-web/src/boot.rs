@@ -217,6 +217,24 @@ fn draw_now() {
                 "data-frame",
                 &format!("{}", clock.frame as u32),
             );
+            // The state the machine is in, and the weight of every state: what
+            // a track's `state` is measured against. Empty and empty when the
+            // document has no machine.
+            state.gl.platform().set_attribute(
+                &canvas,
+                "data-state",
+                state.tracks.state_at(at).unwrap_or_default(),
+            );
+            let weights: Vec<String> = state
+                .tracks
+                .weights_at(at)
+                .iter()
+                .map(|(name, weight)| format!("{name}:{weight:.3}"))
+                .collect();
+            state
+                .gl
+                .platform()
+                .set_attribute(&canvas, "data-weights", &weights.join(","));
             let tracked = state
                 .tracks
                 .tracked_position(clock)

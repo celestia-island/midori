@@ -14,14 +14,22 @@
 //!
 //! Every lookup takes a [`Clock`]: elapsed seconds, and the number of the frame
 //! being drawn. A track written with `clock = "frame"` reads the latter.
+//!
+//! A track may name a `state`, and the document's `anim.fsm` says how much of
+//! each state is playing at a moment: the track's share is its weight times its
+//! state's, so the switch between two states is a cross-fade rather than a
+//! snap (`scenes/anim/gait.toml`).
 
 #![forbid(unsafe_code)]
 
 use midori_anim_core::{
-    Axis, Interpolation, Mode, Property, Quaternion, RotationConfig, RotationTrack, TrackClock,
-    TrackConfig, VectorTrack, at_time_with, blend_rotations, normalise, quaternion_of,
+    Axis, Interpolation, Machine, MachineConfig, Mode, Property, Quaternion, RotationConfig,
+    RotationTrack, TrackClock, TrackConfig, VectorTrack, at_time_with, blend_rotations, normalise,
+    quaternion_of,
 };
 use midori_scene::{SceneDocument, parse_config};
+
+use std::collections::BTreeMap;
 
 /// One track, ready to be read at a time.
 #[allow(missing_docs)] // a field or variant is its own name
@@ -45,6 +53,11 @@ pub struct Track {
     /// track answers none of the three Euler axes: it speaks for the whole
     /// orientation, and `scene` lets it win over the Euler answer.
     pub rotation: Option<RotationTrack>,
+    /// The state of the machine this track only plays in. `None` plays
+    /// whatever the machine is doing; with one, the track's share is its
+    /// `weight` times the machine's weight for that state, so a cross-fade
+    /// is a blend rather than a snap.
+    pub state: Option<String>,
     pub weight: f64,
 }
 
@@ -152,6 +165,9 @@ impl From<f64> for Clock {
 pub struct Tracks {
     tracks: Vec<Track>,
     bases: std::collections::BTreeMap<String, Base>,
+    /// The document's `anim.fsm`, if it carries one: the states and the fades
+    /// between them that a track's `state` is weighed against.
+    machine: Option<Machine>,
 }
 
 impl Tracks {
@@ -164,6 +180,7 @@ impl Tracks {
     pub fn of(doc: &SceneDocument) -> Tracks {
         let mut tracks = Vec::new();
         let mut bases = std::collections::BTreeMap::new();
+        let mut machine = None;
         for node in doc.walk() {
             if let Some(transform) = node.transform.as_ref() {
                 bases.insert(
@@ -206,6 +223,7 @@ impl Tracks {
                     keys: config.keys,
                     vector: None,
                     rotation: None,
+                    state: config.state,
                     weight: config.weight,
                 });
             } else if node.kind == "anim.vector" {
@@ -220,6 +238,7 @@ impl Tracks {
                 // becoming three scalars that can be weighted apart.
                 // The Track's own fields mirror the vector's so the blend can
                 // filter by target/property without reaching into the Option.
+                let tracks_state = config.state.clone();
                 let vector = VectorTrack {
                     target: config.target.clone(),
                     property: config.property,
@@ -240,6 +259,7 @@ impl Tracks {
                     keys: Vec::new(),
                     vector: Some(vector),
                     rotation: None,
+                    state: tracks_state,
                     weight: config.weight,
                 });
             } else if node.kind == "anim.rotation" {
@@ -261,6 +281,7 @@ impl Tracks {
                         [key[0], q[0], q[1], q[2], q[3]]
                     })
                     .collect();
+                let tracks_state = config.state.clone();
                 tracks.push(Track {
                     target: config.target.clone(),
                     // The property is Rotation, so the translation predicates
@@ -282,11 +303,34 @@ impl Tracks {
                         weight: config.weight,
                         state: config.state,
                     }),
+                    state: tracks_state,
                     weight: config.weight,
                 });
+            } else if node.kind == "anim.fsm" {
+                let Ok(config) = parse_config::<MachineConfig>(node) else {
+                    continue;
+                };
+                if config.check(node).is_err() {
+                    continue;
+                }
+                // One machine per scene: a second one would make "which state
+                // are we in" a question with two answers. The native mount
+                // refuses the document; this reader keeps the first, as the
+                // native system reads the first and does not care that there
+                // is only one.
+                if machine.is_none() {
+                    machine = Some(Machine {
+                        keys: config.keys,
+                        fade: config.fade,
+                    });
+                }
             }
         }
-        Tracks { tracks, bases }
+        Tracks {
+            tracks,
+            bases,
+            machine,
+        }
     }
 
     /// How many tracks the document carries.
@@ -320,13 +364,45 @@ impl Tracks {
     /// track sits inside the agreeing range.
     pub fn pose_at(&self, node: &str, at: impl Into<Clock>) -> Pose {
         let at = at.into();
+        let states = self.weights_at(at.seconds);
         let base = self.bases.get(node).copied().unwrap_or_default();
         Pose {
-            position: self.blend_axes(node, Property::Position, base.position, at),
-            rotate: self.blend_axes(node, Property::Rotation, base.rotate, at),
-            scale: self.blend_axes(node, Property::Scale, base.scale, at),
-            orientation: self.orientation_at(node, at),
+            position: self.blend_axes(node, Property::Position, base.position, at, &states),
+            rotate: self.blend_axes(node, Property::Rotation, base.rotate, at, &states),
+            scale: self.blend_axes(node, Property::Scale, base.scale, at, &states),
+            orientation: self.orientation_with(node, at, &states),
         }
+    }
+
+    /// The machine's weight for every state at `seconds` — one state at full
+    /// strength, two of them part-way through a fade, the sum always one, and
+    /// nothing when the document has no machine. A track's share is its
+    /// `weight` times its state's, which is what the native system multiplies.
+    pub fn weights_at(&self, seconds: f64) -> BTreeMap<String, f32> {
+        self.machine
+            .as_ref()
+            .map(|machine| machine.weights_at(seconds))
+            .unwrap_or_default()
+    }
+
+    /// The state playing at `seconds`: the one at full strength. `None` when
+    /// the document has no machine, which the page reads as an empty
+    /// `data-state`.
+    pub fn state_at(&self, seconds: f64) -> Option<&str> {
+        self.machine
+            .as_ref()
+            .and_then(|machine| machine.state_at(seconds))
+    }
+
+    /// A track's share at this instant: its weight times its state's, and
+    /// nothing for a state the machine does not know (the native mount refuses
+    /// such a document; at run time its lookup answers zero, and so does this).
+    fn share_of(&self, track: &Track, states: &BTreeMap<String, f32>) -> f64 {
+        let by_state = match &track.state {
+            None => 1.0,
+            Some(name) => f64::from(states.get(name).copied().unwrap_or(0.0)),
+        };
+        track.weight * by_state
     }
 
     /// The orientation the `anim.rotation` tracks on `node` slerp to at
@@ -336,16 +412,30 @@ impl Tracks {
     /// picture by an angle nobody asked for.
     pub fn orientation_at(&self, node: &str, at: impl Into<Clock>) -> Option<Quaternion> {
         let at = at.into();
+        self.orientation_with(node, at, &self.weights_at(at.seconds))
+    }
+
+    /// `orientation_at` with the machine's weights already in hand.
+    fn orientation_with(
+        &self,
+        node: &str,
+        at: Clock,
+        states: &BTreeMap<String, f32>,
+    ) -> Option<Quaternion> {
         let mut contributions = Vec::new();
         for track in &self.tracks {
             let Some(rotation) = &track.rotation else {
                 continue;
             };
-            if track.target != node || track.weight <= 0.0 {
+            if track.target != node {
+                continue;
+            }
+            let share = self.share_of(track, states);
+            if share <= 0.0 {
                 continue;
             }
             let t = clock_of(track.clock, &at);
-            contributions.push((rotation.value_at(t), track.weight));
+            contributions.push((rotation.value_at(t), share));
         }
         blend_rotations(&contributions)
     }
@@ -358,11 +448,12 @@ impl Tracks {
         property: Property,
         base: [f64; 3],
         at: Clock,
+        states: &BTreeMap<String, f32>,
     ) -> Option<[f64; 3]> {
         let mut out = base;
         let mut any = false;
         for (index, axis) in [Axis::X, Axis::Y, Axis::Z].iter().enumerate() {
-            if let Some(value) = self.blend(node, property, *axis, at) {
+            if let Some(value) = self.blend(node, property, *axis, at, states) {
                 out[index] = value;
                 any = true;
             }
@@ -376,6 +467,8 @@ impl Tracks {
     }
 
     /// How many tracks move a translation — the ones `data-track` speaks for.
+    /// A track that only plays in a state counts: whether it is playing is a
+    /// question about the clock, and the page asks it of `data-track` itself.
     ///
     /// Not `len()`: a scene whose only track turns or grows its model has tracks
     /// and no position to report, so a page comparing `data-track` against the
@@ -417,7 +510,14 @@ impl Tracks {
 
     /// The blended value one property and axis hold at `seconds`, if any track
     /// moves it.
-    fn blend(&self, node: &str, property: Property, axis: Axis, at: Clock) -> Option<f64> {
+    fn blend(
+        &self,
+        node: &str,
+        property: Property,
+        axis: Axis,
+        at: Clock,
+        states: &BTreeMap<String, f32>,
+    ) -> Option<f64> {
         // The blend is `midori_anim_core::blend`, not a second copy of it: that
         // function normalizes the weights before multiplying (a huge value and a
         // huge weight overflow to `inf` even though the answer is ordinary — the
@@ -451,10 +551,13 @@ impl Tracks {
             if !vector && track.axis != axis {
                 continue;
             }
-            if track.weight <= 0.0 {
-                // The native renderer skips a track that carries no weight (a
-                // zero weight passes `check`); a negative or NaN weight never gets
-                // that far because `check` refuses the document at mount.
+            // The share is the track's weight times its state's. The native
+            // renderer skips a track that carries no weight (a zero weight
+            // passes `check`) and one whose state is not playing; a negative or
+            // NaN weight never gets that far because `check` refuses the
+            // document at mount.
+            let share = self.share_of(track, states);
+            if share <= 0.0 {
                 continue;
             }
             let t = clock_of(track.clock, &at);
@@ -469,7 +572,7 @@ impl Tracks {
                 }
                 None => at_time_with(&track.keys, track.mode, track.interpolation, t),
             };
-            contributions.push((value, track.weight));
+            contributions.push((value, share));
         }
         midori_anim_core::blend(&contributions)
     }
@@ -934,6 +1037,168 @@ mod tests {
         assert!(
             (tracked[0] - 0.0).abs() < 1e-9,
             "tracked_position takes the clock: {tracked:?}"
+        );
+    }
+
+    // The repository's own gait scene, read by the web renderer: two poses and
+    // a machine that fades between them. Walk holds the cube at -1.5, run at
+    // +1.5; the switch is at 2 s and takes 1 s, so 2.5 s is half way (0.0) —
+    // the number in the scene's own header.
+    // MUT:state-ignored — `share_of` answering the bare weight reddens this.
+    #[test]
+    fn the_repository_s_gait_scene_cross_fades_between_two_poses() {
+        let text = std::fs::read_to_string("../../scenes/anim/gait.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 2, "walk and run, two anim.tracks");
+        let x = |t: f64| tracks.position_at("walker", t).unwrap()[0];
+        assert!((x(1.0) - -1.5).abs() < 1e-9, "walking at 1s: {}", x(1.0));
+        assert!((x(2.5) - 0.0).abs() < 1e-9, "half way at 2.5s: {}", x(2.5));
+        assert!((x(3.5) - 1.5).abs() < 1e-9, "running at 3.5s: {}", x(3.5));
+        assert_eq!(tracks.state_at(1.0), Some("walk"));
+        assert_eq!(tracks.state_at(3.0), Some("run"));
+        let weights = tracks.weights_at(2.5);
+        assert!(
+            (f64::from(weights["walk"]) - 0.5).abs() < 1e-6,
+            "{weights:?}"
+        );
+        assert!(
+            (f64::from(weights["run"]) - 0.5).abs() < 1e-6,
+            "{weights:?}"
+        );
+    }
+
+    // The crate's own gait scene, on the web cube: the same machine, and the
+    // two lane predicates — both tracks can move the translation, and at 2.5 s
+    // the page's `data-track` reads half way. Read here because a scene must
+    // never go unread.
+    #[test]
+    fn the_crate_s_own_gait_scene_fades_on_the_web_cube() {
+        let text = std::fs::read_to_string("scenes/cube-gait.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.translation_tracks(), 2, "walk and run both move x");
+        let at = tracks
+            .tracked_position(2.5)
+            .expect("a translation track answers");
+        assert!((at[0] - 0.0).abs() < 1e-9, "half way: {at:?}");
+        // Not at 2.5: the two weights tie there and the core's `max_by` answers
+        // the alphabetically last of equals. Three quarters in, run leads.
+        assert_eq!(
+            tracks.state_at(2.75),
+            Some("run"),
+            "the state at full strength"
+        );
+    }
+
+    // A track in a state that is not playing says nothing, and one with no
+    // state plays whatever the machine is doing — the native system's rule.
+    // A state the machine does not know is silent too (the native mount
+    // refuses that document; at run time its lookup answers zero).
+    // MUT:unknown-state-plays — `unwrap_or(0.0)` becoming `unwrap_or(1.0)`
+    // reddens this.
+    #[test]
+    fn a_track_plays_only_in_its_state_and_unknowing_states_are_silent() {
+        let text = concat!(
+            "schema = 1\nid = \"states\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"m\"\nkind = \"anim.fsm\"\n[nodes.config]\nkeys = [[\"idle\", 0.0]]\nfade = 0.5\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 1.0]]\nstate = \"idle\"\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\nstate = \"gone\"\n\n",
+            "[[nodes]]\nid = \"c\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"y\"\nkeys = [[0.0, 2.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at = tracks.position_at("box", 0.0).expect("a and c speak");
+        assert!(
+            (at[0] - 1.0).abs() < 1e-9,
+            "only idle's 1.0, not 5.0: {at:?}"
+        );
+        assert!(
+            (at[1] - 2.0).abs() < 1e-9,
+            "a track with no state plays: {at:?}"
+        );
+    }
+
+    // Without a machine there is no state to be in: a track that names one is
+    // silent, and the document's own transform stands — the native system's
+    // `states.get(name).unwrap_or(0.0)` over an empty map. A machine that does
+    // not parse or fails `check` is skipped the same way, and of two machines
+    // the first is kept: a second one would make "which state are we in" a
+    // question with two answers.
+    // MUT:second-machine-wins — keeping the last reddens the snap assertion.
+    #[test]
+    fn no_machine_silences_stated_tracks_and_the_first_machine_is_kept() {
+        let scene = |machine: &str| {
+            format!(
+                "schema = 1\nid = \"none\"\n\n\
+                 [[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\nx = 9.0\n[nodes.config]\nasset = \"cube.glb\"\n\n\
+                 {machine}\
+                 [[nodes]]\nid = \"a\"\nkind = \"anim.track\"\n[nodes.config]\n\
+                 target = \"box\"\naxis = \"x\"\nkeys = [[0.0, -1.5]]\nstate = \"walk\"\n\n\
+                 [[nodes]]\nid = \"b\"\nkind = \"anim.track\"\n[nodes.config]\n\
+                 target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 1.5]]\nstate = \"run\"\n"
+            )
+        };
+        let tracks = Tracks::of(&doc(&scene("")));
+        assert_eq!(
+            tracks.len(),
+            2,
+            "the tracks parse; only the machine is missing"
+        );
+        assert!(
+            tracks.position_at("box", 1.0).is_none(),
+            "silent without a machine"
+        );
+        assert!(tracks.state_at(1.0).is_none());
+        assert_eq!(tracks.weights_at(1.0).len(), 0);
+        let broken = "[[nodes]]\nid = \"m\"\nkind = \"anim.fsm\"\n[nodes.config]\nfade = -1.0\nkeys = [[\"walk\", 0.0]]\n\n";
+        assert!(
+            Tracks::of(&doc(&scene(broken)))
+                .position_at("box", 1.0)
+                .is_none(),
+            "a bad fade is refused by check"
+        );
+        // Two machines: the first snaps (fade 0), so at 2.5 s run is at full
+        // strength and x is 1.5; the second (fade 1) would have said 0.0.
+        let two = concat!(
+            "[[nodes]]\nid = \"m1\"\nkind = \"anim.fsm\"\n[nodes.config]\n",
+            "keys = [[\"walk\", 0.0], [\"run\", 2.0]]\nfade = 0.0\n\n",
+            "[[nodes]]\nid = \"m2\"\nkind = \"anim.fsm\"\n[nodes.config]\n",
+            "keys = [[\"walk\", 0.0], [\"run\", 2.0]]\nfade = 1.0\n\n",
+        );
+        let tracks = Tracks::of(&doc(&scene(two)));
+        let x = tracks.position_at("box", 2.5).unwrap()[0];
+        assert!((x - 1.5).abs() < 1e-9, "the first machine snaps: {x}");
+    }
+
+    // The state weighs a rotation track too, through the same slerp-by-
+    // accumulated-weight the core uses: identity in walk and a quarter turn in
+    // run. A quarter into the fade (walk 0.75, run 0.25) the mix is a quarter
+    // of the turn (22.5 degrees); half way it is 45 degrees.
+    // MUT:state-ignored — the first assertion reddens (a bare weight is 45).
+    #[test]
+    fn a_rotation_track_fades_with_its_state() {
+        let text = concat!(
+            "schema = 1\nid = \"turn-gait\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"m\"\nkind = \"anim.fsm\"\n[nodes.config]\n",
+            "keys = [[\"walk\", 0.0], [\"run\", 2.0]]\nfade = 1.0\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\nstate = \"walk\"\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.7071068, 0.0, 0.7071068]]\nstate = \"run\"\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let q = tracks.orientation_at("box", 2.25).expect("both speak");
+        assert!(
+            (q[1] - 0.195_090_3).abs() < 1e-6,
+            "22.5 degrees a quarter in: {q:?}"
+        );
+        let q = tracks.orientation_at("box", 2.5).expect("both speak");
+        assert!(
+            (q[1] - 0.382_683_4).abs() < 1e-6,
+            "45 degrees half way: {q:?}"
         );
     }
 
