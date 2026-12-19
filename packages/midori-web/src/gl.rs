@@ -40,6 +40,14 @@ impl Handle {
     pub const NONE: Handle = Handle(0);
 }
 
+/// The first attribute location a morph delta takes: `a_morph0..3` sit at
+/// `MORPH_LOCATION + 0..` `MORPH_LOCATION + MAX_MORPH`, after position (0)
+/// and normal (1). `glsl::VERTEX` spells the same numbers in its layout
+/// qualifiers, and the glsl tests read this constant to cross-check them —
+/// a VAO that bound a delta where the shader reads another one would move
+/// the wrong vertices by the right weights.
+pub const MORPH_LOCATION: u32 = 2;
+
 /// What the renderer needs from a GL context. One method per WIT op it calls,
 /// with the handle types this crate owns.
 #[allow(missing_docs)] // one line per WIT op; the trait doc says what each is
@@ -48,7 +56,17 @@ pub trait Gl {
     fn program(&self, vertex: Handle, fragment: Handle) -> Result<Handle, String>;
     fn uniform_location(&self, program: Handle, name: &str) -> Option<Handle>;
     fn buffer(&self, target: u32, bytes: &[u8], usage: u32) -> Handle;
-    fn vertex_array(&self, positions: Handle, normals: Handle, indices: Handle) -> Handle;
+    /// Build the VAO: position at 0, normal at 1, and each morph delta at
+    /// `MORPH_LOCATION + its slot`. A slot the mesh does not have is left
+    /// disabled — the shader reads the constant attribute there, which is
+    /// zero, and `draw_frame` weighs it with an explicit 0 anyway.
+    fn vertex_array(
+        &self,
+        positions: Handle,
+        normals: Handle,
+        indices: Handle,
+        morphs: &[Handle],
+    ) -> Handle;
     fn clear(&self, color: [f32; 4]);
     fn use_program(&self, program: Handle);
     fn bind_vertex_array(&self, array: Handle);
@@ -69,11 +87,17 @@ pub struct MeshOnGpu {
     pub vertex_array: Handle,
     pub index_count: usize,
     pub index_type: u32,
-    _buffers: [Handle; 3],
+    /// How many morph targets the VAO binds: the mesh's first `MAX_MORPH`.
+    pub morph_count: usize,
+    /// Every buffer the VAO reads: position, normal, indices, then the deltas.
+    _buffers: Vec<Handle>,
 }
 
 impl MeshOnGpu {
-    /// Upload a mesh once: two vertex buffers, an index buffer, and a VAO.
+    /// Upload a mesh once: two vertex buffers, one buffer per morph target
+    /// (at most `MAX_MORPH`; `read_mesh` refuses more by name, so a longer
+    /// list can only be a hand-built `Mesh`, and the shader has no slot for
+    /// it), an index buffer, and a VAO binding them.
     pub fn upload(gl: &dyn Gl, mesh: &crate::Mesh) -> MeshOnGpu {
         let positions: Vec<f32> = mesh
             .positions
@@ -109,12 +133,32 @@ impl MeshOnGpu {
             &index_bytes,
             consts::STATIC_DRAW,
         );
-        let vertex_array = gl.vertex_array(p, n, i);
+        // One buffer per target, each the target's POSITION deltas in the
+        // base mesh's vertex order (the reader refused any other length).
+        let morphs: Vec<Handle> = mesh
+            .morph_targets
+            .iter()
+            .take(crate::gltf::MAX_MORPH)
+            .map(|target| {
+                let bytes: Vec<u8> = target
+                    .positions
+                    .iter()
+                    .flatten()
+                    .flat_map(|f| f.to_ne_bytes())
+                    .collect();
+                gl.buffer(consts::ARRAY_BUFFER, &bytes, consts::STATIC_DRAW)
+            })
+            .collect();
+        let morph_count = morphs.len();
+        let vertex_array = gl.vertex_array(p, n, i, &morphs);
+        let mut buffers = vec![p, n, i];
+        buffers.extend(morphs);
         MeshOnGpu {
             vertex_array,
             index_count: mesh.indices.len(),
             index_type,
-            _buffers: [p, n, i],
+            morph_count,
+            _buffers: buffers,
         }
     }
 }
@@ -134,6 +178,9 @@ pub struct Program {
     pub sun_color: Handle,
     pub sun_intensity: Handle,
     pub has_sun: Handle,
+    /// `u_morph[0..MAX_MORPH]`, one location per slot: an array uniform is
+    /// addressed element by element in WebGL.
+    pub morph: [Handle; crate::gltf::MAX_MORPH],
 }
 
 impl Program {
@@ -146,6 +193,10 @@ impl Program {
             gl.uniform_location(handle, name)
                 .ok_or_else(|| format!("the program has no uniform {name}; the shader names it"))
         };
+        let mut morph = [Handle::NONE; crate::gltf::MAX_MORPH];
+        for (slot, location) in morph.iter_mut().enumerate() {
+            *location = at(&format!("u_morph[{slot}]"))?;
+        }
         Ok(Program {
             handle,
             model: at("u_model")?,
@@ -159,6 +210,7 @@ impl Program {
             sun_color: at("u_sun_color")?,
             sun_intensity: at("u_sun_intensity")?,
             has_sun: at("u_has_sun")?,
+            morph,
         })
     }
 }
@@ -194,6 +246,17 @@ pub fn draw_frame(
         gl.uniform_1f(program.metallic, draw.metallic);
         gl.uniform_1f(program.roughness, draw.roughness);
         gl.bind_vertex_array(mesh.vertex_array);
+        // Every draw sets all four morph weights, the ones past the draw's
+        // list to an explicit 0. Not for the GL default: the uniform is zero
+        // on link, but it is one program for the whole frame, and the
+        // uniforms persist from draw to draw — a morph mesh drawn after a
+        // plain one would keep the plain one's zeros, but a plain one drawn
+        // after a morph mesh would inherit its weights and move by them. A
+        // skip "when there is nothing to set" is that bug; four uploads a
+        // draw is the price of never writing it.
+        for (slot, location) in program.morph.iter().enumerate() {
+            gl.uniform_1f(*location, draw.morph.get(slot).copied().unwrap_or(0.0));
+        }
         gl.draw_elements(mesh.index_count, mesh.index_type);
     }
 }
@@ -260,8 +323,16 @@ pub mod recorder {
             self.push(format!("buffer {target:#x} {} {usage:#x}", bytes.len()));
             self.mint()
         }
-        fn vertex_array(&self, p: Handle, n: Handle, i: Handle) -> Handle {
+        fn vertex_array(&self, p: Handle, n: Handle, i: Handle, morphs: &[Handle]) -> Handle {
             self.push(format!("vertexArray {p:?} {n:?} {i:?}"));
+            // One line per morph slot the VAO enables, with its location, so
+            // a test can count the slots bound against the shader's four.
+            for (slot, buffer) in morphs.iter().enumerate() {
+                self.push(format!(
+                    "attrib {} {buffer:?}",
+                    MORPH_LOCATION as usize + slot
+                ));
+            }
             self.mint()
         }
         fn clear(&self, color: [f32; 4]) {
@@ -305,7 +376,35 @@ mod tests {
 
     fn frame_of(scene: &str) -> crate::scene::Frame {
         let doc = midori_scene::SceneDocument::from_text(scene).unwrap();
-        scene::frame(&doc, 0.0, &|_| crate::tracks::Pose::STILL)
+        scene::frame(&doc, 0.0, &|_| crate::tracks::Pose::STILL, &|_| Vec::new())
+    }
+
+    /// The mesh of the repository's morph fixture, read by the real reader.
+    fn morph_mesh() -> crate::Mesh {
+        crate::gltf::read_mesh(include_bytes!("../../../scenes/anim/morph.glb")).unwrap()
+    }
+
+    fn lines_starting(r: &recorder::Recorder, prefix: &str) -> Vec<String> {
+        r.log()
+            .into_iter()
+            .filter(|l| l.starts_with(prefix))
+            .collect()
+    }
+
+    /// Every morph weight the log shows uploaded, in order: the `uniform1f`
+    /// lines on the program's four `u_morph` locations, as numbers.
+    fn morph_uploads(r: &recorder::Recorder, program: &Program) -> Vec<f32> {
+        let morph = |l: &str| {
+            program
+                .morph
+                .iter()
+                .any(|h| l.starts_with(&format!("uniform1f {h:?} ")))
+        };
+        r.log()
+            .iter()
+            .filter(|l| morph(l))
+            .map(|l| l.rsplit(' ').next().unwrap().parse::<f32>().unwrap())
+            .collect()
     }
 
     #[test]
@@ -326,6 +425,7 @@ mod tests {
             positions: vec![[0.0; 3]; 3],
             normals: vec![[0.0, 1.0, 0.0]; 3],
             indices: vec![0, 1, 2],
+            morph_targets: vec![],
         };
         let gpu = MeshOnGpu::upload(&r, &mesh);
         let frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
@@ -381,6 +481,125 @@ mod tests {
         assert!(
             r.log().iter().any(|l| l.starts_with("clear")),
             "but it still cleared"
+        );
+    }
+
+    // A mesh with two morph targets uploads a buffer per target and binds one
+    // attribute slot per target — two of the shader's four — at the locations
+    // `MORPH_LOCATION` onwards, each pointing at that target's own buffer
+    // (the fourth and fifth the recorder minted: position, normal, indices,
+    // then the two deltas).
+    //
+    // MUT:upload-skips-target-buffers — `take(0)` on the targets reds the
+    // buffer count. MUT:vao-skips-morph-slots — passing `&[]` to
+    // `vertex_array` reds the attrib lines.
+    #[test]
+    fn a_mesh_with_two_targets_uploads_two_buffers_and_binds_two_slots() {
+        let r = recorder::Recorder::default();
+        let mesh = morph_mesh();
+        assert_eq!(mesh.morph_targets.len(), 2, "the fixture has two targets");
+        let gpu = MeshOnGpu::upload(&r, &mesh);
+        assert_eq!(gpu.morph_count, 2);
+        // position, normal, indices, tall, wide: three buffers would be a
+        // mesh whose deltas were never uploaded.
+        assert_eq!(
+            lines_starting(&r, "buffer").len(),
+            5,
+            "{:?}",
+            lines_starting(&r, "buffer")
+        );
+        assert_eq!(
+            lines_starting(&r, "attrib"),
+            vec![
+                "attrib 2 Handle(4)".to_owned(),
+                "attrib 3 Handle(5)".to_owned()
+            ],
+            "two of the four slots, at 2 and 3, each on its own buffer"
+        );
+        // The mesh with no target binds none.
+        let plain = crate::Mesh {
+            morph_targets: vec![],
+            ..morph_mesh()
+        };
+        MeshOnGpu::upload(&r, &plain);
+        assert_eq!(
+            lines_starting(&r, "attrib").len(),
+            2,
+            "and still only the two"
+        );
+    }
+
+    // Every draw sets all four weights, the ones past the draw's list to an
+    // explicit 0: the one program persists its uniforms from draw to draw, so
+    // a plain mesh drawn after a morph mesh would inherit its weights if the
+    // plain draw skipped the upload. Two draws of the same mesh, the first
+    // with two weights and the second with none.
+    //
+    // MUT:draw-skips-zero-morph — iterating `draw.morph` alone (no
+    // explicit zeros) reds the second draw's four zeros.
+    #[test]
+    fn every_draw_sets_all_four_morph_uniforms_even_the_zeros() {
+        let r = recorder::Recorder::default();
+        let program = Program::link(&r).unwrap();
+        let gpu = MeshOnGpu::upload(&r, &morph_mesh());
+        // Link looks the four locations up by the names the shader spells.
+        for slot in 0..crate::gltf::MAX_MORPH {
+            assert!(
+                r.log().contains(&format!(
+                    "uniformLocation {:?} u_morph[{slot}]",
+                    program.handle
+                )),
+                "u_morph[{slot}] is looked up by name"
+            );
+        }
+        let doc = midori_scene::SceneDocument::from_text(
+            &std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap(),
+        )
+        .unwrap();
+        let mut frame = scene::frame(&doc, 1.0, &|_| crate::tracks::Pose::STILL, &|_| {
+            vec![0.5, 0.25]
+        });
+        assert_eq!(frame.draws.len(), 1);
+        // The same mesh again, with no morph weights at all.
+        let plain = crate::scene::Draw {
+            morph: vec![],
+            ..frame.draws[0].clone()
+        };
+        frame.draws.push(plain);
+        draw_frame(&r, &program, &frame, &[("morph.glb", &gpu)]);
+        assert_eq!(r.draws(), 2);
+        assert_eq!(
+            morph_uploads(&r, &program),
+            vec![0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "four uploads per draw, the unused slots to an explicit 0"
+        );
+    }
+
+    // A hand-built mesh with more targets than the shader has slots for binds
+    // the first `MAX_MORPH`: the reader refuses such a file by name, so this
+    // is the boundary of `upload` itself, pinned rather than left to the
+    // `take`.
+    #[test]
+    fn a_mesh_with_more_targets_than_the_shader_binds_only_four() {
+        let r = recorder::Recorder::default();
+        let delta = crate::gltf::MorphTarget {
+            name: None,
+            positions: vec![[0.0, 1.0, 0.0]; 3],
+            normals: vec![],
+        };
+        let mesh = crate::Mesh {
+            positions: vec![[0.0; 3]; 3],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            morph_targets: vec![delta; crate::gltf::MAX_MORPH + 2],
+        };
+        let gpu = MeshOnGpu::upload(&r, &mesh);
+        assert_eq!(gpu.morph_count, crate::gltf::MAX_MORPH);
+        assert_eq!(lines_starting(&r, "attrib").len(), crate::gltf::MAX_MORPH);
+        // position, normal, indices and four deltas — not six.
+        assert_eq!(
+            lines_starting(&r, "buffer").len(),
+            3 + crate::gltf::MAX_MORPH
         );
     }
 }

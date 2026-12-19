@@ -18,6 +18,10 @@ pub struct Draw {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// The morph weights, one per target the mesh carries, in the glb's
+    /// slot order; empty for a mesh with none. The length is the answer
+    /// `morph_of` gives — see `frame`.
+    pub morph: Vec<f32>,
 }
 
 /// A directional light: where it points and how bright.
@@ -122,10 +126,24 @@ pub fn euler_xyz_to_quaternion(r: [f32; 3]) -> [f32; 4] {
     ]
 }
 
-/// Build the frame from the document and a clock, through a `pose_of` lookup the
-/// caller supplies: the anim maths live in `midori-anim-core`, and `tracks`
-/// answers the lookup from the document's own track nodes.
-pub fn frame(doc: &SceneDocument, at: f64, pose_of: &dyn Fn(&str) -> crate::tracks::Pose) -> Frame {
+/// Build the frame from the document and a clock, through two lookups the
+/// caller supplies: `pose_of` for where a track puts a node, and `morph_of`
+/// for the weights of its morph targets. The anim maths live in
+/// `midori-anim-core`; `tracks` and `morph` answer the lookups from the
+/// document's own nodes.
+///
+/// `morph_of` answers the **final** length of `Draw::morph`, because it is
+/// the only one that knows it: the count comes from the glb the model draws,
+/// which this function never reads (the renderer has one compiled-in mesh,
+/// and `boot` is where it is in reach). Padding here would need a second
+/// source for the same number; `gl::draw_frame` weighs the slots past the
+/// list with an explicit 0, so a shorter answer is already safe.
+pub fn frame(
+    doc: &SceneDocument,
+    at: f64,
+    pose_of: &dyn Fn(&str) -> crate::tracks::Pose,
+    morph_of: &dyn Fn(&str) -> Vec<f32>,
+) -> Frame {
     let (width, height) = doc
         .window
         .as_ref()
@@ -220,6 +238,7 @@ pub fn frame(doc: &SceneDocument, at: f64, pose_of: &dyn Fn(&str) -> crate::trac
                     };
                     model = transform_matrix(&composed);
                 }
+                let morph = morph_of(&node.id);
                 // `ModelConfig` spells the colour `color`; it has no `tint` and
                 // no `base_color`, and its own `deny_unknown_fields` would refuse
                 // either — so the first cut read a key no document can hold and
@@ -237,6 +256,7 @@ pub fn frame(doc: &SceneDocument, at: f64, pose_of: &dyn Fn(&str) -> crate::trac
                     base_color: base,
                     metallic: num_of(&node.config, "metallic").unwrap_or(0.0) as f32,
                     roughness: num_of(&node.config, "roughness").unwrap_or(0.8) as f32,
+                    morph,
                 });
             }
             _ => {}
@@ -263,6 +283,30 @@ mod tests {
 
     fn no_tracks(_: &str) -> crate::tracks::Pose {
         crate::tracks::Pose::STILL
+    }
+
+    fn no_morph(_: &str) -> Vec<f32> {
+        Vec::new()
+    }
+
+    /// The repository's morph fixture, with its two targets, as the renderer
+    /// would hand them to `morph_of`.
+    fn morph_targets() -> Vec<crate::gltf::MorphTarget> {
+        crate::gltf::read_mesh(include_bytes!("../../../scenes/anim/morph.glb"))
+            .unwrap()
+            .morph_targets
+    }
+
+    /// The repository's `morph.toml` at `at`, its weights answered by
+    /// `morph::Morphs` against the glb's targets.
+    fn morph_frame(at: f64) -> Frame {
+        let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
+        let doc = SceneDocument::from_text(&text).unwrap();
+        let morphs = crate::morph::Morphs::of(&doc);
+        let targets = morph_targets();
+        frame(&doc, at, &no_tracks, &|node| {
+            morphs.weights_at(node, at, &targets)
+        })
     }
 
     #[test]
@@ -308,11 +352,12 @@ mod tests {
     fn the_repository_s_morph_scene_builds_one_draw_and_a_sun() {
         let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
         let doc = SceneDocument::from_text(&text).unwrap();
-        let f = frame(&doc, 0.0, &no_tracks);
+        let f = frame(&doc, 0.0, &no_tracks, &no_morph);
         assert_eq!(f.width, 640);
         assert_eq!(f.height, 400);
         assert_eq!(f.draws.len(), 1, "one model.gltf");
         assert_eq!(f.draws[0].asset, "morph.glb");
+        assert!(f.draws[0].morph.is_empty(), "no lookup, no weights");
         assert!(f.sun.is_some(), "one light.directional");
         let sun = f.sun.as_ref().unwrap();
         // The lamp is at (2.5, 5, 4) looking at the origin: the direction is
@@ -338,14 +383,14 @@ mod tests {
             "asset = \"cube.glb\"\ncolor = \"#ff0000\"\n",
         );
         let doc = SceneDocument::from_text(text).unwrap();
-        let f = frame(&doc, 0.0, &no_tracks);
+        let f = frame(&doc, 0.0, &no_tracks, &no_morph);
         assert_eq!(f.draws.len(), 1);
         // #ff0000 is sRGB (1, 0, 0); linear keeps the red channel at 1.
         assert_eq!(f.draws[0].base_color, [1.0, 0.0, 0.0, 1.0]);
         // And a model with no `color` is the fallback, not the document's.
         let plain = text.replace("color = \"#ff0000\"\n", "");
         let doc = SceneDocument::from_text(&plain).unwrap();
-        let f = frame(&doc, 0.0, &no_tracks);
+        let f = frame(&doc, 0.0, &no_tracks, &no_morph);
         assert_eq!(f.draws[0].base_color, [0.8, 0.8, 0.8, 1.0]);
     }
 
@@ -364,11 +409,16 @@ mod tests {
         let doc = SceneDocument::from_text(text).unwrap();
         // Quarter turn about y: +x maps onto -z (column-major: model[2][0] = -1).
         let quarter = std::f64::consts::FRAC_PI_2;
-        let f = frame(&doc, 0.0, &|_| crate::tracks::Pose {
-            position: None,
-            rotate: Some([0.0, quarter, 0.0]),
-            scale: None,
-        });
+        let f = frame(
+            &doc,
+            0.0,
+            &|_| crate::tracks::Pose {
+                position: None,
+                rotate: Some([0.0, quarter, 0.0]),
+                scale: None,
+            },
+            &no_morph,
+        );
         let m = f.draws[0].model;
         // The matrix is column-major: column 0 is where +x lands.
         assert!(
@@ -387,11 +437,16 @@ mod tests {
             "target = \"box\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 1.0]]\n",
         );
         let doc = SceneDocument::from_text(text).unwrap();
-        let f = frame(&doc, 0.0, &|_| crate::tracks::Pose {
-            position: None,
-            rotate: None,
-            scale: Some([3.0, 2.0, 1.0]),
-        });
+        let f = frame(
+            &doc,
+            0.0,
+            &|_| crate::tracks::Pose {
+                position: None,
+                rotate: None,
+                scale: Some([3.0, 2.0, 1.0]),
+            },
+            &no_morph,
+        );
         let m = f.draws[0].model;
         assert!((m[0][0] - 3.0).abs() < 1e-6, "x scale in the matrix: {m:?}");
         assert!((m[1][1] - 2.0).abs() < 1e-6, "y scale in the matrix: {m:?}");
@@ -410,7 +465,7 @@ mod tests {
         );
         let doc = SceneDocument::from_text(text).unwrap();
         let tracks = crate::tracks::Tracks::of(&doc);
-        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0));
+        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
         let m = f.draws[0].model;
         assert!((m[0][0] - 2.0).abs() < 1e-6, "x scale: {m:?}");
         assert!(
@@ -424,16 +479,62 @@ mod tests {
     fn a_track_s_position_replaces_the_model_s_translation() {
         let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
         let doc = SceneDocument::from_text(&text).unwrap();
-        let f = frame(&doc, 0.5, &|id| {
-            if id == "shape" {
-                crate::tracks::Pose {
-                    position: Some([1.0, 2.0, 3.0]),
-                    ..crate::tracks::Pose::STILL
+        let f = frame(
+            &doc,
+            0.5,
+            &|id| {
+                if id == "shape" {
+                    crate::tracks::Pose {
+                        position: Some([1.0, 2.0, 3.0]),
+                        ..crate::tracks::Pose::STILL
+                    }
+                } else {
+                    crate::tracks::Pose::STILL
                 }
-            } else {
-                crate::tracks::Pose::STILL
-            }
-        });
+            },
+            &no_morph,
+        );
         assert_eq!(f.draws[0].model[3], [1.0, 2.0, 3.0, 1.0]);
+    }
+
+    // The draw list carries the morph weights `morph_of` answers, at the
+    // clock the frame is built at: the repository's `morph.toml` drives
+    // `tall` (slot 0) from 0 to 1 over two seconds, so one second in the draw
+    // holds [0.5, 0.0] — half way, on the first slot, and nothing on `wide`.
+    // A `frame` that took `morph_of` and dropped it on the floor is the same
+    // bug one layer up as a `pose_of` it ignores.
+    //
+    // MUT:frame-drops-morph — `Draw { morph: Vec::new(), .. }` reds the 1.0s
+    // assertion (got an empty list).
+    #[test]
+    fn a_morph_track_s_weights_reach_the_draw_at_the_frame_s_clock() {
+        let start = morph_frame(0.0);
+        assert_eq!(start.draws.len(), 1);
+        assert_eq!(
+            start.draws[0].morph,
+            vec![0.0, 0.0],
+            "a weight per target at 0s"
+        );
+        let middle = morph_frame(1.0);
+        assert_eq!(middle.draws[0].morph, vec![0.5, 0.0], "half way at 1s");
+        assert_eq!(
+            morph_frame(2.0).draws[0].morph,
+            vec![1.0, 0.0],
+            "and all the way at 2s"
+        );
+        // The lookup is asked for the node's own id, not the first one.
+        let text = std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap();
+        let doc = SceneDocument::from_text(&text).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let f = frame(&doc, 0.0, &no_tracks, &|node| {
+            asked.borrow_mut().push(node.to_owned());
+            vec![0.25]
+        });
+        assert_eq!(asked.into_inner(), vec!["shape".to_owned()]);
+        assert_eq!(
+            f.draws[0].morph,
+            vec![0.25],
+            "and the answer's length is the draw's"
+        );
     }
 }

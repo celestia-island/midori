@@ -32,6 +32,11 @@ struct State {
     document: midori_scene::SceneDocument,
     /// The document's `anim.track` and `anim.vector` nodes, parsed once.
     tracks: crate::tracks::Tracks,
+    /// The document's `anim.morph` nodes, parsed once.
+    morphs: crate::morph::Morphs,
+    /// The compiled-in mesh's morph targets: the names the weights are
+    /// resolved against. (The cube has none today; the list is empty.)
+    targets: Vec<crate::gltf::MorphTarget>,
     /// The first animation-frame timestamp, pinned so the scene clock starts at
     /// 0 rather than at the page's age. `None` until the first callback.
     started: std::cell::Cell<Option<f64>>,
@@ -83,11 +88,17 @@ fn ready(gl: HostGl, text: &str) -> Result<(), String> {
     let program = Program::link(&gl)?;
     let mesh = gltf::read_mesh(CUBE_GLB).map_err(|e| format!("cube.glb: {e}"))?;
     let cube = MeshOnGpu::upload(&gl, &mesh);
+    let tracks = crate::tracks::Tracks::of(&document);
+    let morphs = crate::morph::Morphs::of(&document);
     // Size the canvas AND the viewport to the scene's window, then draw the
     // first frame now; the frames after it come from `request_animation_frame`.
     // The canvas was mounted at a default size before the scene arrived, and a
     // viewport larger than the drawing buffer clips the frame to its corner.
-    let frame = scene::frame(&document, 0.0, &|_| crate::tracks::Pose::STILL);
+    // The first frame is scene time 0: no track has moved anything yet, and
+    // every morph weight is whatever its track holds at 0.
+    let frame = scene::frame(&document, 0.0, &|_| crate::tracks::Pose::STILL, &|node| {
+        morphs.weights_at(node, 0.0, &mesh.morph_targets)
+    });
     gl.resize(frame.width, frame.height);
     gl.platform()
         .webgl_viewport(gl.context(), 0, 0, frame.width as i32, frame.height as i32);
@@ -96,7 +107,6 @@ fn ready(gl: HostGl, text: &str) -> Result<(), String> {
     gl.platform()
         .webgl_depth_func(gl.context(), crate::gl::consts::LESS);
     draw_frame(&gl, &program, &frame, &[("cube.glb", &cube)]);
-    let tracks = crate::tracks::Tracks::of(&document);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             gl,
@@ -104,6 +114,8 @@ fn ready(gl: HostGl, text: &str) -> Result<(), String> {
             cube,
             document,
             tracks,
+            morphs,
+            targets: mesh.morph_targets,
             started: std::cell::Cell::new(None),
             clock: std::cell::Cell::new(0.0),
             frames: std::cell::Cell::new(0),
@@ -133,7 +145,14 @@ fn draw_now() {
         if let Some(state) = s.borrow().as_ref() {
             let at = state.clock.get();
             let tracks = &state.tracks;
-            let frame = scene::frame(&state.document, at, &|node| tracks.pose_at(node, at));
+            let morphs = &state.morphs;
+            let targets = &state.targets;
+            let frame = scene::frame(
+                &state.document,
+                at,
+                &|node| tracks.pose_at(node, at),
+                &|node| morphs.weights_at(node, at, targets),
+            );
             draw_frame(
                 &state.gl,
                 &state.program,
