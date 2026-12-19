@@ -76,7 +76,8 @@ Rules that were learned the hard way:
   colours at two positions is the scene that shows a plugin dropping the
   translation the dispatcher set.
 - **Never let a scene document go unread.** `tools/scenes_validate.py` runs
-  `midori validate` over every document under `scenes/`, so no example can rot.
+  `midori validate` over every document under `scenes/` and `packages/midori-web/scenes/`,
+  so no example can rot.
 - **A flaky lane is not fixed by a bigger timeout.** Ask why it is slow first. A
   re-run that passes is not evidence.
 - **Measure in a separate target directory.** Cross-contaminated artifacts have

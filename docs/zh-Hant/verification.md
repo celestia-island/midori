@@ -103,7 +103,7 @@ min_correlation = 0.93
 缺陷。
 
 同樣的推理造就了 `tools/scenes_validate.py`，它對每一個屬於場景文件的
-`scenes/**/*.toml` 執行 `midori validate`，因為一個沒有東西去讀的場景會就地腐壞。
+`{scenes,packages/midori-web/scenes}/**/*.toml` 執行 `midori validate`，因為一個沒有東西去讀的場景會就地腐壞。
 它按檔名跳過 `*.still.toml`、`*.board.toml`、`*.av.toml`、`*.session.toml` 與
 `*.film.toml`：那些是場景*旁邊*的文件。
 

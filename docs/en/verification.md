@@ -115,7 +115,7 @@ them and one of the still's two counts goes to zero; a single-model scene cannot
 see that defect at all.
 
 The same reasoning produced `tools/scenes_validate.py`, which runs `midori
-validate` over every `scenes/**/*.toml` that is a scene document, because a scene
+validate` over every `{scenes,packages/midori-web/scenes}/**/*.toml` that is a scene document, because a scene
 nothing reads can rot in place. It skips `*.still.toml`, `*.board.toml`,
 `*.av.toml`, `*.session.toml` and `*.film.toml` by name: those are documents
 *beside* a scene.

@@ -94,7 +94,7 @@ min_correlation = 0.93
 两个位置。一个丢掉了场景给它的平移的插件会把它们重叠起来，静帧的两个计数里就有一个掉到零；
 一个单模型的场景根本看不见这个缺陷。
 
-同样的推理产生了 `tools/scenes_validate.py`，它对每一个是场景文档的 `scenes/**/*.toml`
+同样的推理产生了 `tools/scenes_validate.py`，它对每一个是场景文档的 `{scenes,packages/midori-web/scenes}/**/*.toml`
 运行 `midori validate`，因为一个没人读的场景会在原地烂掉。它按名字跳过 `*.still.toml`、
 `*.board.toml`、`*.av.toml`、`*.session.toml` 和 `*.film.toml`：那些是场景*旁边*的文档。
 

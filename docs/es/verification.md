@@ -124,7 +124,7 @@ le dio los superpone y una de las dos cuentas de la imagen fija se va a cero;
 una escena con un solo modelo no puede ver ese defecto en absoluto.
 
 El mismo razonamiento produjo `tools/scenes_validate.py`, que ejecuta
-`midori validate` sobre cada `scenes/**/*.toml` que sea un documento de escena,
+`midori validate` sobre cada `{scenes,packages/midori-web/scenes}/**/*.toml` que sea un documento de escena,
 porque una escena que nadie lee se puede pudrir en su sitio. Omite por nombre
 `*.still.toml`, `*.board.toml`, `*.av.toml`, `*.session.toml` y `*.film.toml`:
 esos son documentos *al lado* de una escena.

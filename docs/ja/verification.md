@@ -112,7 +112,7 @@ min_correlation = 0.93
 1 つのモデルだけのシーンでは、その不具合はまったく見えません。
 
 同じ理屈が `tools/scenes_validate.py` を生みました。これはシーン文書である
-`scenes/**/*.toml` のすべてに対して `midori validate` を実行します。何も読まない
+`{scenes,packages/midori-web/scenes}/**/*.toml` のすべてに対して `midori validate` を実行します。何も読まない
 シーンはその場で腐っていくからです。名前で `*.still.toml`、`*.board.toml`、
 `*.av.toml`、`*.session.toml`、`*.film.toml` を飛ばします。それらはシーンの*隣*にある
 文書です。

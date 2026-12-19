@@ -123,7 +123,7 @@ fait se chevaucher et l'un des deux comptes de l'image fixe tombe à zéro ; une
 à un seul modèle ne peut pas voir ce défaut du tout.
 
 Le même raisonnement a produit `tools/scenes_validate.py`, qui exécute `midori
-validate` sur chaque `scenes/**/*.toml` qui est un document de scène, parce qu'une
+validate` sur chaque `{scenes,packages/midori-web/scenes}/**/*.toml` qui est un document de scène, parce qu'une
 scène que rien ne lit peut pourrir sur place. Il saute `*.still.toml`,
 `*.board.toml`, `*.av.toml`, `*.session.toml` et `*.film.toml` par leur nom : ce
 sont des documents *à côté* d'une scène.
