@@ -193,6 +193,14 @@ impl Tracks {
         // or not finite. A mean spelled out here would have to remember all of
         // that, and the first cut did not: it answered `inf` and `NaN` for inputs
         // the core refuses.
+        // A vector and a scalar on one node's property is a document the
+        // NATIVE renderer refuses at mount ("one property is one answer, and
+        // a scalar axis cannot share it with a whole-orientation track",
+        // `midori-anim/src/lib.rs`). This reader blends them instead: it is
+        // the more permissive answer, in the same direction as drawing a
+        // still scene over one bad track — a browser that refused to draw
+        // anything over it would be the worse outcome. The two disagree on
+        // documents native never accepts, which is the side to err on.
         let mut contributions = Vec::new();
         for track in &self.tracks {
             if track.target != node || track.property != property {
@@ -437,14 +445,25 @@ mod tests {
         let text = std::fs::read_to_string("../../scenes/anim/hop.toml").unwrap();
         let tracks = Tracks::of(&doc(&text));
         assert_eq!(tracks.len(), 1, "hop carries one anim.vector");
-        // The glider's x and y both move: one weight, three axes, one key list.
+        // keys [[0,-1.5,-1,0],[2,0,1.5,0],[4,1.5,-1,0]]: the middle one is up in
+        // the air, which is the point of the scene — a line through three
+        // collinear keys stays a line however the curve is read, and a hop needs
+        // a key that is not on it. Assert the hop itself, not merely "something
+        // moved": y is -1 on the ground and 1.5 at the top.
         let start = tracks
             .position_at("glider", 0.0)
             .expect("the vector moves it");
-        let middle = tracks.position_at("glider", 2.0).expect("and at 2s");
+        let top = tracks.position_at("glider", 2.0).expect("and at 2s");
         assert!(
-            (start[0] - middle[0]).abs() > 0.1 || (start[1] - middle[1]).abs() > 0.1,
-            "at 0s {start:?} and 2s {middle:?} must differ on some axis"
+            (start[1] - -1.0).abs() < 1e-9,
+            "on the ground at 0s: {start:?}"
+        );
+        assert!((top[1] - 1.5).abs() < 1e-9, "in the air at 2s: {top:?}");
+        assert!(top[1] > start[1], "the hop goes up: {start:?} -> {top:?}");
+        // And the x moved too — one key list, three axes.
+        assert!(
+            (start[0] - top[0]).abs() > 0.1,
+            "x moves as well: {start:?} -> {top:?}"
         );
     }
 
