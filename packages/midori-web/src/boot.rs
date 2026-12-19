@@ -30,7 +30,7 @@ struct State {
     program: Program,
     cube: MeshOnGpu,
     document: midori_scene::SceneDocument,
-    /// The document's `anim.track` nodes, parsed once.
+    /// The document's `anim.track` and `anim.vector` nodes, parsed once.
     tracks: crate::tracks::Tracks,
     /// The first animation-frame timestamp, pinned so the scene clock starts at
     /// 0 rather than at the page's age. `None` until the first callback.
