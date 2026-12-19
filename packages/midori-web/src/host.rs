@@ -1,8 +1,10 @@
 //! The `Gl` trait against the real host: every call is one WIT op.
 //!
-//! This is the only file in the crate that touches `tairitsu-web`, and it is
-//! compiled only for `wasm` targets — the rest of the crate is tested on the
-//! host with the recorder. The handle is the WIT `object-handle` (a `u64` the
+//! This and `boot.rs` are the files that touch `tairitsu-web`: every GL
+//! op goes through here, and `boot.rs` takes the fetch and the platform from
+//! there directly. Both compile only for `wasm` targets — the rest of the
+//! crate is tested on the host with the recorder. The handle is the WIT
+//! `object-handle` (a `u64` the
 //! host mints); `Handle::NONE` is the host's "no object", which the bind op
 //! reads as a detach and every other op refuses by segment.
 
@@ -21,12 +23,14 @@ pub mod wit {
     pub struct HostGl {
         platform: WitPlatform,
         ctx: WebGLContext,
+        canvas: tairitsu_web::WitElement,
     }
 
     impl HostGl {
-        /// A `webgl2` canvas of the scene's size, created here and mounted under
-        /// `#app` (the page the packager writes has that one element and no
-        /// canvas of its own). `width` / `height` are the scene's `[window]`.
+        /// A `webgl2` canvas, created here and mounted under `#app` (the page
+        /// the packager writes has that one element and no canvas of its own),
+        /// at the size given. The scene's `[window]` is applied later by
+        /// `resize`, once the fetch has brought the scene in.
         pub fn mount(app_id: &str, width: u32, height: u32) -> Result<HostGl, String> {
             let platform = WitPlatform::new().map_err(|e| format!("platform: {e:?}"))?;
             let app = platform
@@ -40,7 +44,22 @@ pub mod wit {
             let ctx = platform
                 .webgl_get_context(&canvas, WebGLContextKind::Webgl2)
                 .ok_or("the canvas refused a webgl2 context")?;
-            Ok(HostGl { platform, ctx })
+            Ok(HostGl {
+                platform,
+                ctx,
+                canvas,
+            })
+        }
+
+        /// Size the canvas to the scene's window. The canvas is mounted at a
+        /// default before the scene arrives; a viewport larger than the drawing
+        /// buffer clips the frame to its top-left corner, so `[window]` must
+        /// reach the canvas too, not only the viewport.
+        pub fn resize(&self, width: u32, height: u32) {
+            self.platform
+                .set_attribute(&self.canvas, "width", &width.to_string());
+            self.platform
+                .set_attribute(&self.canvas, "height", &height.to_string());
         }
 
         /// The context every op is issued on.
@@ -62,6 +81,7 @@ pub mod wit {
             WitPlatform::new().ok().map(|platform| HostGl {
                 platform,
                 ctx: self.ctx,
+                canvas: self.canvas,
             })
         }
     }

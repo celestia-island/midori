@@ -40,6 +40,11 @@ glam = { version = "0.30", default-features = false, features = ["std"] }
 [package.metadata.tairitsu]
 app-name = "midori web"
 
+[package.metadata.tairitsu.assets]
+# The scene the component fetches at boot (`cube.toml`) is served beside the
+# page; the packager copies this directory into the dist.
+extra-public-dirs = ["scenes"]
+
 [package.metadata.tairitsu.build]
 target = "component"
 output-dir = "dist"
