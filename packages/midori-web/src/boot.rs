@@ -43,7 +43,10 @@ struct State {
     started: std::cell::Cell<Option<f64>>,
     /// Scene seconds, set from the frame timestamp before each draw.
     clock: std::cell::Cell<f64>,
-    /// How many frames `draw_now` has drawn; published to the page.
+    /// How many frames have been drawn, the first drawn frame being 0. The
+    /// number of the frame being drawn is the count before it — the native
+    /// windowed lane's rule (`SceneFrame::advance` runs after animation has
+    /// read the frame), and what a `clock = "frame"` track reads.
     frames: std::cell::Cell<u32>,
 }
 
@@ -119,7 +122,8 @@ fn ready(gl: HostGl, text: &str) -> Result<(), String> {
             targets: mesh.morph_targets,
             started: std::cell::Cell::new(None),
             clock: std::cell::Cell::new(0.0),
-            frames: std::cell::Cell::new(0),
+            // The frame drawn just above was frame 0.
+            frames: std::cell::Cell::new(1),
         })
     });
     schedule_next();
@@ -148,11 +152,21 @@ fn draw_now() {
             let tracks = &state.tracks;
             let morphs = &state.morphs;
             let targets = &state.targets;
+            // Two clocks, as the native plugin reads them: elapsed seconds and
+            // the number of this frame. The count is taken before the draw, so
+            // the first frame the loop draws is frame 1 — one past the native
+            // lane, whose first animated read is frame 0: here frame 0 was the
+            // still first frame drawn by `ready` (before any track ran), and
+            // the loop counts from the frame after it.
+            let clock = crate::tracks::Clock {
+                seconds: at,
+                frame: f64::from(state.frames.get()),
+            };
             let frame = scene::frame(
                 &state.document,
                 at,
-                &|node| tracks.pose_at(node, at),
-                &|node| morphs.weights_at(node, at, targets),
+                &|node| tracks.pose_at(node, clock),
+                &|node| morphs.weights_at(node, clock, targets),
             );
             draw_frame(
                 &state.gl,
@@ -195,9 +209,17 @@ fn draw_now() {
                 "data-tracks",
                 &state.tracks.translation_tracks().to_string(),
             );
+            // The frame the tracks read, beside the clock: a `clock = "frame"`
+            // track answers this number, and a probe that compares the two can
+            // tell a frame-clocked scene from a seconds-clocked one.
+            state.gl.platform().set_attribute(
+                &canvas,
+                "data-frame",
+                &format!("{}", clock.frame as u32),
+            );
             let tracked = state
                 .tracks
-                .tracked_position(at)
+                .tracked_position(clock)
                 .map(|xyz| format!("{:.4},{:.4},{:.4}", xyz[0], xyz[1], xyz[2]))
                 .unwrap_or_default();
             state

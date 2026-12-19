@@ -20,7 +20,8 @@
 //! callback as its origin) — translation, rotation and scale alike,
 //! `anim.rotation` (the quaternion-slerp kind) through the same lookup, replacing
 //! the Euler orientation whole, and the morph weights by the glb's own target
-//! names. `anim.fsm` / `state` and the `Frame` clock are still unread.
+//! names; a track written with `clock = "frame"` reads the number of the frame
+//! being drawn instead of the seconds. `anim.fsm` / `state` is still unread.
 
 #![deny(unsafe_code)]
 

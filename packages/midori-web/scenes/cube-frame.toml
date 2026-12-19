@@ -1,0 +1,51 @@
+# A cube the web component moves on the FRAME clock: the keys are frame
+# numbers, not seconds, and the track reads the number of the frame being drawn.
+# `cube-track.toml` next door is the same slide on seconds. At 60 frames a
+# second the two look alike, which is exactly why they are different clocks: a
+# 120 Hz display reaches frame 120 in one second and this cube has looped
+# twice, while the seconds-clocked one has not finished its first loop.
+#
+# The component publishes the frame it read as `data-frame`, beside
+# `data-clock`: the two together tell which clock a scene is on.
+schema = 1
+id = "cube-frame"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "cube"
+kind = "model.gltf"
+[nodes.config]
+asset = "cube.glb"
+
+# One loop in 60 frames: from the left edge to the right and back.
+[[nodes]]
+id = "slide"
+kind = "anim.track"
+[nodes.config]
+target = "cube"
+axis = "x"
+clock = "frame"
+keys = [[0.0, -2.0], [30.0, 2.0], [60.0, -2.0]]
+mode = "loop"

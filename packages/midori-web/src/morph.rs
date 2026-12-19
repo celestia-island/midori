@@ -77,11 +77,20 @@ impl Morphs {
         self.tracks.is_empty()
     }
 
-    /// The weights of `node`'s morph targets at `seconds`: one per entry of
+    /// The weights of `node`'s morph targets at `at`: one per entry of
     /// `targets` (the glb's own list, in its order), 0 for a slot no track
     /// moved. Tracks on one slot are blended by weight the way the native
-    /// renderer blends them; a track with no weight says nothing.
-    pub fn weights_at(&self, node: &str, seconds: f64, targets: &[MorphTarget]) -> Vec<f32> {
+    /// renderer blends them; a track with no weight says nothing. A bare
+    /// `f64` is seconds; `tracks::Clock` carries both clocks a track may
+    /// name (`clock = "frame"` reads `at.frame`, as `tracks::clock_of`
+    /// does for every other kind).
+    pub fn weights_at(
+        &self,
+        node: &str,
+        at: impl Into<crate::tracks::Clock>,
+        targets: &[MorphTarget],
+    ) -> Vec<f32> {
+        let at = at.into();
         let mut weights = vec![0.0f32; targets.len()];
         // Resolved per track, then blended per slot. Gathering by the ADDRESS
         // instead would put a name-addressed track and an index-addressed one
@@ -110,7 +119,7 @@ impl Morphs {
                 // the loaded mesh): skipped, not guessed.
                 continue;
             };
-            let value = track.value_at(clock_of(track.clock, seconds));
+            let value = track.value_at(clock_of(track.clock, &at));
             per_slot
                 .entry(slot)
                 .or_default()
@@ -143,16 +152,13 @@ fn slot_of(targets: &[MorphTarget], address: &str) -> Option<usize> {
         })
 }
 
-/// Which clock a track reads: the same answer `tracks::clock_of` gives, and
-/// for the same reason — `Frame` is rendered frame numbers, which this
-/// renderer does not carry yet (it has one clock, the one the caller passes
-/// in), so a `Frame` track is read on the same arrow: wrong for a
-/// frame-dependent reference animation, right for everything else, and honest
-/// about which of the two it is.
-fn clock_of(clock: midori_anim_core::TrackClock, seconds: f64) -> f64 {
+/// Which clock a track reads: the same answer `tracks::clock_of` gives, for
+/// the same reason — a track written with `clock = "frame"` reads the number
+/// of the frame being drawn, not the seconds.
+fn clock_of(clock: midori_anim_core::TrackClock, at: &crate::tracks::Clock) -> f64 {
     match clock {
-        midori_anim_core::TrackClock::Scene => seconds,
-        midori_anim_core::TrackClock::Frame => seconds,
+        midori_anim_core::TrackClock::Scene => at.seconds,
+        midori_anim_core::TrackClock::Frame => at.frame,
     }
 }
 
@@ -196,6 +202,63 @@ mod tests {
         assert!(close(&weights(&doc, "shape", 2.0), &[1.0, 0.0]));
         // `mode = "once"`: the last key holds past the end.
         assert!(close(&weights(&doc, "shape", 9.0), &[1.0, 0.0]));
+    }
+
+    // A morph track on the FRAME clock reads the frame, not the second: keys
+    // 0 -> 2 over 60 frames. Half a second is frame 30 (weight 1.0) for the
+    // same caller that passed `0.5.into()` for a seconds-clocked track; and a
+    // clock whose SECONDS say 0.5 but whose FRAME says 60 reads the loop's end.
+    // MUT:morph-frame-read-as-seconds — answering `at.seconds` for `Frame`
+    // reds the first assertion.
+    #[test]
+    fn a_frame_clocked_morph_track_reads_the_frame() {
+        let text = concat!(
+            "schema = 1\nid = \"frame-morph\"\n\n",
+            "[[nodes]]\nid = \"shape\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"morph.glb\"\n\n",
+            "[[nodes]]\nid = \"grow\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"shape\"\ntarget_name = \"tall\"\nclock = \"frame\"\n",
+            "keys = [[0.0, 0.0], [60.0, 1.0]]\n",
+        );
+        let doc = doc(&text);
+        let weights =
+            |at: crate::tracks::Clock| Morphs::of(&doc).weights_at("shape", at, &tall_wide());
+        // Half a second at the reference 60 fps is frame 30: weight 0.5.
+        assert!(
+            close(&weights(0.5.into()), &[0.5, 0.0]),
+            "frame 30: {:?}",
+            weights(0.5.into())
+        );
+        // Frame 45 (a quarter of a second of seconds, but 45 frames) is 0.75.
+        assert!(
+            close(
+                &weights(crate::tracks::Clock {
+                    seconds: 0.25,
+                    frame: 45.0
+                }),
+                &[0.75, 0.0],
+            ),
+            "frame 45: {:?}",
+            weights(crate::tracks::Clock {
+                seconds: 0.25,
+                frame: 45.0
+            }),
+        );
+        // And frame 60 with half a second of seconds reads the loop's end:
+        // the frame moved it, the seconds did not.
+        assert!(
+            close(
+                &weights(crate::tracks::Clock {
+                    seconds: 0.5,
+                    frame: 60.0
+                }),
+                &[1.0, 0.0],
+            ),
+            "frame 60 is the end: {:?}",
+            weights(crate::tracks::Clock {
+                seconds: 0.5,
+                frame: 60.0
+            }),
+        );
     }
 
     // The same cube, driving `wide` — slot 1 — by name. This is the proof that

@@ -11,6 +11,9 @@
 //! as a quaternion and is slerped, so it answers a fourth part of the pose
 //! (`orientation`) that replaces the Euler one whole, the way the native
 //! renderer writes rotations last over whatever the Euler path wrote.
+//!
+//! Every lookup takes a [`Clock`]: elapsed seconds, and the number of the frame
+//! being drawn. A track written with `clock = "frame"` reads the latter.
 
 #![forbid(unsafe_code)]
 
@@ -100,6 +103,48 @@ impl Pose {
         scale: None,
         orientation: None,
     };
+}
+
+/// The two clocks a track can read, as one value the lookup takes.
+///
+/// `seconds` is elapsed scene time and `frame` is the number of the frame
+/// being drawn, counted from the start of the timeline — the first drawn frame
+/// is 0, as the native windowed lane counts it (`SceneFrame::advance` runs
+/// after animation has read the frame). Most tracks read seconds; a track
+/// written with `clock = "frame"` reads the frame, which is not a rate in
+/// disguise: a 120 Hz display reaches frame 120 in one second, and a
+/// frame-clocked reference animation goes twice as far in the same second.
+///
+/// A bare `f64` is seconds on the reference rate, 60 frames a second
+/// (`WindowSpec::frames_per_second` when the document writes none) — the frame
+/// a still of that instant is drawn at. The browser loop never uses that
+/// conversion: it counts the frames it really drew.
+#[allow(missing_docs)] // a field is its own name
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clock {
+    pub seconds: f64,
+    pub frame: f64,
+}
+
+/// The reference rate when a document writes no `frame_rate`: 60.
+pub const REFERENCE_FRAMES_PER_SECOND: f64 = 60.0;
+
+impl Clock {
+    /// The frame a still of `seconds` is drawn at under `frames_per_second`
+    /// — the native lane's `SceneFrame::at_seconds`.
+    pub fn at_seconds(seconds: f64, frames_per_second: f64) -> Clock {
+        Clock {
+            seconds,
+            frame: seconds * frames_per_second,
+        }
+    }
+}
+
+impl From<f64> for Clock {
+    /// Seconds on the reference rate.
+    fn from(seconds: f64) -> Self {
+        Clock::at_seconds(seconds, REFERENCE_FRAMES_PER_SECOND)
+    }
 }
 
 /// What the document says moves, parsed once.
@@ -273,13 +318,14 @@ impl Tracks {
     /// none at all on x or z wrapping past ±π, which is the same rotation
     /// spelled another way). Every scene in the repository with a rotation
     /// track sits inside the agreeing range.
-    pub fn pose_at(&self, node: &str, seconds: f64) -> Pose {
+    pub fn pose_at(&self, node: &str, at: impl Into<Clock>) -> Pose {
+        let at = at.into();
         let base = self.bases.get(node).copied().unwrap_or_default();
         Pose {
-            position: self.blend_axes(node, Property::Position, base.position, seconds),
-            rotate: self.blend_axes(node, Property::Rotation, base.rotate, seconds),
-            scale: self.blend_axes(node, Property::Scale, base.scale, seconds),
-            orientation: self.orientation_at(node, seconds),
+            position: self.blend_axes(node, Property::Position, base.position, at),
+            rotate: self.blend_axes(node, Property::Rotation, base.rotate, at),
+            scale: self.blend_axes(node, Property::Scale, base.scale, at),
+            orientation: self.orientation_at(node, at),
         }
     }
 
@@ -288,7 +334,8 @@ impl Tracks {
     /// slerped one after another by weight (`blend_rotations`), never averaged
     /// component-wise: a mean of two unit quaternions is shorter and turns the
     /// picture by an angle nobody asked for.
-    pub fn orientation_at(&self, node: &str, seconds: f64) -> Option<Quaternion> {
+    pub fn orientation_at(&self, node: &str, at: impl Into<Clock>) -> Option<Quaternion> {
+        let at = at.into();
         let mut contributions = Vec::new();
         for track in &self.tracks {
             let Some(rotation) = &track.rotation else {
@@ -297,7 +344,7 @@ impl Tracks {
             if track.target != node || track.weight <= 0.0 {
                 continue;
             }
-            let t = clock_of(track.clock, seconds);
+            let t = clock_of(track.clock, &at);
             contributions.push((rotation.value_at(t), track.weight));
         }
         blend_rotations(&contributions)
@@ -310,12 +357,12 @@ impl Tracks {
         node: &str,
         property: Property,
         base: [f64; 3],
-        seconds: f64,
+        at: Clock,
     ) -> Option<[f64; 3]> {
         let mut out = base;
         let mut any = false;
         for (index, axis) in [Axis::X, Axis::Y, Axis::Z].iter().enumerate() {
-            if let Some(value) = self.blend(node, property, *axis, seconds) {
+            if let Some(value) = self.blend(node, property, *axis, at) {
                 out[index] = value;
                 any = true;
             }
@@ -324,8 +371,8 @@ impl Tracks {
     }
 
     /// The translation alone, for the callers that only ask for that part.
-    pub fn position_at(&self, node: &str, seconds: f64) -> Option<[f64; 3]> {
-        self.pose_at(node, seconds).position
+    pub fn position_at(&self, node: &str, at: impl Into<Clock>) -> Option<[f64; 3]> {
+        self.pose_at(node, at).position
     }
 
     /// How many tracks move a translation — the ones `data-track` speaks for.
@@ -354,7 +401,7 @@ impl Tracks {
     /// The probe uses this: `data-clock` proves the clock runs, but not that it
     /// reaches a curve (routing `pose_at` back to `STILL` leaves the clock
     /// advancing). This number changes only when a track does.
-    pub fn tracked_position(&self, seconds: f64) -> Option<[f64; 3]> {
+    pub fn tracked_position(&self, at: impl Into<Clock>) -> Option<[f64; 3]> {
         // The first track that moves a TRANSLATION, not simply the first track.
         // A `rotation` track leading the document answers `None` to a position
         // question while the document does carry a track — a page reading this
@@ -365,12 +412,12 @@ impl Tracks {
             .tracks
             .iter()
             .find(|t| t.property == Property::Position && t.weight > 0.0)?;
-        self.position_at(&first.target, seconds)
+        self.position_at(&first.target, at)
     }
 
     /// The blended value one property and axis hold at `seconds`, if any track
     /// moves it.
-    fn blend(&self, node: &str, property: Property, axis: Axis, seconds: f64) -> Option<f64> {
+    fn blend(&self, node: &str, property: Property, axis: Axis, at: Clock) -> Option<f64> {
         // The blend is `midori_anim_core::blend`, not a second copy of it: that
         // function normalizes the weights before multiplying (a huge value and a
         // huge weight overflow to `inf` even though the answer is ordinary — the
@@ -410,7 +457,7 @@ impl Tracks {
                 // that far because `check` refuses the document at mount.
                 continue;
             }
-            let t = clock_of(track.clock, seconds);
+            let t = clock_of(track.clock, &at);
             let value = match &track.vector {
                 Some(vector) => {
                     let xyz = vector.value_at(t);
@@ -428,18 +475,11 @@ impl Tracks {
     }
 }
 
-/// Which clock a track reads.
-///
-/// `Scene` is elapsed scene seconds — the normal choice. `Frame` is rendered
-/// frame numbers, which this renderer does not carry yet (it has one clock, the
-/// one the caller passes in), so a `Frame` track is read on the same arrow:
-/// wrong for a frame-dependent reference animation, right for everything else,
-/// and honest about which of the two it is. A slice that grows a frame counter
-/// splits them here.
-fn clock_of(clock: TrackClock, seconds: f64) -> f64 {
+/// Which clock a track reads: elapsed seconds, or the frame being drawn.
+fn clock_of(clock: TrackClock, at: &Clock) -> f64 {
     match clock {
-        TrackClock::Scene => seconds,
-        TrackClock::Frame => seconds,
+        TrackClock::Scene => at.seconds,
+        TrackClock::Frame => at.frame,
     }
 }
 
@@ -791,6 +831,109 @@ mod tests {
         assert!(
             pose.orientation.is_some(),
             "and the orientation is the track's"
+        );
+    }
+
+    // The document chooses which clock a track reads. Two tracks on one node:
+    // one on frames (0 to 6 over 60 frames), one on seconds (0 to 1 over one
+    // second). A clock at 30 frames and one second answers 3 and 1; at 60
+    // frames and no seconds, 6 and 0. Each track reads its own arrow.
+    // MUT:frame-read-as-seconds — `clock_of` answering `at.seconds` for
+    // `Frame` reddens the first assertion.
+    #[test]
+    fn a_frame_clocked_track_reads_the_frame_not_the_second() {
+        let text = concat!(
+            "schema = 1\nid = \"two-clocks\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"slide\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nclock = \"frame\"\nkeys = [[0.0, 0.0], [60.0, 6.0]]\n\n",
+            "[[nodes]]\nid = \"pulse\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"y\"\nkeys = [[0.0, 0.0], [1.0, 1.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let at = tracks
+            .position_at(
+                "box",
+                Clock {
+                    seconds: 1.0,
+                    frame: 30.0,
+                },
+            )
+            .unwrap();
+        assert!((at[0] - 3.0).abs() < 1e-9, "frame 30 of 60: {at:?}");
+        assert!((at[1] - 1.0).abs() < 1e-9, "second 1 of 1: {at:?}");
+        let at = tracks
+            .position_at(
+                "box",
+                Clock {
+                    seconds: 0.0,
+                    frame: 60.0,
+                },
+            )
+            .unwrap();
+        assert!((at[0] - 6.0).abs() < 1e-9, "frame 60 of 60: {at:?}");
+        assert!((at[1] - 0.0).abs() < 1e-9, "second 0 of 1: {at:?}");
+    }
+
+    // A bare number is seconds on the reference rate, 60 frames a second — the
+    // frame a still of that instant is drawn at (`SceneFrame::at_seconds`), and
+    // the reading every test above has been taking. A document's own
+    // `frame_rate` is the second argument.
+    #[test]
+    fn a_bare_seconds_value_is_the_reference_frame() {
+        let text = concat!(
+            "schema = 1\nid = \"still\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"slide\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nclock = \"frame\"\nkeys = [[0.0, 0.0], [60.0, 6.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let x = |at: Clock| tracks.position_at("box", at).unwrap()[0];
+        assert!(
+            (x(1.0.into()) - 6.0).abs() < 1e-9,
+            "one second is frame 60 at 60 fps"
+        );
+        assert!(
+            (x(Clock::at_seconds(1.0, 30.0)) - 3.0).abs() < 1e-9,
+            "and frame 30 at 30 fps"
+        );
+        assert_eq!(
+            Clock::at_seconds(2.0, 60.0).frame,
+            120.0,
+            "the native still lane's number"
+        );
+    }
+
+    // The crate's own frame scene: one loop a second at 60 frames a second,
+    // keys written in frames. At half a second the frame is 30 and the cube is
+    // at +2; at a quarter it is at 0; and a clock that says an eighth of a
+    // second but frame 45 reads half way down the far slope (0) — the seconds
+    // would have said -1.5, and frame 0 would have said -2: the frame moved it,
+    // and only the frame. Read here because a scene must never go unread.
+    // MUT:frame-read-as-seconds — the `late` assertions redden; so does a
+    // `tracked_position` that ignores its clock.
+    #[test]
+    fn the_crate_s_own_frame_scene_counts_frames() {
+        let text = std::fs::read_to_string("scenes/cube-frame.toml").unwrap();
+        let tracks = Tracks::of(&doc(&text));
+        assert_eq!(tracks.len(), 1, "one anim.track, on frames");
+        let x = |at: Clock| tracks.position_at("cube", at).unwrap()[0];
+        assert!((x(0.25.into()) - 0.0).abs() < 1e-9, "frame 15: half way up");
+        assert!((x(0.5.into()) - 2.0).abs() < 1e-9, "frame 30: at +2");
+        let late = Clock {
+            seconds: 0.125,
+            frame: 45.0,
+        };
+        assert!(
+            (x(late) - 0.0).abs() < 1e-9,
+            "frame 45: half way down: {}",
+            x(late)
+        );
+        // Which is also what the page reads: the lane's `data-track`.
+        let tracked = tracks.tracked_position(late).unwrap();
+        assert!(
+            (tracked[0] - 0.0).abs() < 1e-9,
+            "tracked_position takes the clock: {tracked:?}"
         );
     }
 
