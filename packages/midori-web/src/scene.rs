@@ -220,23 +220,34 @@ pub fn frame(
                 if let Some([x, y, z]) = pose.position {
                     model[3] = [x as f32, y as f32, z as f32, 1.0];
                 }
-                if pose.rotate.is_some() || pose.scale.is_some() {
+                if pose.rotate.is_some() || pose.scale.is_some() || pose.orientation.is_some() {
                     let base_rotate = node
                         .transform
                         .as_ref()
                         .map(|t| t.rotate)
                         .unwrap_or([0.0; 3]);
                     let base_scale = node.transform.as_ref().map(|t| t.scale).unwrap_or([1.0; 3]);
-                    let rotate = pose.rotate.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32]);
                     let scale = pose.scale.map(|s| [s[0] as f32, s[1] as f32, s[2] as f32]);
-                    let composed = TransformSpec {
-                        x: model[3][0],
-                        y: model[3][1],
-                        z: model[3][2],
-                        rotate: rotate.unwrap_or(base_rotate),
-                        scale: scale.unwrap_or(base_scale),
+                    // Rotations last: a node carries at most one orientation, so
+                    // a slerped `anim.rotation` answer replaces whatever the
+                    // Euler basis (document or axis track) would have written —
+                    // the shape of the native renderer's write. `trs` takes a
+                    // unit quaternion; the keys are normalised at parse and
+                    // `blend_rotations` normalises its answer.
+                    let rotation = match pose.orientation {
+                        Some(q) => [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
+                        None => euler_xyz_to_quaternion(
+                            pose.rotate
+                                .map(|r| [r[0] as f32, r[1] as f32, r[2] as f32])
+                                .unwrap_or(base_rotate),
+                        ),
                     };
-                    model = transform_matrix(&composed);
+                    model = crate::math::Mat4::trs(
+                        [model[3][0], model[3][1], model[3][2]],
+                        rotation,
+                        scale.unwrap_or(base_scale),
+                    )
+                    .0;
                 }
                 let morph = morph_of(&node.id);
                 // `ModelConfig` spells the colour `color`; it has no `tint` and
@@ -416,6 +427,7 @@ mod tests {
                 position: None,
                 rotate: Some([0.0, quarter, 0.0]),
                 scale: None,
+                orientation: None,
             },
             &no_morph,
         );
@@ -426,6 +438,127 @@ mod tests {
             "+x lands on -z under a quarter turn: {m:?}"
         );
         assert!(m[0][0].abs() < 0.01, "and not on +x: {m:?}");
+    }
+
+    // The same matrix through the quaternion kind: `anim.rotation` is not read
+    // axis by axis, it replaces the whole orientation, so the proof is the same
+    // quarter turn — read from the document, through `Tracks`, not typed in.
+    #[test]
+    fn a_quaternion_track_reaches_the_model_matrix() {
+        let text = concat!(
+            "schema = 1\nid = \"spin\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"t\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.7071068, 0.0, 0.7071068]]\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let tracks = crate::tracks::Tracks::of(&doc);
+        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let m = f.draws[0].model;
+        // Column-major: column 0 is where +x lands. A quarter turn about y
+        // sends +x to -z, the same place the Euler track above sends it.
+        assert!(
+            m[0][2] < -0.99,
+            "+x lands on -z under a quarter turn: {m:?}"
+        );
+        assert!(m[0][0].abs() < 0.01, "and not on +x: {m:?}");
+    }
+
+    // A node carries one orientation. When both an Euler-axis track and a
+    // quaternion track speak for it (a document the native mount refuses, so
+    // this is the shape of the write and not a policy), the slerped answer
+    // wins, as the native renderer's "rotations last" write does. Typed in
+    // rather than parsed: the point is which answer `frame` takes.
+    #[test]
+    fn a_quaternion_answer_replaces_the_euler_one() {
+        let text = concat!(
+            "schema = 1\nid = \"both\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        // Euler: a quarter turn about x. Quaternion: a quarter turn about y.
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let s = 2.0f64.powf(-0.5);
+        let f = frame(
+            &doc,
+            0.0,
+            &|_| crate::tracks::Pose {
+                position: None,
+                rotate: Some([quarter, 0.0, 0.0]),
+                scale: None,
+                orientation: Some([0.0, s, 0.0, s]),
+            },
+            &no_morph,
+        );
+        let m = f.draws[0].model;
+        assert!(
+            m[0][2] < -0.99,
+            "+x lands on -z (the y turn), not on +y: {m:?}"
+        );
+        assert!(m[0][1].abs() < 0.01, "and not on +y (the x turn): {m:?}");
+    }
+
+    // A quaternion track replaces the ORIENTATION only: the node's translation
+    // and scale still come from `[nodes.transform]` (and from any translation
+    // track), as the native renderer's "rotations last" write does. The
+    // adversarial seat measured that dropping either fallback kept every test
+    // green.
+    // MUT:orientation-drops-scale — `scale.unwrap_or([1.0; 3])` reddens this.
+    // MUT:orientation-drops-translation — using the document's translation
+    // instead of the tracked one reddens this.
+    #[test]
+    fn a_quaternion_track_keeps_translation_and_scale() {
+        let text = concat!(
+            "schema = 1\nid = \"keep\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\n",
+            "x = 1.5\ny = 1.4\nz = -2.0\nscale = [2.0, 3.0, 4.0]\n",
+            "[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"slide\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\n\n",
+            "[[nodes]]\nid = \"spin\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let tracks = crate::tracks::Tracks::of(&doc);
+        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let m = f.draws[0].model;
+        // Translation: the track moved x to 5; y and z stand where the document put them.
+        assert!((m[3][0] - 5.0).abs() < 1e-6, "tracked x: {m:?}");
+        assert!((m[3][1] - 1.4).abs() < 1e-5, "document y: {m:?}");
+        assert!((m[3][2] - -2.0).abs() < 1e-6, "document z: {m:?}");
+        // Scale: the identity orientation keeps the diagonal equal to the document's scale.
+        assert!((m[0][0] - 2.0).abs() < 1e-5, "x scale: {m:?}");
+        assert!((m[1][1] - 3.0).abs() < 1e-5, "y scale: {m:?}");
+        assert!((m[2][2] - 4.0).abs() < 1e-5, "z scale: {m:?}");
+    }
+
+    // A quaternion track REPLACES the orientation; it does not multiply the
+    // document's Euler rotation. With an identity quaternion track on a node
+    // whose document rotation is not zero, the model's basis is the identity —
+    // while a `q * euler` composition would still show the tilt.
+    // MUT:orientation-multiplies-euler — composing instead of replacing reddens this.
+    #[test]
+    fn a_quaternion_track_replaces_the_document_rotation() {
+        let text = concat!(
+            "schema = 1\nid = \"replace\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.transform]\n",
+            "rotate = [0.6, 0.0, 0.4]\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"spin\"\nkind = \"anim.rotation\"\n[nodes.config]\n",
+            "target = \"box\"\nkeys = [[0.0, 0.0, 0.0, 0.0, 1.0]]\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let tracks = crate::tracks::Tracks::of(&doc);
+        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0), &no_morph);
+        let m = f.draws[0].model;
+        assert!(
+            (m[0][0] - 1.0).abs() < 1e-6,
+            "identity basis, not the tilt: {m:?}"
+        );
+        assert!(
+            m[0][1].abs() < 1e-6 && m[0][2].abs() < 1e-6,
+            "no tilt left: {m:?}"
+        );
+        assert!(m[1][1] > 0.99 && m[2][2] > 0.99, "diagonal is 1: {m:?}");
     }
 
     #[test]
@@ -444,6 +577,7 @@ mod tests {
                 position: None,
                 rotate: None,
                 scale: Some([3.0, 2.0, 1.0]),
+                orientation: None,
             },
             &no_morph,
         );

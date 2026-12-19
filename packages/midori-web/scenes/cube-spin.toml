@@ -1,0 +1,50 @@
+# A cube the web component SPINS as one orientation: an `anim.rotation`
+# whose keys are whole quaternions, slerped between. `cube-turn.toml` next door
+# turns the same cube one Euler axis at a time; this is the quaternion kind, and
+# the two are not the same curve (`scenes/anim/turn.toml` says why).
+#
+# The cube is rotated about x and z as well (its still transform) so a turn
+# about y sweeps a face across the centre: the lit pixel changes with it.
+schema = 1
+id = "cube-spin"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "cube"
+kind = "model.gltf"
+[nodes.transform]
+rotate = [0.6, 0.0, 0.4]
+[nodes.config]
+asset = "cube.glb"
+
+# A quarter turn about y every two seconds, from the identity: at one second
+# the orientation is 45 degrees, which is what the tests above pin.
+[[nodes]]
+id = "spin"
+kind = "anim.rotation"
+[nodes.config]
+target = "cube"
+keys = [[0.0, 0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.7071068, 0.0, 0.7071068]]
+mode = "loop"

@@ -10,16 +10,17 @@
 //! What it draws in this first cut: one `model.gltf` (a single primitive, PBR
 //! metallic-roughness, no textures, up to four morph targets with their
 //! POSITION deltas applied and their NORMAL deltas read but not applied),
-//! `light.directional`, `light.ambient`, a perspective `camera`, and the position a
-//! `anim.track` / `anim.vector` puts a node at. Skinning, textures, shadows,
-//! environments and the interface kinds are the next slices. `scene::frame` takes a `pose_of`
-//! lookup and a `morph_of` lookup: `tracks::Tracks` answers the first from the
-//! document's `anim.track` and `anim.vector` nodes, and `morph::Morphs` the
-//! second from its `anim.morph` nodes, at the clock `boot` carries (the
-//! animation-frame timestamp, with the first callback as its origin) —
-//! translation, rotation and scale alike, and the morph weights by the glb's
-//! own target names. `anim.rotation` (the quaternion-slerp kind), `anim.fsm` /
-//! `state` and the `Frame` clock are still unread.
+//! `light.directional`, `light.ambient`, a perspective `camera`, and the position,
+//! rotation and scale an `anim.track` / `anim.vector` puts a node at. Skinning,
+//! textures, shadows, environments and the interface kinds are the next slices.
+//! `scene::frame` takes a `pose_of` lookup and a `morph_of` lookup: `tracks::Tracks`
+//! answers the first from the document's `anim.track`, `anim.vector` and
+//! `anim.rotation` nodes, and `morph::Morphs` the second from its `anim.morph` nodes,
+//! at the clock `boot` carries (the animation-frame timestamp, with the first
+//! callback as its origin) — translation, rotation and scale alike,
+//! `anim.rotation` (the quaternion-slerp kind) through the same lookup, replacing
+//! the Euler orientation whole, and the morph weights by the glb's own target
+//! names. `anim.fsm` / `state` and the `Frame` clock are still unread.
 
 #![deny(unsafe_code)]
 
