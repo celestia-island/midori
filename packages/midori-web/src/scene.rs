@@ -122,10 +122,9 @@ pub fn euler_xyz_to_quaternion(r: [f32; 3]) -> [f32; 4] {
     ]
 }
 
-/// Build the frame from the document and a clock, through a `position_of`
-/// lookup the caller supplies: the anim maths live in `midori-anim-core`, which
-/// this crate does not depend on yet — the lookup is where they will plug in,
-/// and until then the boot answers `None` for every node.
+/// Build the frame from the document and a clock, through a `pose_of` lookup the
+/// caller supplies: the anim maths live in `midori-anim-core`, and `tracks`
+/// answers the lookup from the document's own track nodes.
 pub fn frame(doc: &SceneDocument, at: f64, pose_of: &dyn Fn(&str) -> crate::tracks::Pose) -> Frame {
     let (width, height) = doc
         .window
@@ -397,6 +396,28 @@ mod tests {
         assert!((m[0][0] - 3.0).abs() < 1e-6, "x scale in the matrix: {m:?}");
         assert!((m[1][1] - 2.0).abs() < 1e-6, "y scale in the matrix: {m:?}");
         assert!((m[2][2] - 1.0).abs() < 1e-6, "z scale in the matrix: {m:?}");
+    }
+
+    // The same through `frame`: a picky difference, but the matrix is where a
+    // zero scale actually makes the model vanish.
+    #[test]
+    fn a_scale_track_on_a_transformless_node_does_not_collapse_the_matrix() {
+        let text = concat!(
+            "schema = 1\nid = \"collapse\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"s\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 2.0]]\n",
+        );
+        let doc = SceneDocument::from_text(text).unwrap();
+        let tracks = crate::tracks::Tracks::of(&doc);
+        let f = frame(&doc, 0.0, &|id| tracks.pose_at(id, 0.0));
+        let m = f.draws[0].model;
+        assert!((m[0][0] - 2.0).abs() < 1e-6, "x scale: {m:?}");
+        assert!(
+            (m[1][1] - 1.0).abs() < 1e-6,
+            "y must stay 1, not collapse to 0: {m:?}"
+        );
+        assert!((m[2][2] - 1.0).abs() < 1e-6, "z likewise: {m:?}");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! list can ask: given a node id and a clock, where is it?
 //!
 //! The maths are `midori-anim-core`'s. This module is the join: it parses the
-//! track nodes out of the document once, and answers `position_of` for the
+//! track nodes out of the document once, and answers `pose_of` for the
 //! frame being built. Until this existed the web renderer answered `None` for
 //! every node — the clock was 0 and no curve was read, which is why a scene
 //! with a track drew its first key and never moved.
@@ -40,12 +40,27 @@ pub struct Track {
 /// replaces the whole translation with what `position_of` answers, so a `[x, 0,
 /// 0]` answer for a node placed at `y = 1.4` would drop it onto the ground. The
 /// still position is the base, and only the tracked axes are overwritten.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Base {
     position: [f64; 3],
     /// Intrinsic x-y-z Euler radians, as the document writes them.
     rotate: [f64; 3],
     scale: [f64; 3],
+}
+
+impl Default for Base {
+    /// A node with no `[nodes.transform]` stands at the origin, unrotated, at
+    /// **unit** scale — the native renderer's `Transform::default()`. Deriving
+    /// `Default` would give scale `[0.0; 3]`, and a node with only an x scale
+    /// track would answer `Some([v, 0, 0])`: the model collapses to a plane and
+    /// disappears. Measured by both the adversarial and the mutation seat.
+    fn default() -> Self {
+        Base {
+            position: [0.0; 3],
+            rotate: [0.0; 3],
+            scale: [1.0; 3],
+        }
+    }
 }
 
 /// What a node looks like at one instant: the three parts of its transform a
@@ -67,11 +82,6 @@ impl Pose {
         rotate: None,
         scale: None,
     };
-
-    /// Whether no track said anything about this node.
-    pub fn is_still(&self) -> bool {
-        self.position.is_none() && self.rotate.is_none() && self.scale.is_none()
-    }
 }
 
 /// What the document says moves, parsed once.
@@ -192,6 +202,15 @@ impl Tracks {
     /// parts a track speaks for. A part no track moves is `None`, so `scene`
     /// keeps the value `[nodes.transform]` wrote — the same rule the native
     /// renderer's `if let Some(value) = blend(..)` follows per axis.
+    ///
+    /// One difference from native, measured by the adversarial seat: native
+    /// reads its Euler basis back from the mounted quaternion
+    /// (`rotation.to_euler(XYZ)`), while this reader starts from the document's
+    /// own `[rx, ry, rz]`. For a document whose y component is inside ±π/2 the
+    /// two agree; outside it `to_euler` picks a canonical branch and a track on
+    /// one axis moves the other two as well. The repository's scenes sit inside
+    /// that range (the seat measured 0.0 difference on `cube-turn.toml` and on
+    /// `scenes/threejs/webgl_geometry_cube/scene.toml`).
     pub fn pose_at(&self, node: &str, seconds: f64) -> Pose {
         let base = self.bases.get(node).copied().unwrap_or_default();
         Pose {
@@ -233,9 +252,14 @@ impl Tracks {
     /// total would call a working rotation track broken (measured on
     /// `scenes/cube-turn.toml`).
     pub fn translation_tracks(&self) -> usize {
+        // The same filter `blend` applies: a track that carries no weight is
+        // skipped there (`weight <= 0.0`), so counting it here would make the
+        // page's "how many can answer" disagree with "how many did" — a
+        // `weight = 0.0` translation track passes `check` and answers nothing,
+        // which the adversarial seat measured as a false failure in the lane.
         self.tracks
             .iter()
-            .filter(|t| t.property == Property::Position)
+            .filter(|t| t.property == Property::Position && t.weight > 0.0)
             .count()
     }
 
@@ -737,6 +761,80 @@ mod tests {
             (whole[2] - 0.4).abs() < 1e-6,
             "z keeps the document's 0.4: {whole:?}"
         );
+    }
+
+    // A node with no `[nodes.transform]` stands at unit scale. The first cut
+    // derived `Default` for `Base`, which makes scale `[0.0; 3]`: a node with
+    // only an x scale track answered `Some([v, 0, 0])` and the model collapsed
+    // to a plane — the adversarial and the mutation seats each measured it.
+    #[test]
+    fn a_node_with_no_transform_keeps_unit_scale() {
+        let text = concat!(
+            "schema = 1\nid = \"nobase\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"s\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\nproperty = \"scale\"\naxis = \"x\"\nkeys = [[0.0, 2.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        let pose = tracks.pose_at("box", 0.0);
+        let scale = pose.scale.expect("the track moves x");
+        assert!((scale[0] - 2.0).abs() < 1e-9, "x is the track's: {scale:?}");
+        assert!(
+            (scale[1] - 1.0).abs() < 1e-9,
+            "y is unit, not zero: {scale:?}"
+        );
+        assert!(
+            (scale[2] - 1.0).abs() < 1e-9,
+            "z is unit, not zero: {scale:?}"
+        );
+    }
+
+    // The two predicates the browser lane reads: how many tracks can answer a
+    // translation, and which node's translation they answer. Both were additions
+    // of the W3d delta with no unit test — the adversarial seat mutated each one
+    // back and got 45 green.
+    #[test]
+    fn the_translation_predicates_count_and_pick_position_tracks_only() {
+        // One rotation track first, then one translation track: the count is 1
+        // (not 2) and the position lookup finds the second node, not the first.
+        let text = concat!(
+            "schema = 1\nid = \"preds\"\n\n",
+            "[[nodes]]\nid = \"a\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"turn\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"a\"\nproperty = \"rotation\"\naxis = \"y\"\nkeys = [[0.0, 0.0]]\n\n",
+            "[[nodes]]\nid = \"b\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"slide\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"b\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 2, "both tracks are in the document");
+        assert_eq!(
+            tracks.translation_tracks(),
+            1,
+            "only one moves a translation"
+        );
+        let p = tracks.tracked_position(0.0).expect("the slide answers");
+        assert!(
+            (p[0] - 5.0).abs() < 1e-9,
+            "and it is node b's 5.0, not a's: {p:?}"
+        );
+    }
+
+    // A `weight = 0.0` translation track passes `check` and answers nothing, so
+    // it must not be counted: counting it made the browser lane expect a
+    // position the blend could not give (the adversarial seat measured that).
+    #[test]
+    fn a_zero_weight_translation_track_is_not_counted() {
+        let text = concat!(
+            "schema = 1\nid = \"zerow\"\n\n",
+            "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
+            "[[nodes]]\nid = \"z\"\nkind = \"anim.track\"\n[nodes.config]\n",
+            "target = \"box\"\naxis = \"x\"\nkeys = [[0.0, 5.0]]\nweight = 0.0\n",
+        );
+        let tracks = Tracks::of(&doc(text));
+        assert_eq!(tracks.len(), 1, "the track parses: check allows weight 0");
+        assert_eq!(tracks.translation_tracks(), 0, "but it cannot answer");
+        assert_eq!(tracks.tracked_position(0.0), None);
     }
 
     // A node no track names is still where the document put it.

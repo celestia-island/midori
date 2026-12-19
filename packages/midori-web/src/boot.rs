@@ -165,10 +165,11 @@ fn draw_now() {
             // a curve: routing `position_at` back to `None` (the bug this slice
             // replaced) leaves the clock advancing and the frames counting. This
             // is the number a track answers.
-            // How many tracks the document carries, so the page can tell a still
-            // scene from one whose tracks answered nothing: `data-track` is empty
-            // in both cases, and a lane that only reads the attribute would call
-            // a broken track green.
+            // How many tracks can move a TRANSLATION, so the page can tell a
+            // still scene from one whose translation tracks answered nothing:
+            // `data-track` is empty in both cases, and a lane that only reads the
+            // attribute would call a broken track green. Not the total: a scene
+            // whose only track turns its model carries tracks and no translation.
             state.gl.platform().set_attribute(
                 &canvas,
                 "data-tracks",

@@ -11,12 +11,12 @@
 //! metallic-roughness, no textures), `light.directional`, `light.ambient`, a
 //! perspective `camera`, and the position a `anim.track` / `anim.vector` puts a
 //! node at. Skinning, morph targets, textures, shadows, environments and the
-//! interface kinds are the next slices. `scene::frame` takes a `position_of`
+//! interface kinds are the next slices. `scene::frame` takes a `pose_of`
 //! lookup, and `tracks::Tracks` answers it from the document's `anim.track` and
 //! `anim.vector` nodes at the clock `boot` carries (the animation-frame
-//! timestamp, with the first callback as its origin). `anim.fsm` / `state`,
-//! `property = "rotation"` / `"scale"` tracks and the `Frame` clock are still
-//! unread.
+//! timestamp, with the first callback as its origin) — translation, rotation and
+//! scale alike. `anim.rotation` (the quaternion-slerp kind), `anim.fsm` /
+//! `state`, and the `Frame` clock are still unread.
 
 #![deny(unsafe_code)]
 
