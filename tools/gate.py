@@ -54,6 +54,9 @@ TOOLS = [
     # The engine-free crates must build on wasm32-wasip2 with a clean closure;
     # this is what keeps the browser-side renderer possible.
     "wasip2_closure",
+    # The browser probe: its verdicts are checked without a browser, so one whose
+    # light threshold or loop check stopped discriminating is caught here.
+    "web_probe",
     "gate",
 ]
 
@@ -215,6 +218,19 @@ def main(argv: list[str] | None = None) -> int:
 
 def selftest() -> int:
     checks = 0
+
+    # The three directories `main` insists on before it proves the tree. They
+    # are real trees on a working host and routinely deleted by housekeeping
+    # (`rm -rf target-<name>` between slices), so a selftest that read the
+    # caller's values would go red on a perfectly good checkout — measured:
+    # MIDORI_TARGET pointing at a target that had just been cleaned failed the
+    # OSError step with "cargo home, target dir or cargo bin missing".
+    import tempfile as _tempfile
+
+    _scratch = _tempfile.TemporaryDirectory(prefix="gate-selftest-dirs-")
+    _module = sys.modules[__name__]
+    _saved_dirs = (_module.HOME, _module.TARGET, _module.CARGO)
+    _module.HOME = _module.TARGET = _module.CARGO = _scratch.name
 
     def expect(condition: bool, what: str) -> None:
         nonlocal checks
@@ -542,6 +558,8 @@ def selftest() -> int:
         buffer = io.StringIO()
         tail(buffer, False)
         expect(buffer.getvalue().rstrip().endswith("gate: RED"), "a red run's tail ends RED")
+    _module.HOME, _module.TARGET, _module.CARGO = _saved_dirs
+    _scratch.cleanup()
     print(f"gate selftest: {checks} assertions passed", file=sys.stderr)
     return EXIT_OK
 

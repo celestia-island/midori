@@ -74,6 +74,7 @@ tools-selftest:
     python3 tools/perf_probe.py --selftest
     python3 tools/wasip2_closure.py --selftest
     python3 tools/lambert_probe.py --selftest
+    python3 tools/web_probe.py --selftest
 
 # One-shot gate: the fast half. Everything here is a unit test or a tool's own
 # selftest — nothing in it runs the real binary.
