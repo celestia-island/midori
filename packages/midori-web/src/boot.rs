@@ -88,7 +88,10 @@ fn run() -> Result<(), String> {
             };
             // The document decides which glb to fetch: one component draws one
             // mesh, and the name it is uploaded under is the name the frame's
-            // draws are matched by (`asset::glb_url_of` is both lookups).
+            // draws are matched by (`asset::glb_url_of` is both lookups). A
+            // document it cannot serve that way (a model naming no file, or two
+            // models naming different files) is refused here, by name, instead
+            // of fetched partly and drawn partly.
             let document = match midori_scene::SceneDocument::from_text(&text) {
                 Ok(document) => document,
                 Err(error) => {
@@ -96,7 +99,13 @@ fn run() -> Result<(), String> {
                     return;
                 }
             };
-            let glb_url = crate::asset::glb_url_of(&document);
+            let glb_url = match crate::asset::glb_url_of(&document) {
+                Ok(url) => url,
+                Err(error) => {
+                    publish("error", &error);
+                    return;
+                }
+            };
             let fetch_url = glb_url.clone();
             tairitsu_web::fetch_bytes(
                 &fetch_url,
@@ -122,7 +131,7 @@ fn run() -> Result<(), String> {
 /// The scene has arrived: upload its mesh, size the canvas and the viewport,
 /// draw, loop.
 fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Result<(), String> {
-    let asset = crate::asset::glb_url_of(document);
+    let asset = crate::asset::glb_url_of(document)?;
     let program = Program::link(&gl)?;
     let model = gltf::read_glb(glb).map_err(|e| format!("{asset}: {e}"))?;
     let cube = MeshOnGpu::upload(&gl, &model.mesh);
@@ -215,7 +224,7 @@ fn draw_now() {
                 at,
                 &|node| tracks.pose_at(node, clock),
                 &|node| morphs.weights_at(node, clock, targets),
-                &|_| skinning.palette(&|joint| tracks.pose_at(joint, clock)),
+                &|_| skinning.palette(&|joint| tracks.pose_at_joint(joint, clock)),
             );
             draw_frame(
                 &state.gl,

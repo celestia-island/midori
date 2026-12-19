@@ -406,10 +406,11 @@ def build_skin() -> bytes:
     the vertices of a bind pose that is supposed to be still — with identity
     matrices a wrong answer and a right one are the same picture.
 
-    The weights are the second half: the two left-hand vertices belong to joint
-    0, the bottom-right one to joint 1, and the top-right one is half and half,
-    so a shader that keeps one slot and drops the other draws a quad pinned to
-    one arm where a correct one bends it. `JOINTS_0` is written as four `u8`
+    The weights are the second half: the bottom-left corner belongs to joint 0
+    alone, the two right-hand corners belong to joint 1 alone, and the
+    top-LEFT one (the second vertex) is half and half, so a shader that keeps
+    one slot and drops the other draws a quad pinned to one arm where a
+    correct one bends it. `JOINTS_0` is written as four `u8`
     (what Blender and the corpus's Soldier write) and `WEIGHTS_0` as four `f32`.
     """
     # Two triangles over four corners, counter-clockwise seen from +Z.

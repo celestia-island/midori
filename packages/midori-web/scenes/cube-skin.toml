@@ -1,10 +1,14 @@
 # A skinned quad: `skin.glb` is two joints — `arm-a` at (0,1,0) and its child
-# `arm-b` at (1,0,0) — and four vertices weighted to them, the top-right one
-# half and half. The component draws it at the file's bind pose, which is the
-# flat quad the file's own vertices are, because nothing in this document moves
-# a joint: an `anim.track` names a DOCUMENT node, and a glb joint is not one
-# (the native anim plugin refuses a target it has not mounted, and a glb is one
-# asset under one `model.gltf`).
+# `arm-b` at (1,0,0) — and four vertices weighted to them, the top-LEFT one
+# (the second vertex) half and half. Nothing in this document moves a joint:
+# an `anim.track` names a DOCUMENT node, and a glb joint is not one — native's
+# anim plugin can only address nodes it has mounted, so a track whose target is
+# a document node id moves that node and not a same-named joint.
+#
+# A joint CAN be moved here today by a track whose target is a name no document
+# node claims (`Tracks::pose_at_joint`); this component's fixture does not do
+# it, because native cannot yet, and a document must not mean two things.
+#.
 #
 # The seam is `midori-web`'s `skin` module: each joint's world transform times
 # its inverse bind matrix, recomputed every frame from the glb's node tree and
@@ -15,7 +19,8 @@
 #
 # The component fetches the glb THIS document names (`asset` below): the scene
 # decides the file, and the canvas reports `data-joints` = 2 when the skin
-# arrived.
+# arrived. The page's SCENE_URL is still `cube.toml`, though: this document is
+# reachable by serving it under that name, not by the shipped page yet.
 schema = 1
 id = "cube-skin"
 

@@ -67,11 +67,13 @@ pub trait Gl {
     /// Build the VAO: position at 0, normal at 1, each morph delta at
     /// `MORPH_LOCATION + its slot`, the joint indices at `JOINTS_LOCATION` and
     /// the weights at `WEIGHTS_LOCATION` when the mesh carries a skin. A slot
-    /// the mesh does not have is left disabled, and a disabled attribute
-    /// reads GL's constant `(0, 0, 0, 1)`; `draw_frame` weighs the morph slots
-    /// with an explicit 0, and uploads the identity at `u_joints[0]` (the joint
-    /// a disabled `a_joints0` names, at the weight a disabled `a_weights0`
-    /// gives) for a draw with no skin.
+    /// the mesh does not have is left disabled, and GL's default for a
+    /// DISABLED attribute is the constant `(0, 0, 0, 1)` for every slot — so
+    /// a disabled `a_joints0` reads `(0,0,0,1)` and its `.w` names joint **1**
+    /// while a disabled `a_weights0` weighs `.w` at 1. `draw_frame` therefore
+    /// uploads the identity in EVERY `u_joints` slot, not just the first: the
+    /// slot a skinless draw happens to name is then the identity whatever it
+    /// is, and no stale matrix from an earlier draw is reachable.
     fn vertex_array(
         &self,
         positions: Handle,
@@ -309,13 +311,14 @@ pub fn draw_frame(
         // And every joint slot, the ones past this draw's palette to the
         // identity — for the same reason, one step further: the program is
         // shared by every draw, so a plain mesh drawn after a skinned one would
-        // otherwise read the skinned one's joint 0. A mesh with no skin has
-        // `a_joints0` / `a_weights0` disabled, and a disabled attribute reads
-        // (0,0,0,0) / (0,0,0,1): joint 0 at weight 1, which is the identity here
-        // and leaves the vertex where `u_model` puts it. The identity in every
-        // later slot is what keeps a stale matrix from a previous draw
-        // unreachable even when a hand-built mesh names a slot its palette has
-        // not got.
+        // otherwise read the skinned one's joints. A mesh with no skin has
+        // `a_joints0` / `a_weights0` disabled, and GL's default for a disabled
+        // attribute is `(0,0,0,1)` for EVERY slot — so the joint slot reads
+        // (0,0,0,1) and `.w` names joint **1** at weight 1, not joint 0. That
+        // is why every slot is uploaded, not only `u_joints[0]`: the identity
+        // then covers whichever slot the disabled attribute names, and no
+        // stale matrix from an earlier draw is reachable even when a hand-built
+        // mesh names a slot its palette has not got.
         for (slot, location) in program.joints.iter().enumerate() {
             let columns = draw
                 .joints
@@ -899,8 +902,9 @@ mod tests {
     // Every draw uploads the WHOLE u_joints array: the palette it has, and the
     // identity in the slots past it. The one program persists its uniforms from
     // draw to draw, so a skinned draw followed by a plain one would otherwise
-    // read the skinned one's joint 0 — and a mesh with no skin has a_joints0 and
-    // a_weights0 disabled, which reads joint 0 at weight 1.
+    // read the skinned one's joints — and a mesh with no skin has a_joints0 and
+    // a_weights0 disabled, which GL fills with `(0,0,0,1)` for both, i.e.
+    // joint **1** at weight 1: only a padded tail makes that harmless.
     //
     // MUT:draw-skips-joint-identity — uploading only the palette's own length
     // reds the second block (a plain draw would upload nothing).

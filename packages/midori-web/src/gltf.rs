@@ -41,8 +41,8 @@ use crate::math::Mat4;
 /// guarantees sixteen vertex attribute slots (WebGL 1 guarantees eight, and
 /// this program is `#version 300 es` on a `Webgl2` context). Position and
 /// normal hold two, these four hold six, one skin's `a_joints0` / `a_weights0`
-/// hold two more (`gl::JOINTS_LOCATION`, `gl::WEIGHTS_LOCATION`), and the six
-/// left over are what a later slice's `TEXCOORD_0`, tangent and colour will
+/// hold two more (`gl::JOINTS_LOCATION`, `gl::WEIGHTS_LOCATION`), and the
+/// eight left over are what a later slice's `TEXCOORD_0`, tangent and colour will
 /// draw on. Raising the budget means a fifth `a_morph` attribute, its uniform
 /// and a fifth term in the vertex shader; no scene in this repository asks for
 /// one, and a file with more than four is refused by name rather than drawn
@@ -230,8 +230,12 @@ pub enum GlbError {
     SkinWithoutWeights(usize),
     #[error("the primitive carries {0}; this reader reads one set of four")]
     ExtraJointSet(&'static str),
-    #[error("vertex {0}'s skin weights sum to {1}; glTF normalises them to 1")]
+    #[error("vertex {0}'s skin weights sum to {1}; glTF's weights sum to 1")]
     WeightSum(usize, f32),
+    #[error("vertex {0} has a skin weight that is not a finite number")]
+    WeightNotFinite(usize),
+    #[error("vertex {0} has a negative skin weight ({1}); glTF's weights are not negative")]
+    WeightNegative(usize, f32),
 }
 
 /// A JSON value, read by hand: the glb's JSON is a few hundred bytes and one
@@ -440,6 +444,35 @@ fn chunks(bytes: &[u8]) -> Result<(Json, &[u8]), GlbError> {
     Ok((json, bin))
 }
 
+/// The accessor's declared `(componentType, type)` pair — what its bytes are,
+/// as opposed to how wide one element of them is. The width table in [`view`]
+/// leaves pairs that share a width indistinguishable (a `VEC4` of four u8 and a
+/// `VEC4` of four u16 both say "four things"), so a reader that must read one
+/// specific pair asks for it here.
+fn declared(json: &Json, accessor_index: usize) -> Result<(usize, String), GlbError> {
+    let accessor = json
+        .get("accessors")
+        .and_then(|a| match a {
+            Json::Array(items) => Some(items),
+            _ => None,
+        })
+        .and_then(|a| a.get(accessor_index))
+        .ok_or_else(|| GlbError::UnsupportedAccessor(accessor_index, "no such accessor".into()))?;
+    let component = accessor
+        .get("componentType")
+        .and_then(Json::as_usize)
+        .unwrap_or(0);
+    let kind = accessor
+        .get("type")
+        .and_then(|t| match t {
+            Json::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+        .to_owned();
+    Ok((component, kind))
+}
+
 /// The accessor's bytes, with the width of one element (so the caller can
 /// tell a u16 index list from a u32 one).
 fn view<'a>(
@@ -639,12 +672,33 @@ fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
         None => Vec::new(),
     };
     let weights = match attributes.get("WEIGHTS_0").and_then(Json::as_usize) {
-        Some(index) => read_f32x4(view(bin, json, index)?.0),
+        Some(index) => {
+            // WEIGHTS_0 is `VEC4` `FLOAT`. Checking only the width would take
+            // four bytes to a row of a legal normalised u8/u16 weights array —
+            // which the vertex-count check further down would report as a
+            // mismatch, naming the wrong problem — and would accept a `MAT4`
+            // of sixteen floats as four vertices' weights. The declared pair
+            // is refused by name instead: normalised integer weights are not
+            // read here yet.
+            //
+            // MUT:weight-type-unchecked — dropping this check reds
+            // `an_integer_or_matrix_weight_array_is_refused_by_name`.
+            let (component, kind) = declared(json, index)?;
+            if (component, kind.as_str()) != (5126, "VEC4") {
+                return Err(GlbError::UnsupportedAccessor(
+                    index,
+                    format!("WEIGHTS_0 {kind} {component}"),
+                ));
+            }
+            read_f32x4(view(bin, json, index)?.0)
+        }
         None => Vec::new(),
     };
-    // glTF requires the pair: weights without indices weigh nothing, indices
-    // without weights would be read through an attribute the shader leaves
-    // disabled, i.e. (0,0,0,1) — a vertex pinned to joint 0 at weight 1.
+    // glTF requires the pair: weights without indices weigh nothing, and
+    // indices without weights would be read through an attribute the shader
+    // leaves disabled. GL's default for a disabled attribute is `(0,0,0,1)`
+    // for EVERY slot, so the joint slot reads joint **1** at weight 1 — not
+    // joint 0 (`gl` says the same next to the identity fill).
     match (joints.is_empty(), weights.is_empty()) {
         (true, false) => return Err(GlbError::NoJoints),
         (false, true) => return Err(GlbError::NoWeights),
@@ -668,15 +722,27 @@ fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
                     positions.len(),
                 ));
             }
-            // glTF normalises a vertex's four weights to sum to 1. The shader
-            // takes them as written, so a file that does not would shrink (or
-            // collapse) that vertex — refused by name rather than drawn smaller
-            // than the mesh says. The tolerance is a f32 exporter's rounding,
-            // not a licence: a quarter off is not a rounding.
+            // glTF's rule for WEIGHTS_0 is a MUST on the sign (no negative
+            // weight) and a SHOULD on the sum (close to 1, within 2e-7 times
+            // the number of non-zero weights). This reader enforces the sign,
+            // refuses a non-finite weight, and takes the sum as a hard rule
+            // with a wider tolerance — an exporter's f32 rounding, not a
+            // licence: a quarter off is not a rounding. The shader takes the
+            // numbers as written, so a negative weight extrapolates the vertex
+            // away from its joint and a NaN turns it into nothing.
             //
-            // MUT:weight-sum-unchecked — dropping this loop reds
+            // MUT:weight-nan-unchecked — dropping the finite test reds
+            // `a_negative_or_non_finite_weight_is_refused`;
+            // MUT:weight-negative-unchecked — dropping the sign test reds the
+            // same test; MUT:weight-sum-unchecked — dropping the sum test reds
             // `a_vertex_whose_weights_do_not_sum_to_one_is_refused`.
             for (vertex, row) in weights.iter().enumerate() {
+                if !row.iter().all(|weight| weight.is_finite()) {
+                    return Err(GlbError::WeightNotFinite(vertex));
+                }
+                if let Some(weight) = row.iter().find(|weight| **weight < 0.0) {
+                    return Err(GlbError::WeightNegative(vertex, *weight));
+                }
                 let sum: f32 = row.iter().sum();
                 if (sum - 1.0).abs() > 1e-3 {
                     return Err(GlbError::WeightSum(vertex, sum));
@@ -1614,6 +1680,12 @@ mod tests {
         vertex_joints: [u16; 4],
         /// What vertex 0 weighs (vertices 1 and 2 weigh joint 0 at 1.0).
         weights: [f32; 4],
+        /// The pair the WEIGHTS_0 accessor DECLARES. The bytes stay f32: a
+        /// declared pair other than (5126, "VEC4") is refused before they are
+        /// read.
+        weight_kind: (u32, &'static str),
+        /// Put the skin's last joint past the node list.
+        bad_joint: bool,
     }
 
     impl Default for SkinSpec {
@@ -1628,6 +1700,8 @@ mod tests {
                 attributes: true,
                 vertex_joints: [0, 0, 0, 0],
                 weights: [1.0, 0.0, 0.0, 0.0],
+                weight_kind: (5126, "VEC4"),
+                bad_joint: false,
             }
         }
     }
@@ -1695,7 +1769,7 @@ mod tests {
             accessor(position, 3, "VEC3", 5126),
             accessor(normal, 3, "VEC3", 5126),
             accessor(joint, 3, "VEC4", spec.component),
-            accessor(weight, 3, "VEC4", 5126),
+            accessor(weight, 3, spec.weight_kind.1, spec.weight_kind.0),
             accessor(index, 3, "SCALAR", 5123),
         ];
         let inverse_bind = if spec.inverse_bind {
@@ -1738,7 +1812,12 @@ mod tests {
         } else {
             String::new()
         };
-        let joint_list: Vec<usize> = (1..=spec.joints).collect();
+        let mut joint_list: Vec<usize> = (1..=spec.joints).collect();
+        if spec.bad_joint {
+            // One past the next index: nodes are 0 .. nodes.len()-1 (rig, the
+            // joints, then the mesh), so this names no node at all.
+            joint_list[spec.joints - 1] = spec.joints + 2;
+        }
         let inverse = match inverse_bind {
             Some(slot) => format!(",\"inverseBindMatrices\":{slot}"),
             None => String::new(),
@@ -1940,6 +2019,91 @@ mod tests {
             ..SkinSpec::default()
         };
         assert!(read_glb(&skin_glb(&spec)).is_ok());
+    }
+
+    // WEIGHTS_0 is VEC4 FLOAT. A normalised u8/u16 weight array is legal glTF
+    // and not read here; without the declared-pair check its four bytes a row
+    // would be taken as an f32 row and reported as a vertex-count mismatch,
+    // naming the wrong problem. A MAT4 of sixteen floats shares the width of
+    // four f32 rows' worth of data and must not be accepted as four vertices.
+    //
+    // MUT:weight-type-unchecked — dropping the declared-pair check reds both
+    // assertions (the u8 array becomes a count error, the MAT4 is accepted).
+    #[test]
+    fn an_integer_or_matrix_weight_array_is_refused_by_name() {
+        let spec = SkinSpec {
+            weight_kind: (5121, "VEC4"),
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::UnsupportedAccessor(3, "WEIGHTS_0 VEC4 5121".into()),
+            "a normalised u8 weight array is refused as itself, not as a count"
+        );
+        let spec = SkinSpec {
+            weight_kind: (5126, "MAT4"),
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::UnsupportedAccessor(3, "WEIGHTS_0 MAT4 5126".into()),
+            "a MAT4 is not four vertices' weights"
+        );
+    }
+
+    // glTF's weights are not negative and are finite numbers. The sum check
+    // alone lets a negative row whose sum happens to be 1 through ([-1, 2, 0,
+    // 0] sums to 1), and lets a NaN through because every comparison with NaN
+    // is false.
+    //
+    // MUT:weight-negative-unchecked — dropping the sign test reds the first
+    // case; MUT:weight-nan-unchecked — dropping the finite test reds the
+    // second.
+    #[test]
+    fn a_negative_or_non_finite_weight_is_refused() {
+        let spec = SkinSpec {
+            weights: [-1.0, 2.0, 0.0, 0.0],
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::WeightNegative(0, -1.0),
+            "the negative weight is named even though the row sums to 1"
+        );
+        let spec = SkinSpec {
+            weights: [f32::NAN, 1.0, 0.0, 0.0],
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::WeightNotFinite(0),
+            "a NaN weight is refused before the sum it would poison"
+        );
+    }
+
+    // A skin whose joints list names an index past the file's node list is
+    // refused when the file is read, with the skin and the index in the
+    // message. Left unchecked, the palette would index the node list per frame
+    // and panic inside the browser.
+    //
+    // MUT:skin-node-unchecked — dropping the joint >= nodes.len() test reds the
+    // unwrap_err() here (the mutation seat measured the whole suite staying
+    // green without this test).
+    #[test]
+    fn a_skin_joint_past_the_node_list_is_refused() {
+        let spec = SkinSpec {
+            bad_joint: true,
+            ..SkinSpec::default()
+        };
+        assert_eq!(
+            read_glb(&skin_glb(&spec)).unwrap_err(),
+            GlbError::SkinNode(0, 4),
+            "nodes are 0..3 (rig, two joints, mesh), so joint 4 names none"
+        );
+        assert_eq!(
+            GlbError::SkinNode(0, 4).to_string(),
+            "skin 0 names node 4 and the file has no such node"
+        );
     }
 
     // glTF lets a skin omit inverseBindMatrices; the specification says the

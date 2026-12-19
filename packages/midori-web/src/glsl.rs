@@ -68,8 +68,10 @@ void main() {
         + u_morph[3] * a_morph3;
     // glTF morphs in object space and skins after: the four weighted joint
     // matrices carry the morphed vertex. A mesh with no skin has both
-    // attributes disabled — (0,0,0,0) and (0,0,0,1) — so it reads joint 0 at
-    // weight 1, and `u_joints[0]` is the identity on a draw with no palette.
+    // attributes disabled, and GL's default for a disabled attribute is
+    // `(0,0,0,1)` for every slot — so the joint slot reads (0,0,0,1) and `.w`
+    // names joint **1** at weight 1. `gl` uploads the identity in every
+    // `u_joints` slot, which is what makes that harmless.
     mat4 skin = u_joints[joint_at(a_joints0.x)] * a_weights0.x
         + u_joints[joint_at(a_joints0.y)] * a_weights0.y
         + u_joints[joint_at(a_joints0.z)] * a_weights0.z
