@@ -133,6 +133,13 @@ impl Tracks {
     /// advancing). This number changes only when a track does.
     pub fn tracked_position(&self, seconds: f64) -> Option<[f64; 3]> {
         let first = self.tracks.first()?;
+        // The first track's target, whatever its property. A `rotation` track
+        // leading the document would answer `None` here while the document does
+        // carry a track — a page reading this would see "a track that read
+        // nothing" rather than "a track that reads something else". No scene in
+        // the crate leads with a rotation track, so it is unreachable today; the
+        // fix when it matters is to take the first track whose property is
+        // `Position`.
         self.position_at(&first.target, seconds)
     }
 

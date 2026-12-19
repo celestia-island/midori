@@ -238,7 +238,7 @@ PROBE = r"""
     // which `Number` turns into [0] — a track that never moves.
     track: (canvas.getAttribute('data-track') || '').split(',').filter((s) => s !== '').map(Number),
     // How many tracks the document carries: an empty `track` means 'no
-    // track" only when this is 0.
+    // track' only when this is 0.
     trackCount: Number(canvas.getAttribute('data-tracks') || 0),
     error: canvas.getAttribute('data-error'),
   };
