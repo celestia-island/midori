@@ -489,12 +489,18 @@ mod tests {
         assert!((at[2] - 3.0).abs() < 1e-9, "z from the vector: {at:?}");
     }
 
-    // The kind's whole reason: a vector's three axes take ONE share. With one
-    // vector in the document every weight normalizes to the same answer, so the
-    // test above cannot see the difference — this one puts a second track on x
-    // and checks the vector's y and z move by the same share as its x.
+    // The kind's whole reason: a vector's three axes take ONE share, and a
+    // track's weight is that share. With one vector in the document every
+    // weight normalizes to the same answer, so the test above cannot see it —
+    // this one puts a second track on x with a DIFFERENT weight, and the
+    // weighted mean on x is what changes if the vector's weight is dropped.
+    //
+    // Note what it does NOT show: y and z are the vector's own values, not
+    // scaled ones. `blend` is per axis and on an axis with one contributor the
+    // share cancels out. The first cut of this test asserted the scaled numbers
+    // and failed, which is how that got noticed.
     #[test]
-    fn a_vector_share_moves_its_y_and_z_the_same_way_as_its_x() {
+    fn a_vector_weight_reaches_the_blend() {
         let both = concat!(
             "schema = 1\nid = \"share\"\n\n",
             "[[nodes]]\nid = \"box\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"cube.glb\"\n\n",
@@ -510,8 +516,8 @@ mod tests {
         // purpose: with both at 1.0, replacing the vector's weight with 1.0 is
         // invisible (the seam seat measured that the first cut could not see
         // it). x is the weighted mean of the vector's 2.0 and the scalar's
-        // 0.0 = (2*2 + 1*0)/3 = 4/3; y and z only the vector has, scaled by the
-        // same 2/3 share = 8/3 and 4.
+        // 0.0 = (2*2 + 1*0)/3 = 4/3. y and z are the vector's own values — see
+        // the note above.
         assert!(
             (at[0] - 4.0 / 3.0).abs() < 1e-9,
             "x is the weighted mean (2*2 + 1*0)/3: {at:?}"
