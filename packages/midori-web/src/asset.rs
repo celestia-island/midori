@@ -12,6 +12,12 @@
 /// `get_pathname` is there today).
 pub const SCENE_URL: &str = "cube.toml";
 
+/// The glb the scene's model names, beside the page: fetched as BYTES through
+/// `fetch_bytes` (a text fetch would decode every non-UTF-8 byte of the binary
+/// into U+FFFD, silently). The packager already ships the whole `scenes/`
+/// directory, so no manifest change is needed — pinned by the same test below.
+pub const GLB_URL: &str = "cube.glb";
+
 /// The crate manifest, which holds the `[package.metadata.tairitsu.assets]`
 /// table that ships the scene. Read from this crate's own manifest at compile
 /// time, so the test below pins what the packager will read, not a copy of it.
@@ -38,6 +44,51 @@ mod tests {
             std::path::Path::new(&on_disk).is_file(),
             "{SCENE_URL} is not in scenes/ (cwd={:?})",
             std::env::current_dir().ok()
+        );
+    }
+
+    #[test]
+    fn the_glb_url_names_a_file_shipped_by_the_same_dir() {
+        assert!(!GLB_URL.starts_with('/'), "the URL is relative to the page");
+        // The glb sits in the SAME directory the manifest ships (`scenes/`), so
+        // this file is covered by the `extra-public-dirs` line — dropping it
+        // fails the manifest test below, which is the assertion that actually
+        // guards the shipping; this one only checks the file is there.
+        assert!(
+            std::path::Path::new(&format!("scenes/{GLB_URL}")).is_file(),
+            "{GLB_URL} is not in scenes/ (cwd={:?})",
+            std::env::current_dir().ok()
+        );
+    }
+
+    // The scene document's model names this same file as its asset: the glb
+    // URL, the shipped file and the scene's own reference are three spellings
+    // of one name, and this test is the one that pins them together (the seat
+    // measured that a scene naming another glb left every test green while the
+    // component drew nothing, because the mesh lookup matches by this name).
+    // MUT: glb-url-scene-mismatch — changing the scene's asset away from
+    // `cube.glb` reds this.
+    #[test]
+    fn the_scene_s_model_names_the_glb_url() {
+        let scene: toml::Value = toml::from_str(
+            &std::fs::read_to_string(format!("scenes/{SCENE_URL}"))
+                .expect("the scene document is in scenes/"),
+        )
+        .expect("the scene document parses");
+        let assets: Vec<&str> = scene
+            .get("nodes")
+            .and_then(|n| n.as_array())
+            .expect("nodes")
+            .iter()
+            .filter_map(|node| {
+                node.get("config")
+                    .and_then(|c| c.get("asset"))
+                    .and_then(|a| a.as_str())
+            })
+            .collect();
+        assert!(
+            assets.contains(&GLB_URL),
+            "the scene names {GLB_URL} as its model: {assets:?}"
         );
     }
 
