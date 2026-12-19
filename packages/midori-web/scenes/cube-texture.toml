@@ -1,0 +1,43 @@
+# A textured quad: `texture.glb` (written by `python3 tools/make_glb.py texture`)
+# carries a 2-triangle quad with TEXCOORD_0, an embedded 8x8 PNG checkerboard
+# (2x2-texel cells of red and blue), and one material whose `baseColorTexture`
+# names it. Nothing here moves the quad: the still is what proves the texture
+# reached the fragment stage, and `data-texture` reports `8x8` on the canvas.
+#
+# At the quad's centre (uv 0.5, 0.5, a cell corner) a LINEAR sample is the
+# average of two red and two blue texels, so the centre pixel is purple — a
+# colour no single texel is, and different from the untextured cube's grey.
+# The sampler asks for LINEAR_MIPMAP_LINEAR minification, so the component
+# generates a mip chain; every level of this checker averages to the same
+# purple, so the reading does not depend on which level the driver picks.
+schema = 1
+id = "cube-texture"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "quad"
+kind = "model.gltf"
+[nodes.config]
+asset = "texture.glb"

@@ -40,6 +40,7 @@ import json
 import math
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 EXIT_OK = 0
@@ -55,6 +56,7 @@ FIXTURES = {
     "morph": "scenes/anim/morph.glb",
     "animation": "scenes/anim/animated.glb",
     "skin": "packages/midori-web/scenes/skin.glb",
+    "texture": "packages/midori-web/scenes/texture.glb",
 }
 
 
@@ -73,6 +75,8 @@ def bytes_of(fixture: str) -> bytes:
         return build_animation()
     if fixture == "skin":
         return build_skin()
+    if fixture == "texture":
+        return build_texture()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 # The sphere, as a scene about a material wants it: fine enough that a
@@ -513,6 +517,188 @@ def build_skin() -> bytes:
     out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
     return bytes(out)
 
+#: The texture fixture's image: eight texels a side, two colours in 2x2-texel
+#: cells, so the quad's centre (uv 0.5, 0.5, exactly a cell corner) is the
+#: average of two red and two blue texels.
+TEXTURE_SIDE = 8
+TEXTURE_CELL = 2
+TEXTURE_RED = (255, 0, 0, 255)
+TEXTURE_BLUE = (0, 0, 255, 255)
+
+
+def checker_texel(x: int, y: int) -> tuple[int, int, int, int]:
+    """One texel of the fixture: red on an even 2x2 cell, blue on an odd one."""
+    even = ((x // TEXTURE_CELL) + (y // TEXTURE_CELL)) % 2 == 0
+    return TEXTURE_RED if even else TEXTURE_BLUE
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    """One PNG chunk: length, type, data, and the standard CRC."""
+    crc = zlib.crc32(kind + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+
+def _zlib_stored(data: bytes) -> bytes:
+    """A zlib stream of stored (uncompressed) DEFLATE blocks.
+
+    Stored blocks rather than zlib.compress because the fixture is committed and
+    --check compares it byte for byte: a zlib version that compressed
+    differently would fail a check nobody changed. These are the same bytes on
+    every Python.
+    """
+    out = bytearray(bytes([0x78, 0x01]))
+    at = 0
+    while True:
+        block = data[at : at + 0xFFFF]
+        at += len(block)
+        final = at >= len(data)
+        out.append(1 if final else 0)
+        out += struct.pack("<HH", len(block), len(block) ^ 0xFFFF)
+        out += block
+        if final:
+            break
+    out += struct.pack(">I", zlib.adler32(data) & 0xFFFFFFFF)
+    return bytes(out)
+
+
+def png_rgba(width: int, height: int, texel) -> bytes:
+    """An 8-bit RGBA PNG of width x height texels, filter 0, stored zlib.
+
+    The standard library alone: no imaging package is a dependency of this
+    repository, and the fixture this writes has to be auditable as source.
+    """
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # the filter byte: none
+        for x in range(width):
+            raw.extend(texel(x, y))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    signature = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    return (
+        signature
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", _zlib_stored(bytes(raw)))
+        + _png_chunk(b"IEND", bytes(0))
+    )
+
+
+def build_texture() -> bytes:
+    """The glTF binary with one base-colour texture: a quad, TEXCOORD_0, and an
+    8x8 PNG embedded in the BIN chunk.
+
+    The quad is two triangles in the XY plane wound so +Z is its front (the side
+    a scene's camera looks from, as the skin fixture's is), and the image is a
+    checkerboard of 2x2-texel cells, red and blue. At the quad's centre (uv
+    0.5, 0.5, exactly a cell corner) a LINEAR sample averages two red and two
+    blue texels, so the centre pixel is purple: a colour no single texel is and
+    no base-colour factor in this slice can produce, which is what makes the
+    browser probe's reading evidence that the texture was sampled. Every mip
+    level of a checker with equal areas averages to the same purple, so the
+    reading does not depend on which level a driver picks.
+
+    The sampler asks for LINEAR_MIPMAP_LINEAR minification (so the upload has to
+    generate a mip chain), CLAMP_TO_EDGE wrapping and LINEAR magnification. The
+    material's factors are written as a plain dielectric even though this
+    renderer reads them from the document, not from the file.
+    """
+    positions = [(-1.0, -1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0)]
+    normals = [(0.0, 0.0, 1.0)] * 4
+    uvs = [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
+    indices = (0, 2, 1, 1, 2, 3)
+    png = png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel)
+    chunks = [
+        ("positions", b"".join(struct.pack("<3f", *v) for v in positions)),
+        ("normals", b"".join(struct.pack("<3f", *v) for v in normals)),
+        ("uvs", b"".join(struct.pack("<2f", *uv) for uv in uvs)),
+        ("indices", b"".join(struct.pack("<H", i) for i in indices)),
+        ("image", png),
+    ]
+    binary = b""
+    views: dict[str, dict[str, int]] = {}
+    for name, payload in chunks:
+        # Every view starts on a four-byte boundary, as the specification
+        # requires of an accessor's offset (an image needs none, but keeping one
+        # rule for every view beats a special case).
+        binary += bytes((4 - len(binary) % 4) % 4)
+        views[name] = {"offset": len(binary), "length": len(payload)}
+        binary += payload
+    binary += bytes((4 - len(binary) % 4) % 4)
+
+    def accessor(name: str, component: int, count: int, kind: str) -> dict:
+        return {
+            "bufferView": list(views).index(name),
+            "componentType": component,
+            "count": count,
+            "type": kind,
+        }
+
+    gltf = {
+        "asset": {"version": "2.0", "generator": "midori tools/make_glb.py"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "textured", "mesh": 0}],
+        "meshes": [
+            {
+                "name": "textured",
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                        "indices": 3,
+                        "material": 0,
+                        "mode": 4,
+                    }
+                ],
+            }
+        ],
+        "materials": [
+            {
+                "name": "textured",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 0},
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.8,
+                },
+            }
+        ],
+        "textures": [{"sampler": 0, "source": 0}],
+        "samplers": [
+            {"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}
+        ],
+        "images": [{"bufferView": list(views).index("image"), "mimeType": "image/png"}],
+        "accessors": [
+            {
+                **accessor("positions", 5126, len(positions), "VEC3"),
+                "min": [min(v[i] for v in positions) for i in range(3)],
+                "max": [max(v[i] for v in positions) for i in range(3)],
+            },
+            accessor("normals", 5126, len(normals), "VEC3"),
+            accessor("uvs", 5126, len(uvs), "VEC2"),
+            accessor("indices", 5123, len(indices), "SCALAR"),
+        ],
+        # The vertex views carry a target; the image's does not (glTF 2.0: the
+        # field is for vertex and index buffers, and glTF-Validator reports an
+        # error for an override on an image).
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": views[name]["offset"],
+                "byteLength": views[name]["length"],
+                **({"target": target} if target is not None else {}),
+            }
+            for name, target in zip(views, [34962, 34962, 34962, 34963, None])
+        ],
+        "buffers": [{"byteLength": len(binary)}],
+    }
+    document = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    document += b" " * ((4 - len(document) % 4) % 4)
+    total = 12 + 8 + len(document) + 8 + len(binary)
+    out = bytearray()
+    out += b"glTF" + struct.pack("<II", 2, total)
+    out += struct.pack("<I", len(document)) + b"JSON" + document
+    out += struct.pack("<I", len(binary)) + b"BIN" + bytes(1) + binary
+    return bytes(out)
+
+
 def build_morph() -> bytes:
     """The glTF binary with two morph targets, named `tall` and `wide`.
 
@@ -844,6 +1030,77 @@ def selftest() -> int:
             struct.unpack("<4f", skin[weight_at + 16 : weight_at + 32]) == (0.5, 0.5, 0.0, 0.0),
             "the second vertex is half on each joint",
         )
+        # The texture fixture: a quad whose material names an embedded PNG, and
+        # a PNG this tool writes with the standard library alone.
+        expect(
+            committed("texture") == ROOT / "packages/midori-web/scenes/texture.glb",
+            "the texture is the web component's scenes/texture.glb",
+        )
+        texture = bytes_of("texture")
+        texture_json_len = struct.unpack("<I", texture[12:16])[0]
+        texture_doc = json.loads(texture[20 : 20 + texture_json_len])
+        texture_prim = texture_doc["meshes"][0]["primitives"][0]
+        expect(
+            texture_prim["attributes"].get("TEXCOORD_0") == 2,
+            "the quad carries TEXCOORD_0",
+        )
+        uv_accessor = texture_doc["accessors"][texture_prim["attributes"]["TEXCOORD_0"]]
+        expect(
+            uv_accessor["type"] == "VEC2" and uv_accessor["componentType"] == 5126,
+            "TEXCOORD_0 is VEC2 f32",
+        )
+        expect(
+            texture_doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            == 0,
+            "the material names texture 0",
+        )
+        expect(texture_doc["textures"][0]["source"] == 0, "which names image 0")
+        image = texture_doc["images"][0]
+        expect(image["mimeType"] == "image/png", "the image is a PNG")
+        expect("uri" not in image, "and it is embedded, not a uri")
+        expect(texture_doc["samplers"][0]["minFilter"] == 9987, "the sampler asks for mipmaps")
+        texture_binary = 20 + texture_json_len + 8
+        image_view = texture_doc["bufferViews"][image["bufferView"]]
+        png_at = texture_binary + image_view["byteOffset"]
+        png = texture[png_at : png_at + image_view["byteLength"]]
+        expect(
+            png[:8] == bytes([137, 80, 78, 71, 13, 10, 26, 10]),
+            "the image bytes are a PNG",
+        )
+        expect(struct.unpack(">II", png[16:24]) == (8, 8), "eight texels a side")
+        expect(png[24] == 8 and png[25] == 6, "eight bits a channel, RGBA")
+        expect(png[28] == 0, "not interlaced")
+        # The decompressed rows are the colours: every texel is red or blue, in
+        # 2x2 cells, and the two-by-two block around the centre holds two of
+        # each — which is the purple a LINEAR sample reads there.
+        idat_length = struct.unpack(">I", png[33:37])[0]
+        expect(png[37:41] == b"IDAT", "the second chunk is IDAT")
+        rows = zlib.decompress(png[41 : 41 + idat_length])
+        expect(
+            len(rows) == 8 * (1 + 8 * 4),
+            "eight rows of a filter byte and eight RGBA texels",
+        )
+
+        def texel(x: int, y: int) -> tuple[int, int, int, int]:
+            at = y * 33 + 1 + x * 4
+            return tuple(rows[at : at + 4])
+
+        expect(texel(0, 0) == (255, 0, 0, 255), "the first cell is red")
+        expect(texel(2, 0) == (0, 0, 255, 255), "the cell beside it is blue")
+        expect(
+            {texel(x, y) for y in range(8) for x in range(8)}
+            == {(255, 0, 0, 255), (0, 0, 255, 255)},
+            "only the two colours, in 2x2 cells",
+        )
+        around_centre = [texel(x, y) for x in (3, 4) for y in (3, 4)]
+        expect(around_centre.count((255, 0, 0, 255)) == 2, "two reds around the centre")
+        expect(around_centre.count((0, 0, 255, 255)) == 2, "and two blues")
+        # The same input is the same file: the PNG writer does not go through
+        # zlib.compress, so a zlib version bump cannot move these bytes.
+        expect(
+            hashlib.sha256(build_texture()).digest() == hashlib.sha256(texture).digest(),
+            "the texture is byte for byte",
+        )
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
@@ -851,6 +1108,7 @@ def selftest() -> int:
     expect(main(["morph", "--check"]) == EXIT_OK, "the committed morph.glb matches")
     expect(main(["animation", "--check"]) == EXIT_OK, "the committed animated.glb matches")
     expect(main(["skin", "--check"]) == EXIT_OK, "the committed skin.glb matches")
+    expect(main(["texture", "--check"]) == EXIT_OK, "the committed texture.glb matches")
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK
 

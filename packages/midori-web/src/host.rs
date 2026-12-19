@@ -13,7 +13,9 @@
 #[cfg(target_family = "wasm")]
 /// The `Gl` trait against the real host: one WIT op per call.
 pub mod wit {
-    use crate::gl::{Gl, Handle, JOINTS_LOCATION, MORPH_LOCATION, WEIGHTS_LOCATION, consts};
+    use crate::gl::{
+        Gl, Handle, JOINTS_LOCATION, MORPH_LOCATION, UV_LOCATION, WEIGHTS_LOCATION, consts,
+    };
     use tairitsu_vdom::platform::DomOps;
     use tairitsu_vdom::platform::query::QueryOps;
     use tairitsu_vdom::platform::webgl::{WebGLContext, WebGLContextKind, WebGLOps};
@@ -145,6 +147,7 @@ pub mod wit {
             indices: Handle,
             morphs: &[Handle],
             skin: Option<(Handle, Handle)>,
+            uv: Option<Handle>,
         ) -> Handle {
             let vao = self.platform.webgl_create_vertex_array(self.ctx);
             self.platform.webgl_bind_vertex_array(self.ctx, vao);
@@ -188,10 +191,71 @@ pub mod wit {
                         .webgl_vertex_attrib_pointer(self.ctx, location, 4, false, 16, 0);
                 }
             }
+            // a_uv0: two floats a vertex. A mesh with no TEXCOORD_0 leaves the
+            // slot disabled; GL's default for a disabled attribute is
+            // `(0,0,0,1)`, so the coordinate is `(0,0)` — which on the 1×1
+            // white fallback is white.
+            if let Some(uv) = uv {
+                self.platform
+                    .webgl_bind_buffer(self.ctx, consts::ARRAY_BUFFER, uv.0);
+                self.platform
+                    .webgl_enable_vertex_attrib_array(self.ctx, UV_LOCATION);
+                self.platform
+                    .webgl_vertex_attrib_pointer(self.ctx, UV_LOCATION, 2, false, 8, 0);
+            }
             self.platform
                 .webgl_bind_buffer(self.ctx, consts::ELEMENT_ARRAY_BUFFER, indices.0);
             self.platform.webgl_bind_vertex_array(self.ctx, 0);
             Handle(vao)
+        }
+
+        fn create_texture(&self) -> Handle {
+            Handle(self.platform.webgl_create_texture(self.ctx))
+        }
+
+        fn active_texture(&self, unit: u32) {
+            self.platform.webgl_active_texture(self.ctx, unit);
+        }
+
+        fn bind_texture(&self, target: u32, texture: Handle) {
+            self.platform
+                .webgl_bind_texture(self.ctx, target, texture.0);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn tex_image_2d(
+            &self,
+            target: u32,
+            level: i32,
+            internal_format: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+            format: i32,
+            kind: u32,
+            pixels: &[u8],
+        ) {
+            self.platform.webgl_tex_image2_d(
+                self.ctx,
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                border,
+                format,
+                kind,
+                pixels,
+            );
+        }
+
+        fn tex_parameter_i(&self, target: u32, pname: u32, param: i32) {
+            self.platform
+                .webgl_tex_parameter_i(self.ctx, target, pname, param);
+        }
+
+        fn generate_mipmap(&self, target: u32) {
+            self.platform.webgl_generate_mipmap(self.ctx, target);
         }
 
         fn clear(&self, color: [f32; 4]) {

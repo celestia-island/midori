@@ -4175,11 +4175,18 @@ dependencies = [
  "glam 0.30.10",
  "midori-anim-core",
  "midori-scene",
+ "minipng",
  "tairitsu-vdom",
  "tairitsu-web",
  "thiserror 2.0.21",
  "toml",
 ]
+
+[[package]]
+name = "minipng"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de129e6db0b4c69f59cde83990a5844989a93bbd23ab2dfbe48e68740a59327c"
 
 [[package]]
 name = "miniz_oxide"
