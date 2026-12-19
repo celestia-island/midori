@@ -459,11 +459,20 @@ fn read_targets(
 /// otherwise identical). A slot the file does not name has no entry, so a
 /// document drives it by `index`.
 ///
+/// The specification says the list and the primitive's `targets` have the same
+/// length, so a shorter or longer list is a file this reader cannot trust; it
+/// is taken as a PREFIX when short (the names it does give are the ones at
+/// those slots — no name slides) and truncated when long. Neither shape can
+/// mis-address a slot, which is why it is a tolerance and not a refusal.
+///
 /// A list holding anything that is not a string is discarded WHOLE rather
 /// than compacted: dropping a `null` entry would slide every later name down a
-/// slot and silently point a document at the wrong vertices (three.js discards
-/// such a list too, with a warning). An unusable list leaves every slot
-/// unnamed, which is the honest reading: addresses by `#index` still work.
+/// slot and silently point a document at the wrong vertices. (three.js does
+/// not discard it — it only warns when the list's LENGTH differs from the
+/// target count, and otherwise indexes its dictionary by whatever the entry
+/// is — so this is deliberately stricter, not a copy.) An unusable list leaves
+/// every slot unnamed, which is the honest reading: addresses by `#index`
+/// still work.
 fn target_names(json: &Json, prim: &Json) -> Vec<String> {
     fn strings(of: &Json) -> Option<Vec<String>> {
         let Json::Array(items) = of.get("extras")?.get("targetNames")? else {
@@ -782,6 +791,23 @@ mod tests {
             reader(r#"["tall", null, "wide"]"#),
             vec![None, None],
             "one bad entry discards the whole list, it does not shift the rest"
+        );
+        // The discriminating input: a list the same LENGTH as the target list
+        // with a bad entry in it. A `filter_map` that compacted would answer
+        // ["wide", None] here — the name sliding down a slot — while a
+        // length-only rule would keep both names; only "whole or nothing"
+        // answers [None, None].
+        assert_eq!(
+            reader(r#"[null, "wide"]"#),
+            vec![None, None],
+            "a same-length list with a bad entry is discarded whole"
+        );
+        // And a list that is merely SHORT is read as a prefix: the names it
+        // gives sit on the slots they were written for, so nothing can slide.
+        assert_eq!(
+            reader(r#"["tall"]"#),
+            vec![Some("tall".to_string()), None],
+            "a short list names the slots it covers and leaves the rest unnamed"
         );
         assert_eq!(
             reader(r#"["tall", "wide"]"#),
