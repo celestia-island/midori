@@ -10,7 +10,7 @@
 # file's, not the document's (compare `cube-skin.toml`, which poses a joint
 # through `Tracks::pose_at_joint`).
 #
-# What to look for: the quad starts at the file's bind pose (the keyboard
+# What to look for: the quad starts at the file's bind pose (the canvas
 # `data-pose` reads 1,0,0) and arm-b slides +2 in x over two seconds (at 1 s
 # the joint stands at (2,0,0)); past 2 s the pose holds, because native's
 # paused player clamps and this component matches it — a clip that loops is a

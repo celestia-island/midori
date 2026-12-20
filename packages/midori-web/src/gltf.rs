@@ -1528,9 +1528,20 @@ pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
     let nodes = read_nodes(json)?;
     let mut clips: Vec<Clip> = Vec::with_capacity(animations.len());
     for (animation, clip_json) in animations.iter().enumerate() {
+        if !matches!(clip_json, Json::Object(_)) {
+            return Err(GlbError::Malformed("animations[]"));
+        }
+        // A name the file writes is taken as written: a present-but-malformed
+        // one (a number, say) is refused by name rather than read as an
+        // anonymous clip, which would silently make the clip unchoosable by
+        // `animation = ".."`.
+        //
+        // MUT:clip-name-shape-defaulted — reading a number name as anonymous
+        // reds `a_malformed_clip_name_is_refused_by_name`.
         let name = match clip_json.get("name") {
+            None | Some(Json::Null) => None,
             Some(Json::String(text)) if !text.is_empty() => Some(text.clone()),
-            _ => None,
+            Some(_) => return Err(GlbError::Malformed("animation.name")),
         };
         if let Some(name) = &name
             && clips
@@ -2536,6 +2547,10 @@ mod tests {
         weight_kind: (u32, &'static str),
         /// Put the skin's last joint past the node list.
         bad_joint: bool,
+        /// Write the joint nodes without names.
+        name_joints: bool,
+        /// Write `skins[].joints` in reverse node order.
+        joints_order_swapped: bool,
     }
 
     impl Default for SkinSpec {
@@ -2552,6 +2567,8 @@ mod tests {
                 weights: [1.0, 0.0, 0.0, 0.0],
                 weight_kind: (5126, "VEC4"),
                 bad_joint: false,
+                name_joints: true,
+                joints_order_swapped: false,
             }
         }
     }
@@ -2644,9 +2661,12 @@ mod tests {
         rig_children.push(mesh_node);
         let mut joint_nodes = String::new();
         for at in 1..=spec.joints {
-            joint_nodes.push_str(&format!(
-                "{{\"name\":\"joint{at}\",\"translation\":[{at},0,0]}},"
-            ));
+            let named = if spec.name_joints {
+                format!("\"name\":\"joint{at}\",")
+            } else {
+                String::new()
+            };
+            joint_nodes.push_str(&format!("{{{named}\"translation\":[{at},0,0]}},"));
         }
         let skin_key = match spec.mesh_skin {
             Some(index) => format!(",\"skin\":{index}"),
@@ -2663,6 +2683,9 @@ mod tests {
             String::new()
         };
         let mut joint_list: Vec<usize> = (1..=spec.joints).collect();
+        if spec.joints_order_swapped {
+            joint_list.reverse();
+        }
         if spec.bad_joint {
             // One past the next index: nodes are 0 .. nodes.len()-1 (rig, the
             // joints, then the mesh), so this names no node at all.
@@ -4444,6 +4467,58 @@ mod tests {
     //
     // MUT:clip-animations-malformed-defaulted — a non-array `animations`
     // answered as no clips reds the first row.
+
+    // A clip entry that is not an object, and a `name` that is present but not
+    // a string, are each refused by name. Read as anonymous instead, the clip
+    // could never be chosen by `animation = ".."` and the scene would draw the
+    // bind pose forever with `data-clip` claiming nothing plays.
+    //
+    // MUT:clip-name-shape-defaulted — reading a number name as anonymous reds
+    // the second assertion.
+    #[test]
+    fn a_malformed_clip_name_is_refused_by_name() {
+        assert_eq!(
+            read_clip(r#"{"animations":[5]}"#, &[]).unwrap_err(),
+            GlbError::Malformed("animations[]"),
+        );
+        assert_eq!(
+            read_clip(r#"{"animations":[{"name":5,"channels":[]}]}"#, &[],).unwrap_err(),
+            GlbError::Malformed("animation.name"),
+        );
+        // An absent or null name is still the anonymous clip.
+        assert!(read_clip(r#"{"animations":[{"channels":[]}]}"#, &[]).is_ok());
+        assert!(read_clip(r#"{"animations":[{"name":null,"channels":[]}]}"#, &[],).is_ok());
+    }
+
+    // An UNNAMED joint is asked by its glTF NODE index — the same spelling a
+    // clip channel's unnamed target writes. This is only observable when the
+    // palette's joint order differs from the node order: slot 0's joint is node
+    // 2 here, so a palette keyed `#<slot>` would ask `#0`, hear nothing, and
+    // leave the joint at its bind pose while `data-clip` claimed playback (the
+    // seat that found this built exactly such a file).
+    //
+    // MUT:unnamed-joint-keyed-by-slot — keying the palette by the slot reds
+    // the keys assertion (the clip would miss the joint).
+    #[test]
+    fn an_unnamed_joints_clip_channel_meets_the_palette_by_node_index() {
+        let spec = SkinSpec {
+            component: 5121,
+            name_joints: false,
+            joints_order_swapped: true,
+            ..SkinSpec::default()
+        };
+        let skin = read_glb(&skin_glb(&spec)).unwrap().skin.unwrap();
+        // The file's joints read [2, 1] in slots — deliberately not node order
+        // — and the keys follow each joint's own node, not the slot.
+        assert_eq!(skin.joints, vec![2, 1]);
+        assert_eq!(
+            crate::skin::joint_key(&skin, 0),
+            "#2",
+            "slot 0's joint is node 2, and an unnamed node is `#<node index>`"
+        );
+        assert_eq!(crate::skin::joint_key(&skin, 1), "#1");
+    }
+
     #[test]
     fn a_present_but_malformed_animation_field_is_refused_by_name() {
         let cases = [

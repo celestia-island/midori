@@ -79,14 +79,18 @@ impl Skinning {
     }
 }
 
-/// The key a joint's pose is asked by: the glTF node's name, or `#<slot>` for a
-/// joint the file does not name (the `#index` spelling `morph` uses for an
-/// unnamed target).
-fn joint_key(skin: &Skin, slot: usize) -> String {
+/// The key a joint's pose is asked by: the glTF node's name, or `#<node
+/// index>` for a joint the file does not name. The node index is what a clip
+/// channel's unnamed target spells too (`gltf::read_animations`), so a clip
+/// reaches an unnamed joint without a translation layer — and because the
+/// index is the NODE's, a palette whose `joints` order differs from the node
+/// order still asks by each joint's own node (measured by the seat that found
+/// `#<slot>` here breaking exactly that file).
+pub(crate) fn joint_key(skin: &Skin, slot: usize) -> String {
     let node = skin.joints[slot];
     match skin.nodes[node].name.as_deref() {
         Some(name) if !name.is_empty() => name.to_owned(),
-        _ => format!("#{slot}"),
+        _ => format!("#{node}"),
     }
 }
 

@@ -174,9 +174,11 @@ impl Playback {
             if let Some((first_animation, first_weight)) = &chosen {
                 if first_animation != &animation || *first_weight != weight {
                     return Err(format!(
-                        "two model.gltf nodes ask for different animations ({} and {}), and this component plays one clip over one shared palette",
-                        first_animation.as_deref().unwrap_or("none"),
-                        animation.as_deref().unwrap_or("none"),
+                        "two model.gltf nodes ask for different animations or weights ({:?} at weight {} and {:?} at weight {}), and this component plays one clip over one shared palette",
+                        first_animation.as_deref(),
+                        first_weight,
+                        animation.as_deref(),
+                        weight,
                     ));
                 }
                 continue;
@@ -864,6 +866,36 @@ mod tests {
     //
     // MUT:clip-two-models-crossed — dropping the divergence test reds the
     // refusal assertion.
+
+    // The same clip at two different weights is still two playbacks over one
+    // shared palette: a weight is a share of a mix with one member, so the
+    // reader refuses the pair rather than averaging. Both names are in the
+    // message, and now both weights are too.
+    //
+    // MUT:clip-weight-mix-accepted — averaging the weights into one playback
+    // reds the unwrap_err().
+    #[test]
+    fn two_models_at_different_weights_are_refused() {
+        let model = fixture_model();
+        let doc = |first_weight: &str, second_weight: &str| {
+            let mut text = String::from("schema = 1\nid = \"same\"\n\n");
+            for (id, weight) in [("a", first_weight), ("b", second_weight)] {
+                text.push_str(&format!(
+                    "[[nodes]]\nid = \"{id}\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"clip.glb\"\nanimation = \"slide\"\nanimation_weight = {weight}\n\n",
+                ));
+            }
+            doc(&text)
+        };
+        assert!(Playback::of(&doc("1.0", "1.0"), &model.animations).is_ok());
+        let error = Playback::of(&doc("1.0", "0.5"), &model.animations).unwrap_err();
+        assert!(
+            error.contains("different animations or weights")
+                && error.contains("0.5")
+                && error.contains("1"),
+            "both weights are named: {error}"
+        );
+    }
+
     #[test]
     fn two_models_asking_for_different_clips_are_refused() {
         let model = fixture_model();
@@ -879,10 +911,7 @@ mod tests {
             "[[nodes]]\nid = \"b\"\nkind = \"model.gltf\"\n[nodes.config]\nasset = \"clip.glb\"\n",
         ));
         let error = Playback::of(&two, &model.animations).unwrap_err();
-        assert!(
-            error.contains("different animations (slide and none)"),
-            "{error}"
-        );
+        assert!(error.contains("different animations or weights"), "{error}");
     }
 
     // The seam's priority: where the clip and a document track both speak for
