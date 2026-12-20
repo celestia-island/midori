@@ -55,6 +55,14 @@
 //! `scene::frame` multiplies it after the document's own pose (`model_of`); a
 //! skinned mesh ignores its drawing node's transform, as glTF says, and its
 //! palette composes the clip over the whole tree.
+//!
+//! Every dynamically loaded resource — the scene's TOML text and the glb bytes
+//! today, the external images an `images[].uri` names next — comes through
+//! `resource::ResourceContext`: the fetch is an injected hook (the library
+//! opens no socket itself), beside hooks that rewrite a URL (a mirror), answer
+//! from a local copy, transform fetched bytes (decrypt) and cache what came
+//! back. The module's docs hold the order and the page-side story (declarative
+//! hooks; the WIT exports they need are not tairitsu's to add here).
 
 #![deny(unsafe_code)]
 
@@ -69,6 +77,7 @@ pub mod gltf;
 pub mod host;
 pub mod math;
 pub mod morph;
+pub mod resource;
 pub mod scene;
 pub mod skin;
 pub mod tracks;
