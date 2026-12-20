@@ -297,10 +297,10 @@ pub struct Texture {
 
 /// glTF's metallic-roughness pair: the linear texture whose G channel is
 /// roughness and whose B channel is metallic, and the two factors that
-/// multiply it. `Model::metallic_roughness` is `Some` when the material names
-/// the texture or writes either factor, with glTF's 1.0 default for whichever
-/// the file leaves out; `None` when it names neither, where a draw keeps the
-/// document's `metallic`/`roughness`.
+/// multiply it. `Model::metallic_roughness` is `Some` for EVERY material that
+/// exists — glTF's 1.0 default for whichever factor the file leaves out — and
+/// `None` only for a file with no material at all, where a draw keeps the
+/// document's `metallic`/`roughness` (the component's own cube).
 #[allow(missing_docs)] // a field is its own name
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetallicRoughness {
@@ -355,9 +355,9 @@ pub struct Model {
     /// the material names neither — a draw then keeps the document's `color`
     /// channel, which is the flat colour a material-less glb has always used.
     pub base_color_factor: Option<[f32; 4]>,
-    /// The material's metallic-roughness texture and factors; `None` when the
-    /// material names neither a `metallicRoughnessTexture` nor either factor,
-    /// where a draw keeps the document's `metallic`/`roughness` channels.
+    /// The material's metallic-roughness texture and factors; `None` only for
+    /// a file with no material at all, where a draw keeps the document's
+    /// `metallic`/`roughness` channels.
     pub metallic_roughness: Option<MetallicRoughness>,
     /// The material's normal map and its scale; `None` when the material
     /// names no `normalTexture` (a draw then keeps the interpolated vertex
@@ -590,8 +590,8 @@ pub enum GlbError {
     WeightNotFinite(usize),
     #[error("vertex {0} has a negative skin weight ({1}); glTF's weights are not negative")]
     WeightNegative(usize, f32),
-    #[error("the primitive names a texture and carries no TEXCOORD_0")]
-    TextureWithoutUv,
+    #[error("the material's {0} names a texture and the primitive carries no TEXCOORD_0")]
+    TextureWithoutUv(&'static str),
     #[error("TEXCOORD_0 has {0} vertices; the mesh has {1}")]
     UvVertexCount(usize, usize),
     #[error("material {0} does not exist")]
@@ -1284,8 +1284,10 @@ struct MaterialRead {
 /// `baseColorFactor` — glTF's default `[1,1,1,1]` for a material that
 /// names only the texture — and `None` when it names neither, where a draw
 /// keeps the document's `color` channel (`gl::draw_frame` chooses). The
-/// metallic-roughness pair follows the same rule with glTF's 1.0 defaults:
-/// `Some` when the file names the texture or writes either factor.
+/// metallic-roughness pair is `Some` for every material with glTF's 1.0
+/// defaults and `None` only when the file has no material at all — a
+/// deliberate difference from the base colour, whose factor stays `None`
+/// when the material names neither a texture nor a factor.
 ///
 /// Everything else the chain could get wrong is refused by name before a
 /// pixel is decoded: a field that is present but not the shape it needs
@@ -1429,7 +1431,7 @@ fn read_texture_slot(
         .and_then(Json::as_usize)
         .ok_or(GlbError::TextureIndex(material, slot))?;
     if !has_uv {
-        return Err(GlbError::TextureWithoutUv);
+        return Err(GlbError::TextureWithoutUv(slot));
     }
     // glTF lets a texture name a UV set; this reader carries TEXCOORD_0 only,
     // so a material asking for another one is refused rather than sampled from
@@ -4315,18 +4317,17 @@ mod tests {
         assert_eq!(model.emissive_factor, [0.5, 0.25, 0.125]);
     }
 
-    // A material that names neither a metallic-roughness texture nor either
-    // factor leaves both to the document (`None`): the material-less cube has
-    // always drawn with the document's `metallic`/`roughness`, and the pair is
-    // what keeps that unchanged. A material that names a texture, a factor, or
-    // a slot gets glTF's own defaults for whatever it leaves out — the 1.0
-    // factors, the 1.0 normal scale and occlusion strength, the [0,0,0]
-    // emissive factor — and its own fields for the rest.
+    // A material that exists ALWAYS answers a metallic-roughness pair, glTF's
+    // 1.0 defaults included; the pair is `None` only for a file with no
+    // material at all (the cube), which is what keeps that scene's document
+    // `metallic`/`roughness` untouched. The other slots default the same way —
+    // the 1.0 normal scale and occlusion strength, the [0,0,0] emissive
+    // factor.
     //
-    // MUT:gltf-pbr-defaulted-not-none — answering Some(1.0, 1.0) when the
-    // material names neither reds the None assertion and the cube's document
-    // channels. MUT:gltf-pbr-factor-default-zero — defaulting a texture-only
-    // pair to 0.0 instead of glTF's 1.0 reds the texture-only assertion.
+    // MUT:gltf-pbr-material-pair-missing — answering `None` for a material
+    // that names no pair reds the Some(1.0, 1.0) assertion below.
+    // MUT:gltf-pbr-factor-default-zero — defaulting a texture-only pair to 0.0
+    // instead of glTF's 1.0 reds the texture-only assertion.
     #[test]
     fn a_material_with_no_pbr_pair_keeps_the_document_values() {
         // texture.glb writes metallicFactor 0 and roughnessFactor 0.8.
@@ -4458,7 +4459,7 @@ mod tests {
             let bytes = inject(slot, r#"{"index":0}"#);
             assert_eq!(
                 read_glb(&without_uv(&bytes)).unwrap_err(),
-                GlbError::TextureWithoutUv,
+                GlbError::TextureWithoutUv(slot),
                 "{slot} without TEXCOORD_0"
             );
             let model = read_glb(&bytes).unwrap();
@@ -4897,7 +4898,7 @@ mod tests {
         };
         assert_eq!(
             read_glb(&tex_glb(&spec)).unwrap_err(),
-            GlbError::TextureWithoutUv
+            GlbError::TextureWithoutUv("baseColorTexture")
         );
         assert!(
             read_glb(&tex_glb(&TexSpec::default()))

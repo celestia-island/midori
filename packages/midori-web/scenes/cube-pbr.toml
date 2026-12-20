@@ -8,8 +8,9 @@
 # metallicFactor 0.5, roughnessFactor 0.25, normalTexture.scale 0.5,
 # occlusionTexture.strength 0.75 and emissiveFactor [0.5, 0.25, 0.125].
 #
-# What to look for: the picture is the checker's purple (the base colour is the
-# same image `cube-texture.toml` draws), lit more specular than the plain quad
+# What to look for: the picture is the checker's purple at half brightness
+# (the same image `cube-texture.toml` draws, times baseColorFactor 0.5), lit
+# more specular than the plain quad
 # because metallic 0.5 scales the map's B channel, with a green glow added on
 # top. The GL recorder's tests pin the five units and the upload formats; a
 # browser probe reads the centre pixel and `data-texture` as before.
