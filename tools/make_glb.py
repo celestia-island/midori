@@ -56,6 +56,7 @@ FIXTURES = {
     "morph": "scenes/anim/morph.glb",
     "animation": "scenes/anim/animated.glb",
     "skin": "packages/midori-web/scenes/skin.glb",
+    "clip": "packages/midori-web/scenes/clip.glb",
     "texture": "packages/midori-web/scenes/texture.glb",
 }
 
@@ -75,6 +76,8 @@ def bytes_of(fixture: str) -> bytes:
         return build_animation()
     if fixture == "skin":
         return build_skin()
+    if fixture == "clip":
+        return build_clip()
     if fixture == "texture":
         return build_texture()
     return build(metallic=0.0, roughness=0.75, base=0.55)
@@ -398,7 +401,7 @@ def build_animation() -> bytes:
     return bytes(out)
 
 
-def build_skin() -> bytes:
+def build_rig(clip: bool) -> bytes:
     """The glTF binary with ONE skin: two joints, a quad, four weights a vertex.
 
     The quad is two triangles in the XY plane (wound so +Z is its front, which is
@@ -416,6 +419,15 @@ def build_skin() -> bytes:
     one slot and drops the other draws a quad pinned to one arm where a
     correct one bends it. `JOINTS_0` is written as four `u8`
     (what Blender and the corpus's Soldier write) and `WEIGHTS_0` as four `f32`.
+
+    With `clip`, the same rig also carries ONE animation clip named `slide`: a
+    LINEAR translation channel on `arm-b` (`node 2`) with two keys — the joint
+    at its file value (1, 0, 0) at 0 s and at (3, 0, 0) at 2 s. Both keys are
+    hand-computable: at 1 s the joint stands at (2, 0, 0), a +1 shift on its
+    bind, so `arm-b`'s palette is a translation of that shift; past 2 s the
+    clock clamps and the last key stands (native's paused player answers the
+    same — `clip.rs` says where). The times are SCALAR f32 (`accessor 6`) and
+    the values VEC3 f32 (`accessor 7`), the input a clip sampler's own shape.
     """
     # Two triangles over four corners, counter-clockwise seen from +Z.
     positions = [(-1.0, -1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0)]
@@ -443,6 +455,12 @@ def build_skin() -> bytes:
         ("indices", b"".join(struct.pack("<H", i) for i in indices)),
         ("inverse_bind", b"".join(struct.pack("<16f", *v) for v in inverse_bind)),
     ]
+    if clip:
+        # Two keys: (0 s, arm-b at (1,0,0)) and (2 s, arm-b at (3,0,0)).
+        chunks += [
+            ("times", struct.pack("<2f", 0.0, 2.0)),
+            ("values", struct.pack("<6f", 1.0, 0.0, 0.0, 3.0, 0.0, 0.0)),
+        ]
     binary = b''
     views: dict[str, dict[str, int]] = {}
     for name, payload in chunks:
@@ -497,7 +515,30 @@ def build_skin() -> bytes:
             accessor("weights", 5126, len(weights), "VEC4"),
             accessor("indices", 5123, len(indices), "SCALAR"),
             accessor("inverse_bind", 5126, len(inverse_bind), "MAT4"),
-        ],
+        ]
+        + (
+            [
+                accessor("times", 5126, 2, "SCALAR"),
+                accessor("values", 5126, 2, "VEC3"),
+            ]
+            if clip
+            else []
+        ),
+        "animations": (
+            [
+                {
+                    "name": "slide",
+                    "channels": [
+                        {"sampler": 0, "target": {"node": 2, "path": "translation"}}
+                    ],
+                    "samplers": [
+                        {"input": 6, "output": 7, "interpolation": "LINEAR"}
+                    ],
+                }
+            ]
+            if clip
+            else []
+        ),
         "bufferViews": [
             {
                 "buffer": 0,
@@ -508,6 +549,10 @@ def build_skin() -> bytes:
         ],
         "buffers": [{"byteLength": len(binary)}],
     }
+    if not clip:
+        # A file with no animations omits the key rather than writing []:
+        # `read_animations` reads both, and skin.glb stays what it was.
+        del gltf["animations"]
     document = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
     document += b" " * ((4 - len(document) % 4) % 4)
     total = 12 + 8 + len(document) + 8 + len(binary)
@@ -516,6 +561,16 @@ def build_skin() -> bytes:
     out += struct.pack("<I", len(document)) + b"JSON" + document
     out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
     return bytes(out)
+
+
+def build_skin() -> bytes:
+    """The skin fixture: the rig, no clip."""
+    return build_rig(clip=False)
+
+
+def build_clip() -> bytes:
+    """The clip fixture: the same rig plus its one `slide` clip."""
+    return build_rig(clip=True)
 
 #: The texture fixture's image: eight texels a side, two colours in 2x2-texel
 #: cells, so the quad's centre (uv 0.5, 0.5, exactly a cell corner) is the
@@ -1101,6 +1156,54 @@ def selftest() -> int:
             hashlib.sha256(build_texture()).digest() == hashlib.sha256(texture).digest(),
             "the texture is byte for byte",
         )
+        # The clip fixture: the same rig plus one LINEAR translation clip
+        # named `slide`, two keys at 0 and 2 seconds moving arm-b (node 2) from
+        # its file value (1,0,0) to (3,0,0). Every number is hand-computable,
+        # so the reader and the palette have an exact answer to answer.
+        expect(
+            committed("clip") == ROOT / "packages/midori-web/scenes/clip.glb",
+            "the clip is the web component's scenes/clip.glb",
+        )
+        clip = bytes_of("clip")
+        clip_json_len = struct.unpack("<I", clip[12:16])[0]
+        clip_doc = json.loads(clip[20 : 20 + clip_json_len])
+        expect(
+            [animation["name"] for animation in clip_doc["animations"]] == ["slide"],
+            "one clip, named slide",
+        )
+        expect("animations" not in skin_doc, "the skin fixture carries no animation")
+        clip_channel = clip_doc["animations"][0]["channels"][0]
+        expect(
+            clip_channel["target"] == {"node": 2, "path": "translation"},
+            "it drives node 2's translation",
+        )
+        expect(clip_doc["nodes"][2]["name"] == "arm-b", "which is arm-b")
+        clip_sampler = clip_doc["animations"][0]["samplers"][0]
+        expect(clip_sampler["interpolation"] == "LINEAR", "LINEAR, spelled out")
+        clip_input = clip_doc["accessors"][clip_sampler["input"]]
+        clip_output = clip_doc["accessors"][clip_sampler["output"]]
+        expect(
+            clip_input["type"] == "SCALAR" and clip_input["componentType"] == 5126,
+            "times are SCALAR f32",
+        )
+        expect(
+            clip_output["type"] == "VEC3" and clip_output["count"] == 2,
+            "two VEC3 keys",
+        )
+        clip_binary = 20 + clip_json_len + 8
+        time_view = clip_doc["bufferViews"][clip_input["bufferView"]]
+        time_at = clip_binary + time_view["byteOffset"]
+        expect(
+            struct.unpack("<2f", clip[time_at : time_at + 8]) == (0.0, 2.0),
+            "the keys are at 0 and 2 seconds",
+        )
+        value_view = clip_doc["bufferViews"][clip_output["bufferView"]]
+        value_at = clip_binary + value_view["byteOffset"]
+        expect(
+            struct.unpack("<6f", clip[value_at : value_at + 24])
+            == (1.0, 0.0, 0.0, 3.0, 0.0, 0.0),
+            "arm-b goes from its file value (1,0,0) to (3,0,0)",
+        )
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
@@ -1108,6 +1211,7 @@ def selftest() -> int:
     expect(main(["morph", "--check"]) == EXIT_OK, "the committed morph.glb matches")
     expect(main(["animation", "--check"]) == EXIT_OK, "the committed animated.glb matches")
     expect(main(["skin", "--check"]) == EXIT_OK, "the committed skin.glb matches")
+    expect(main(["clip", "--check"]) == EXIT_OK, "the committed clip.glb matches")
     expect(main(["texture", "--check"]) == EXIT_OK, "the committed texture.glb matches")
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK

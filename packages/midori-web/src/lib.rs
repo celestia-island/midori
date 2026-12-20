@@ -29,17 +29,21 @@
 //! `clock = "frame"` reads the number of the frame being drawn instead of the
 //! seconds, and a track with a `state` plays in the share the document's
 //! `anim.fsm` gives that state, so a switch between two states is a cross-fade.
-//! A joint is posed by the track whose target is the joint's glTF node name —
-//! which no shipped scene can write today, because a track target must be a
-//! mounted document node and a glb joint is not one: `skin` says so, and the
-//! clip slice that closes it (`animation = "<clip>"`) is the one after this.
-//! glTF animation clips are still unread.
+//! A joint is posed by the track whose target is the joint's glTF node name
+//! (`Tracks::pose_at_joint`) and, when the document's `model.gltf` names one
+//! with `animation = "<clip>"`, by the glb's own clip: `clip::Playback` reads
+//! the file's `animations[]` and samples the named clip at the scene clock — the
+//! clip's parts win over a track's, an uncovered part keeps the track's answer,
+//! and a joint neither names keeps the file's bind pose. A clip does not loop
+//! (native's paused player holds the last key) and a name the file does not
+//! carry plays nothing (native's lookup `continue`s): both in `clip`'s docs.
 
 #![deny(unsafe_code)]
 
 pub mod asset;
 #[cfg(target_family = "wasm")]
 mod boot;
+pub mod clip;
 pub mod gl;
 pub mod glsl;
 pub mod gltf;

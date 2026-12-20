@@ -38,6 +38,10 @@ struct State {
     /// The glb's skin, when it carries one: every frame recomputes the joint
     /// palette from the file's node tree x inverse bind matrices at the clock.
     skinning: crate::skin::Skinning,
+    /// The glb's own clip the document asked to play (`animation = "<clip>"`
+    /// on its `model.gltf`), resolved once; sampled every frame into the joint
+    /// pose the palette takes.
+    playback: crate::clip::Playback,
     /// The fetched mesh's morph targets: the names the weights are resolved
     /// against. (The cube has none today; the list is empty.)
     targets: Vec<crate::gltf::MorphTarget>,
@@ -134,6 +138,11 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
     let asset = crate::asset::glb_url_of(document)?;
     let program = Program::link(&gl)?;
     let model = gltf::read_glb(glb).map_err(|e| format!("{asset}: {e}"))?;
+    // What the document asked to play, resolved before the model is taken
+    // apart: a weight or name native refuses is said here, on `data-error`,
+    // rather than drawn with the wrong clip. A name the file does not carry is
+    // not an error — it plays nothing, as native does.
+    let playback = crate::clip::Playback::of(document, &model.animations)?;
     // The mesh and its base-colour texture: the glb's own PNG when its material
     // names one, the 1×1 white fallback otherwise. Both are uploaded once; the
     // draw loop binds the texture to unit 0 on every frame.
@@ -148,7 +157,12 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
     // viewport larger than the drawing buffer clips the frame to its corner.
     // The first frame is scene time 0: no track has moved anything yet, and
     // every morph weight is whatever its track holds at 0.
-    let rest = skinning.palette(&|_| crate::tracks::Pose::STILL);
+    let clock = crate::tracks::Clock {
+        seconds: 0.0,
+        frame: 0.0,
+    };
+    let played = playback.sample(0.0);
+    let rest = skinning.palette(&|joint| crate::clip::joint_pose(&played, joint, &tracks, clock));
     let frame = scene::frame(
         document,
         0.0,
@@ -173,6 +187,7 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
             tracks,
             morphs,
             skinning,
+            playback,
             targets,
             asset,
             started: std::cell::Cell::new(None),
@@ -219,15 +234,20 @@ fn draw_now() {
             };
             // The skin palette at this frame: each joint's world transform x
             // its inverse bind matrix, recomputed from the glb's node tree with
-            // the joint's pose from the document's tracks (by the joint's glTF
-            // node name; `skin` says why no shipped document can name one yet).
+            // the joint's pose from the document's tracks and the glb's own clip
+            // (the clip's parts win; by the joint's glTF node name — `clip` and
+            // `skin` say why).
             let skinning = &state.skinning;
+            let played = state.playback.sample(at);
             let frame = scene::frame(
                 &state.document,
                 at,
                 &|node| tracks.pose_at(node, clock),
                 &|node| morphs.weights_at(node, clock, targets),
-                &|_| skinning.palette(&|joint| tracks.pose_at_joint(joint, clock)),
+                &|_| {
+                    skinning
+                        .palette(&|joint| crate::clip::joint_pose(&played, joint, tracks, clock))
+                },
             );
             draw_frame(
                 &state.gl,
@@ -279,6 +299,27 @@ fn draw_now() {
                 "data-joints",
                 &state.skinning.len().to_string(),
             );
+            // The clip the document asked for, when the file carries it and the
+            // weight is above zero: empty in the other cases, which native draws
+            // as the bind pose.
+            state.gl.platform().set_attribute(
+                &canvas,
+                "data-clip",
+                state.playback.clip_name().unwrap_or_default(),
+            );
+            // The translation the clip speaks for at this instant, for a probe
+            // that wants to see the clip's own answer move (the picture moves
+            // with it; `data-joints` proves the skin arrived). Empty when no
+            // channel covers a translation.
+            let pose = played
+                .values()
+                .find_map(|pose| pose.position)
+                .map(|p| format!("{:.4},{:.4},{:.4}", p[0], p[1], p[2]))
+                .unwrap_or_default();
+            state
+                .gl
+                .platform()
+                .set_attribute(&canvas, "data-pose", &pose);
             // The base-colour texture the glb carried: `WxH` for a file with one,
             // `none` for the 1×1 white fallback a textureless glb binds. The
             // centre pixel proves the picture; this tells a probe whether the

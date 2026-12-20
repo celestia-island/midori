@@ -1,0 +1,54 @@
+# The skin fixture driven by the FILE's own clip: `clip.glb` is `skin.glb`'s
+# two-joint rig (arm-a at (0,1,0), its child arm-b at (1,0,0)) plus one
+# animation clip named `slide` — a LINEAR translation channel on arm-b whose
+# two keys are its file value (1,0,0) at 0 s and (3,0,0) at 2 s.
+#
+# `animation = "slide"` is the key the native renderer's model plugin reads
+# for the same job (three.js's `mixer.clipAction(name)`): the clip's channels
+# drive the glb's nodes by name, and a skinned joint is one of those nodes.
+# This document writes no track at all — the motion in the picture is the
+# file's, not the document's (compare `cube-skin.toml`, which poses a joint
+# through `Tracks::pose_at_joint`).
+#
+# What to look for: the quad starts at the file's bind pose (the canvas
+# `data-pose` reads 1,0,0) and arm-b slides +2 in x over two seconds (at 1 s
+# the joint stands at (2,0,0)); past 2 s the pose holds, because native's
+# paused player clamps and this component matches it — a clip that loops is a
+# key the document does not have yet. `data-clip` reads `slide`, and a
+# document that names a clip the file does not carry plays nothing at all.
+#
+# The component fetches the glb THIS document names; the page's SCENE_URL is
+# still `cube.toml`, so this document is reachable by serving it under that
+# name (the same note `cube-skin.toml` carries).
+schema = 1
+id = "clip-skin"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "skin"
+kind = "model.gltf"
+[nodes.config]
+asset = "clip.glb"
+animation = "slide"
