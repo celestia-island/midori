@@ -1805,6 +1805,7 @@ def selftest() -> int:
     """The checks the last delta review found unguarded: the verdict, the
     selection, and the leftovers predicates."""
     import tempfile
+    from unittest import mock
 
     checks = 0
 
@@ -2129,6 +2130,25 @@ def selftest() -> int:
                 reason is not None and "shirabe" in reason,
                 f"`{lane.name}` skips naming shirabe while it is not on PATH: {reason}",
             )
+            # The positive branch is otherwise reachable only on a machine
+            # where the dist is built AND shirabe is installed: a checker that
+            # always answered "missing" stayed green here (the adversarial
+            # seat measured it). A one-line shim named shirabe puts the branch
+            # under test on any checkout.
+            shim_dir = Path(tempfile.mkdtemp(prefix="verify-shim-"))
+            shim = shim_dir / "shirabe"
+            shim.write_text("#!/bin/sh\nexit 0\n")
+            shim.chmod(0o755)
+            try:
+                environment = dict(os.environ)
+                environment["PATH"] = f"{shim_dir}{os.pathsep}{environment.get('PATH', '')}"
+                with mock.patch.dict(os.environ, environment):
+                    expect(
+                        shirabe_reason(ROOT) is None,
+                        "shirabe on the PATH satisfies the prerequisite",
+                    )
+            finally:
+                shutil.rmtree(shim_dir, ignore_errors=True)
         else:
             expect(reason is None, f"`{lane.name}` runs once the dist and shirabe are there")
     expect(
