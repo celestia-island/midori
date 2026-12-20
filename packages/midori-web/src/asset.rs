@@ -7,7 +7,7 @@
 
 /// The scene, beside the page. The packager copies `scenes/cube.toml` into the
 /// dist under this name (the manifest line is pinned by the test below);
-/// `fetch_text` asks for it relative to the page. A page that wants another
+/// `boot`'s `ResourceContext` asks for it relative to the page. A page that wants another
 /// scene gets one when tairitsu exposes the window's search string (only
 /// `get_pathname` is there today).
 pub const SCENE_URL: &str = "cube.toml";
