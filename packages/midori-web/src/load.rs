@@ -34,9 +34,11 @@
 //!
 //! # What is not here
 //!
-//! Nothing is decoded or uploaded until step 5 has succeeded: a missing image
+//! A missing image
 //! publishes its URL on `data-error` and leaves the canvas blank rather than
-//! drawing the model with a fallback where the file said an image. A `data:`
+//! drawing the model with a fallback where the file said an image. (Each
+//! external image is decoded into its slot as it arrives; nothing is UPLOADED
+//! or drawn until all of them are in, and a failure publishes and returns.) A `data:`
 //! URI and every other scheme are refused at parse time (step 3) by name
 //! (`gltf`'s docs hold the rules); a cross-origin fetch is the page's and the
 //! host's business — this chain asks the context for a relative path, and

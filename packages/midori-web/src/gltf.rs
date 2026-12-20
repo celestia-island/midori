@@ -1684,34 +1684,46 @@ enum SlotTexture {
 ///   recorded `uri` is the file's own text;
 /// - an empty uri: nothing to fetch, and a request for `""` would mean the
 ///   page itself.
-fn check_external_uri(image: usize, uri: &str) -> Result<(), GlbError> {
-    if uri.is_empty() {
+fn check_external_uri(image: usize, uri: &str) -> Result<String, GlbError> {
+    // WHATWG URL parsing removes leading/trailing C0 controls and spaces, and
+    // strips every TAB/LF/CR ANYWHERE in the string, before the scheme or path
+    // is looked at. Validating the raw text let `"/etc/passwd"`, `"\\t//host/x"`
+    // and `"glb/.\\t./secret.png"` through: each looks relative here and absolute
+    // (or a traversal) to the browser that fetches it. So the normalisation the
+    // fetch will do is done HERE first, and the normalised string is what gets
+    // checked and recorded — the recorded uri and the requested URL are one text.
+    let trimmed = uri.trim_matches(|c: char| c <= ' ');
+    let normalised: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    if normalised.is_empty() {
         return Err(GlbError::Malformed("image.uri"));
     }
-    let absolute = uri.starts_with('/')
-        || uri.starts_with('\\')
-        || matches!(uri.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    let absolute = normalised.starts_with('/')
+        || normalised.starts_with('\\')
+        || matches!(normalised.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
     if absolute {
-        return Err(GlbError::ExternalUriAbsolute(image, uri.to_owned()));
+        return Err(GlbError::ExternalUriAbsolute(image, normalised));
     }
-    let head = uri.split(['/', '\\']).next().unwrap_or("");
+    let head = normalised.split(['/', '\\']).next().unwrap_or("");
     if let Some((scheme, _)) = head.split_once(':') {
         let scheme = scheme.to_ascii_lowercase();
         return Err(if scheme == "data" {
-            GlbError::ExternalUriData(image, uri.to_owned())
+            GlbError::ExternalUriData(image, normalised)
         } else {
-            GlbError::ExternalUriScheme(image, uri.to_owned())
+            GlbError::ExternalUriScheme(image, normalised)
         });
     }
-    let decoded = uri
+    let decoded = normalised
         .to_ascii_lowercase()
         .replace("%2e", ".")
         .replace("%2f", "/")
         .replace("%5c", "\\");
     if decoded.split(['/', '\\']).any(|segment| segment == "..") {
-        return Err(GlbError::ExternalUriTraversal(image, uri.to_owned()));
+        return Err(GlbError::ExternalUriTraversal(image, normalised));
     }
-    Ok(())
+    Ok(normalised)
 }
 
 /// One texture reference of the material: its `index`, its `texCoord` (only 0
@@ -1769,7 +1781,7 @@ fn read_texture_slot(
     // that writes both is read as the embedded image, the order three.js's
     // loader checks, and the uri is then neither recorded nor fetched.
     if let (Some(uri), None) = (uri, view_index) {
-        check_external_uri(image_index, uri)?;
+        let uri = check_external_uri(image_index, uri)?;
         let mime = match image.get("mimeType") {
             None => None,
             Some(Json::String(mime)) if mime == "image/png" => Some("image/png"),
@@ -1781,7 +1793,7 @@ fn read_texture_slot(
         };
         return Ok(SlotTexture::External {
             image: image_index,
-            uri: uri.to_owned(),
+            uri,
             mime,
             sampler,
         });
@@ -5132,6 +5144,78 @@ mod tests {
     // default sampler instead of the file's reds the sampler assertion;
     // MUT:external-mime-dropped - recording `None` for a declared
     // `image/png` reds the second model's mime assertion.
+
+    // The OTHER four material slots also record an external uri — and carry
+    // their own `scale`/`strength` — through `read_material`, not only through
+    // a hand-built `ExternalImage`. Until this test the external case for
+    // `read_material`'s normal/occlusion scale had no coverage: replacing the
+    // `scale` it records with 1.0 stayed green.
+    //
+    // MUT:external-slot-scale-dropped — recording `scale: 1.0` for an external
+    // normal texture reds the scale assertion; MUT:external-slot-dropped —
+    // skipping any of the four slots reds their assertions;
+    // MUT:external-strength-dropped — recording `strength: 1.0` reds the
+    // occlusion assertion.
+    #[test]
+    fn an_external_uri_reaches_every_material_slot_with_its_scale_and_strength() {
+        // One image (a uri), one texture, and a material that names the same
+        // texture in all five slots. The scale/strength are deliberately not
+        // 1.0 so a dropped read is visible. The material JSON is grown by
+        // rebuilding the container through `glb(json, bin)` (a byte-level
+        // patch cannot grow the JSON chunk).
+        let spec = TexSpec {
+            images: vec![png_of(2, 2, 0, |_, _| [1, 2, 3, 255])],
+            uri: Some("albedo.png"),
+            uri_mime: false,
+            ..TexSpec::default()
+        };
+        let bytes = tex_glb(&spec);
+        // Pull the two chunks out of the container and rebuild with a longer
+        // material.
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&bytes[20..20 + json_len]).unwrap();
+        let bin_at = 20 + json_len + 8;
+        let bin = &bytes[bin_at..];
+        let needle = r#""pbrMetallicRoughness":{"baseColorTexture":{"index":0}}"#;
+        let replacement = r#""pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":0}},"normalTexture":{"index":0,"scale":0.5},"occlusionTexture":{"index":0,"strength":0.75},"emissiveTexture":{"index":0}"#;
+        assert!(
+            json.contains(needle),
+            "the base-colour material is in the glb"
+        );
+        let rewritten = glb(&json.replace(needle, replacement), bin);
+        let model = read_glb(&rewritten).unwrap();
+        assert_eq!(model.external_images.len(), 5, "five slots, five entries");
+        let slot_of = |predicate: &dyn Fn(&ImageSlot) -> bool| -> &ExternalImage {
+            model
+                .external_images
+                .iter()
+                .find(|entry| predicate(&entry.slot))
+                .expect("the slot is recorded")
+        };
+        assert_eq!(
+            slot_of(&|slot| *slot == ImageSlot::BaseColor).uri,
+            "albedo.png"
+        );
+        assert_eq!(
+            slot_of(&|slot| *slot == ImageSlot::MetallicRoughness).uri,
+            "albedo.png"
+        );
+        assert_eq!(
+            slot_of(&|slot| matches!(slot, ImageSlot::Normal { .. })).slot,
+            ImageSlot::Normal { scale: 0.5 },
+            "the external normal texture keeps its scale"
+        );
+        assert_eq!(
+            slot_of(&|slot| matches!(slot, ImageSlot::Occlusion { .. })).slot,
+            ImageSlot::Occlusion { strength: 0.75 },
+            "the external occlusion texture keeps its strength"
+        );
+        assert_eq!(
+            slot_of(&|slot| *slot == ImageSlot::Emissive).uri,
+            "albedo.png"
+        );
+    }
+
     #[test]
     fn an_external_image_uri_is_recorded_for_the_caller() {
         let spec = TexSpec {
@@ -5244,6 +5328,31 @@ mod tests {
             (
                 "%2E%2e%2Falbedo.png",
                 GlbError::ExternalUriTraversal(0, "%2E%2e%2Falbedo.png".into()),
+            ),
+            // WHATWG URL parsing trims leading/trailing C0-or-space and strips
+            // TAB/LF/CR anywhere before it looks at the scheme or the path. A
+            // checker that only looked at the raw text let all four of these
+            // through — each looks relative here and absolute (or a traversal)
+            // to the browser that fetches it.
+            (
+                " /etc/passwd",
+                GlbError::ExternalUriAbsolute(0, "/etc/passwd".into()),
+            ),
+            (
+                "\t//evil.example/x",
+                GlbError::ExternalUriAbsolute(0, "//evil.example/x".into()),
+            ),
+            (
+                "glb/.\t./secret.png",
+                GlbError::ExternalUriTraversal(0, "glb/../secret.png".into()),
+            ),
+            (
+                "glb/..\n/secret.png",
+                GlbError::ExternalUriTraversal(0, "glb/../secret.png".into()),
+            ),
+            (
+                "\tdata:image/png;base64,AAAA",
+                GlbError::ExternalUriData(0, "data:image/png;base64,AAAA".into()),
             ),
             (
                 "data:image/png;base64,AAAA",

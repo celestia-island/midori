@@ -76,14 +76,33 @@ pub fn glb_url_of(document: &midori_scene::SceneDocument) -> Result<String, Stri
 /// `..` segment, no scheme), so joining is the whole resolution: a glb at
 /// `glb/cube.glb` naming `albedo.png` fetches `glb/albedo.png`, and one at
 /// `cube.glb` fetches `albedo.png`.
+///
+/// The answer is CANONICAL, not a raw concatenation: `.`/`./` segments drop and
+/// repeated slashes fold, because a glTF may legitimately write `./albedo.png`
+/// and a page hook (`resource-rewrite`/`resource-provide`) keys on the URL it
+/// was told; two spellings of one file would otherwise be two keys. A `..`
+/// never reaches here (the glTF reader refused it by name).
+//
 // MUT:external-url-uri-only — returning `uri` alone reds the three dir cases
 // below; MUT:external-url-drops-slash — slicing up to `at` instead of past
-// it reds `glb/albedo.png` as `glbalbedo.png`.
+// it reds `glb/albedo.png` as `glbalbedo.png`; MUT:external-url-not-folded —
+// skipping the fold reds `glb/./albedo.png` and `glb//albedo.png`.
 pub fn external_url_of(glb_url: &str, uri: &str) -> String {
-    match glb_url.rfind('/') {
+    let joined = match glb_url.rfind('/') {
         Some(at) => format!("{}{uri}", &glb_url[..=at]),
         None => uri.to_owned(),
+    };
+    let mut folded = String::with_capacity(joined.len());
+    for segment in joined.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if !folded.is_empty() {
+            folded.push('/');
+        }
+        folded.push_str(segment);
     }
+    folded
 }
 
 /// The crate manifest, which holds the `[package.metadata.tairitsu.assets]`
@@ -220,6 +239,18 @@ mod tests {
             external_url_of("cube.glb", "textures/albedo.png"),
             "textures/albedo.png"
         );
+        // A glTF may spell the same file `./albedo.png` or with a doubled
+        // slash; the answer is canonical so a page hook keyed on the URL it
+        // was told matches whichever spelling the file chose.
+        assert_eq!(
+            external_url_of("glb/cube.glb", "./albedo.png"),
+            "glb/albedo.png"
+        );
+        assert_eq!(
+            external_url_of("glb/cube.glb", "textures//albedo.png"),
+            "glb/textures/albedo.png"
+        );
+        assert_eq!(external_url_of("cube.glb", "./albedo.png"), "albedo.png");
     }
 
     // The repository's external-image fixture: the scene names the glb, the
