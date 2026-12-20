@@ -81,35 +81,69 @@
 //!
 //! The hooks above are Rust closures, which the browser cannot hand to a
 //! component: the WIT boundary passes values, not functions. The page's hooks
-//! are therefore declarative, three functions that write into the
-//! boot-held context:
+//! are therefore declarative, three functions that write into the shared
+//! context:
 //!
-//! - `resource-rewrite(from, to)` — [`ResourceContext::rewrite`];
-//! - `resource-provide(url, bytes)` — [`ResourceContext::provide`];
-//! - `resource-clear(url)` — [`ResourceContext::clear`].
+//! - `resource-rewrite(from, to)` — [`ResourceContext::rewrite`], through
+//!   [`install_rewrite`];
+//! - `resource-provide(url, bytes)` — [`ResourceContext::provide`], through
+//!   [`install_provide`];
+//! - `resource-clear(url)` — [`ResourceContext::clear`], through
+//!   [`install_clear`].
 //!
-//! **They are not exported in this slice, and this is not an oversight.**
-//! midori-web's component exports are the ones tairitsu's `browser-full` world
-//! declares (`event-callbacks`, `lifecycle`, ... — a fixed list owned by
-//! tairitsu); this crate's only symbol outside it is the
-//! `tairitsu_component_bootstrap` C entry that `lifecycle.start` calls, which
-//! the page cannot reach. Declaring a `resource-hooks` interface means adding
-//! it to tairitsu's world and regenerating its bindings — a cross-repository
-//! WIT change that is out of scope here. The three functions above are the
-//! surface those exports should call when the interface exists; until then the
-//! hooks are installed through this module's Rust API (a host or an embedder),
-//! not from the page.
+//! ## One context, made on first use
 //!
-//! A page cannot install a `transform` either, for the same reason. It has two
-//! honest routes to the same effect instead of a function:
+//! The context is a thread-local shared by the boot and the hooks ([`shared`]).
+//! It is created on FIRST USE, by whichever entry point runs first: a page may
+//! install a hook BEFORE `lifecycle.start` — before `tairitsu_component_bootstrap`
+//! calls `boot::run` — and that call creates the context; `run` then takes the
+//! same one. [`shared`] never replaces a context that already exists, so a rule
+//! or a copy installed first is still there when the first request is made, and
+//! the fetch seam handed to the creating call is the one the context keeps for
+//! its lifetime. Every entry point on the component passes the same seam
+//! (`tairitsu_web::fetch_bytes`), so which one created the context does not
+//! change where bytes come from.
+//!
+//! ## Where the export is, and where it is not (yet)
+//!
+//! tairitsu's `browser-full` world declares the `resource-hooks` export
+//! interface (tairitsu #272), and a component built from this crate exports it
+//! — with tairitsu-web's NO-OP default implementation. `tairitsu-web`'s
+//! `BrowserComponent` owns the world's `export!`, and the interface's `Guest`
+//! impl lives in that crate; a consumer cannot override it. The type and the
+//! trait are both foreign (Rust's orphan rule refuses the impl), and defining a
+//! function with the same export name fails the wasm link outright:
+//! `rust-lld: error: duplicate symbol:
+//! tairitsu-browser:full/resource-hooks@0.2.0#resource-clear`. So the page
+//! cannot install these hooks in this slice. The next slice forwards the three
+//! exports from tairitsu's consumer seam into [`install_rewrite`] /
+//! [`install_provide`] / [`install_clear`]; this crate's half — the context
+//! they write into, its order, and its lazy creation — is done here, and every
+//! rule the hooks install already holds for every fetch.
+//!
+//! ## Ordering: the first fetch happens inside `lifecycle.start`
+//!
+//! The page-lane boot calls `lifecycle.start` immediately after
+//! `__setWasmExports`, and THIS component fetches the scene (then the glb the
+//! scene names) inside that call. A hook installed from the page after the boot
+//! starts therefore arrives AFTER the scene request. A page that wants hooks in
+//! place for the first fetch must drive the component from the library lane:
+//! `loadComponent → component.resourceHooks.* → call("start")`. There is no
+//! in-component lever for it — `start` is the entry point and its fetch is the
+//! first thing the component does. A later request sees whatever was installed
+//! in between.
+//!
+//! ## Transform
+//!
+//! A page cannot install a `transform`: the WIT boundary passes values, not
+//! functions, and the `resource-hooks` interface has no transform function. It
+//! has two honest routes to the same effect instead:
 //!
 //! (a) decrypt the bytes itself and hand them to `resource-provide` — the
 //!     context then never fetches that URL, and its copy is delivered as-is;
 //! (b) a host or embedder that owns its own [`ResourceContext`] (the crate's
 //!     public API) installs a `transform` with
-//!     [`ResourceContext::set_transform`]. The component's own context lives
-//!     inside `boot` and nothing outside reads it yet, so a page cannot reach
-//!     route (b) until the resource-hooks interface above exists.
+//!     [`ResourceContext::set_transform`].
 //!
 //! No cryptographic format is invented here: `transform` is a hook, and what
 //! goes in it is the embedder's choice.
@@ -361,8 +395,70 @@ impl ResourceContext {
     }
 }
 
+// The one context the boot and the page's hooks share, made on first use (see
+// [`shared`]): a page may call a hook before `lifecycle.start` has run, or the
+// boot may fetch first; whichever runs first builds the context with the fetch
+// seam it hands over, and every later call gets that same context back — the
+// slot is filled once and never replaced, so a rule or a copy installed before
+// the boot is still there when the boot makes its first request. The module's
+// page-side section holds the order and the bootstrap story.
+thread_local! {
+    static SHARED: RefCell<Option<Rc<RefCell<ResourceContext>>>> = const { RefCell::new(None) };
+}
+
+/// The shared context, created with `fetch` if this is the first call.
+///
+/// `fetch` is consulted only when the context does not exist yet — a call that
+/// finds the context already made does not run it (and a `fetch` that
+/// re-entered `shared` would store a second context over the first, so the
+/// initializers in this crate must not do that). The seam handed to the
+/// creating call is the one the context keeps for its lifetime — `boot` passes
+/// `tairitsu_web::fetch_bytes`; page hooks install on the context this
+/// function already made.
+pub fn shared(fetch: impl FnOnce() -> Fetch) -> Rc<RefCell<ResourceContext>> {
+    // The lookup is its own statement: an `if let` scrutinee keeps its
+    // temporaries alive through the block (edition 2024 does not shorten it),
+    // and the creation below borrows the slot mutably.
+    let existing = SHARED.with(|slot| slot.borrow().clone());
+    if let Some(context) = existing {
+        return context;
+    }
+    let context = Rc::new(RefCell::new(ResourceContext::new(fetch())));
+    SHARED.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&context)));
+    context
+}
+
+/// The `resource-rewrite` hook: install a URL rule on the shared context,
+/// creating it first if the page got here before the boot did.
+///
+/// Rule semantics and install order are [`ResourceContext::rewrite`]'s; `fetch`
+/// is only consulted when the context does not exist yet (see [`shared`]).
+pub fn install_rewrite(fetch: impl FnOnce() -> Fetch, from: &str, to: &str) {
+    shared(fetch).borrow_mut().rewrite(from, to);
+}
+
+/// The `resource-provide` hook: hand a local copy to the shared context,
+/// creating it first if the page got here before the boot did.
+///
+/// Keying, replacing an earlier copy and delivery semantics are
+/// [`ResourceContext::provide`]'s; `fetch` is only consulted when the context
+/// does not exist yet (see [`shared`]).
+pub fn install_provide(fetch: impl FnOnce() -> Fetch, url: &str, bytes: Vec<u8>) {
+    shared(fetch).borrow_mut().provide(url, bytes);
+}
+
+/// The `resource-clear` hook: drop `url` from the shared context's cache and
+/// provided copies, creating the context first if it does not exist yet.
+///
+/// Answers whether anything was removed, as [`ResourceContext::clear`] does;
+/// `fetch` is only consulted when the context does not exist yet (see
+/// [`shared`]).
+pub fn install_clear(fetch: impl FnOnce() -> Fetch, url: &str) -> bool {
+    shared(fetch).borrow_mut().clear(url)
+}
+
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::cell::Cell;
@@ -937,6 +1033,174 @@ mod tests {
             context.cached("later.glb"),
             Some(b"bytes".to_vec()),
             "and cached"
+        );
+    }
+
+    // The context the boot fetches through and the context the page's hooks
+    // write are one object, made on first use: the first entry point supplies
+    // the fetch seam and every later call gets that context back without
+    // running its own initializer.
+    //
+    // MUT:shared-does-not-store — dropping the `*slot.borrow_mut() = Some(..)`
+    // store reds this test: the second call finds an empty slot and runs its
+    // initializer, which panics ("the shared context exists; the initializer
+    // must not run again").
+    // MUT:shared-recreated-per-call — replacing the stored context with a
+    // fresh one on every call reds the same way (a fresh context needs an
+    // initializer, and the second one panics).
+    // MUT:shared-runs-the-initializer-again — consulting `fetch()` even when
+    // a context exists reds the same panic.
+    #[test]
+    fn the_shared_context_is_created_once_with_the_first_fetch_seam() {
+        let created = Rc::new(Cell::new(0));
+        let counter = Rc::clone(&created);
+        let (fetch, urls) = fake_fetch(vec![("cube.glb", b"bytes")]);
+        let first = shared(|| {
+            counter.set(counter.get() + 1);
+            fetch
+        });
+        let second = shared(|| -> Fetch {
+            panic!("the shared context exists; the initializer must not run again")
+        });
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "the boot and the hooks share one context"
+        );
+        assert_eq!(created.get(), 1, "the fetch seam was built once");
+        let mut borrowed = first.borrow_mut();
+        assert_eq!(
+            get(&mut borrowed, "cube.glb").as_deref(),
+            Ok(&b"bytes"[..]),
+            "and it is the context that fetches"
+        );
+        assert_eq!(urls.borrow().len(), 1);
+    }
+
+    // The page may install a hook before `lifecycle.start` (which is what
+    // calls `tairitsu_component_bootstrap`): the hook call must CREATE the
+    // shared context, not wait for the boot, and the boot must then take that
+    // same context with the rule still installed.
+    //
+    // MUT:install-noop-without-a-boot — returning early (or ignoring the write)
+    // when no context exists reds the rewritten-URL assertion (and the boot's
+    // initializer below panics because the context was never created).
+    #[test]
+    fn a_hook_installed_before_the_boot_creates_the_context_the_boot_then_uses() {
+        let (fetch, urls) = fake_fetch(Vec::new());
+        install_rewrite(|| fetch, "cube.glb", "https://mirror.example/cube.glb");
+        let context = shared(|| -> Fetch {
+            panic!("the hook created the shared context; the boot adopts it")
+        });
+        assert_eq!(
+            context.borrow().final_url("cube.glb"),
+            "https://mirror.example/cube.glb",
+            "the rule installed before the boot is in force"
+        );
+        assert!(urls.borrow().is_empty(), "nothing was fetched yet");
+    }
+
+    // The provide hook writes the copy into the shared context; a request
+    // through that context is answered from it without touching the fetch.
+    //
+    // MUT:install-provide-not-forwarded — dropping the `provide` call reds the
+    // bytes assertion (the fake fetch has no bytes for the URL).
+    #[test]
+    fn install_provide_writes_the_copy_into_the_shared_context() {
+        let (fetch, urls) = fake_fetch(Vec::new());
+        install_provide(|| fetch, "cube.toml", b"schema = 1\n".to_vec());
+        let context = shared(|| -> Fetch { panic!("install_provide created the shared context") });
+        let mut borrowed = context.borrow_mut();
+        assert_eq!(
+            get(&mut borrowed, "cube.toml").as_deref(),
+            Ok(&b"schema = 1\n"[..]),
+            "the provided copy answers through the shared context"
+        );
+        assert!(urls.borrow().is_empty(), "and the fetch never runs");
+    }
+
+    // A second provide for the same URL replaces the first copy — through the
+    // hooks as through the context, and the context is still the same one.
+    //
+    // MUT:install-provide-first-wins — taking the first copy instead of the
+    // later one in the install path reds the second-copy assertion.
+    #[test]
+    fn install_provide_again_replaces_the_shared_copy() {
+        let (first_fetch, _urls) = fake_fetch(Vec::new());
+        install_provide(|| first_fetch, "cube.toml", b"first".to_vec());
+        let (second_fetch, _urls) = fake_fetch(Vec::new());
+        install_provide(|| second_fetch, "cube.toml", b"second".to_vec());
+        let context = shared(|| -> Fetch { panic!("the hooks created the shared context") });
+        let mut borrowed = context.borrow_mut();
+        assert_eq!(
+            get(&mut borrowed, "cube.toml").as_deref(),
+            Ok(&b"second"[..]),
+            "the later provide wins"
+        );
+    }
+
+    // The clear hook forwards the context's answer: false for a URL nothing
+    // was stored under, true once a copy is there, and false again after the
+    // first clear removed it.
+    //
+    // MUT:install-clear-always-false — answering false unconditionally reds
+    // the middle assertion; MUT:install-clear-always-true — answering true
+    // unconditionally reds the first and last.
+    #[test]
+    fn install_clear_answers_whether_it_removed_anything() {
+        let (fetch, _urls) = fake_fetch(Vec::new());
+        assert!(
+            !install_clear(|| fetch, "cube.toml"),
+            "nothing to remove before anything is provided"
+        );
+        let (fetch, _urls) = fake_fetch(Vec::new());
+        install_provide(|| fetch, "cube.toml", b"copy".to_vec());
+        assert!(
+            install_clear(|| -> Fetch { panic!("the context exists") }, "cube.toml"),
+            "the provided copy was there to remove"
+        );
+        assert!(
+            !install_clear(|| -> Fetch { panic!("the context exists") }, "cube.toml"),
+            "and is gone afterwards"
+        );
+    }
+
+    /// `boot` compiles only for wasm, so the host cannot call `run`; it can
+    /// read its source, and one contract lives there: the boot must take the
+    /// SHARED context rather than build a second one — a second context would
+    /// never see the hooks a page installed.
+    ///
+    /// MUT:boot-builds-its-own-context — putting `ResourceContext::new(` back
+    /// in `boot` reds the second assertion. The first assertion pins the whole
+    /// call shape (the seam argument included): a type alias or a shared()
+    /// call with a different seam would still satisfy the weaker
+    /// `contains("resource::shared(")` — the seat measured a type-alias +
+    /// dead-call mutation slipping past both weaker forms — so count the
+    /// exact line and assert it exactly once.
+    #[test]
+    fn the_boot_takes_the_shared_context_instead_of_building_one() {
+        let boot = include_str!("boot.rs");
+        let shape = "crate::resource::shared(|| Box::new(tairitsu_web::fetch_bytes))";
+        assert_eq!(
+            boot.matches(shape).count(),
+            1,
+            "the boot fetches through the shared context, exactly once: {boot:?}"
+        );
+        assert!(
+            !boot.contains("ResourceContext::new("),
+            "and never builds one of its own"
+        );
+        // The alias escape: park a dead shared() call (which satisfies the
+        // count) while constructing a second context through a `type` alias —
+        // the seat measured that passing both assertions above, so the pin
+        // also demands the canonical adoption spelling and no parked call.
+        assert!(
+            !boot.contains("let _adopt = crate::resource::shared")
+                && !boot.contains("let _ = crate::resource::shared"),
+            "the shared context is adopted, not parked in a dead call"
+        );
+        assert!(
+            boot.contains("let resources = crate::resource::shared("),
+            "the adoption has the canonical spelling"
         );
     }
 }

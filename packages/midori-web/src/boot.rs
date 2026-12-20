@@ -4,7 +4,7 @@
 //! asks for.
 //!
 //! The scene (`cube.toml`) and the glb it names are both FETCHED from beside
-//! the page through the one `resource::ResourceContext` the boot owns: the
+//! the page through the one shared `resource::ResourceContext`: the
 //! context's fetch hook is `tairitsu_web::fetch_bytes` (the WIT
 //! `fetch-promise-bytes` / `on-promise-resolved-bytes` pair), and the scene's
 //! text is decoded by `String::from_utf8` in `ResourceContext::get_text` — not
@@ -17,15 +17,17 @@
 //! `asset.rs`, where the host can read them.
 //!
 //! The context is also where a page's hooks write (`resource-rewrite`,
-//! `resource-provide`, `resource-clear`); those WIT exports are not in this
-//! slice — `resource`'s docs hold why — so the context is kept here, in a
-//! thread-local, for the interface to come, and every fetch already goes
-//! through it.
+//! `resource-provide`, `resource-clear`). It is the ONE shared context
+//! `resource::shared` hands out, created on first use: a hook installed
+//! before `lifecycle.start` creates it, and `run` below takes that same one
+//! instead of making a second. The three WIT exports that forward into it are
+//! a later slice — tairitsu-web owns the world's `export!` and its no-op
+//! `resource_hooks::Guest` impl cannot be overridden from this crate (see
+//! `resource`'s docs for the order, the export gap and the linker evidence).
 
 #![deny(unsafe_code)]
 
 use crate::gl::{Gl, MeshMaterial, MeshOnGpu, Program, draw_frame};
-use crate::resource::ResourceContext;
 use crate::{gltf, host::wit::HostGl, scene};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -35,11 +37,6 @@ use tairitsu_vdom::platform::webgl::WebGLOps;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-    /// The boot's one resource context: every fetch the component makes — the
-    /// scene text and the glb bytes — goes through it. Kept where the page-side
-    /// hooks will reach it (see `resource`'s docs: the WIT exports that need it
-    /// are not tairitsu's to add here); the loaders take an `Rc` clone.
-    static RESOURCES: RefCell<Option<Rc<RefCell<ResourceContext>>>> = const { RefCell::new(None) };
 }
 
 struct State {
@@ -109,13 +106,13 @@ fn run() -> Result<(), String> {
     // The one resource context, with the browser's fetch as its seam: this
     // crate opens no socket itself, and every resource the component loads
     // (the scene text, then the glb bytes) is asked for through this one
-    // object. The shared borrow lets a request answered synchronously (a
-    // provided or cached copy, once a page can install one) call its callback
-    // into the next request without re-borrowing mutably.
-    let resources = Rc::new(RefCell::new(ResourceContext::new(Box::new(
-        tairitsu_web::fetch_bytes,
-    ))));
-    RESOURCES.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&resources)));
+    // object. `resource::shared` creates it on first use and keeps it: a page
+    // hook installed before `lifecycle.start` created it already, and this
+    // call adopts that context with the hook's rule or copy still in place.
+    // The shared borrow lets a request answered synchronously (a provided or
+    // cached copy) call its callback into the next request without
+    // re-borrowing mutably.
+    let resources = crate::resource::shared(|| Box::new(tairitsu_web::fetch_bytes));
     let url = crate::asset::SCENE_URL;
     let scene_ctx = Rc::clone(&resources);
     resources.borrow().get_text_shared(
