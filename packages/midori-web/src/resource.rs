@@ -1531,6 +1531,10 @@ mod tests {
         }
         // Each symbol forwards into its pure half, and every entry point of
         // the component hands the shared context the same fetch seam.
+        //
+        // MUT:wire-seam-drifts — the count-per-helper is what stops a swap of
+        // two same-ABI helpers (rewrite <-> provide) from staying green; the
+        // seam count (4) is what keeps all four entry points on one fetch.
         for helper in ["wire_rewrite", "wire_provide", "wire_clear"] {
             assert_eq!(
                 boot.matches(&format!("crate::resource::{helper}(")).count(),

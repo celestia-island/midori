@@ -90,9 +90,10 @@ struct State {
 }
 
 /// The boot entry `tairitsu-web`'s `lifecycle.start` calls, by this exact
-/// symbol name (it declares it as an `extern "C"`). The one `unsafe` in the
-/// crate: a symbol name is not a memory operation, and the crate's
-/// `forbid(unsafe_code)` yields to it here and nowhere else.
+/// symbol name (it declares it as an `extern "C"`). A symbol name is not a
+/// memory operation, so it sits outside the crate's `deny(unsafe_code)`
+/// (guarded with `allow`); the `unsafe fn payload` below is the only place
+/// that touches raw memory in this file.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn tairitsu_component_bootstrap() {
