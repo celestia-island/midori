@@ -215,6 +215,12 @@ impl ResourceContext {
     /// rewritten again. Rules apply to every request the context serves, and
     /// everything after the rewrite (cache, provided, fetch, transform, cache
     /// key) uses the rewritten URL.
+    ///
+    /// An EMPTY `from` is a prefix of every URL, so such a rule is a catch-all:
+    /// installed first it shadows every rule after it. (The check is the plain
+    /// prefix test; an empty prefix is what it matches.)
+    // MUT:rewrite-empty-from-rejected — refusing an empty `from` reds the
+    // catch-all assertion in `an_empty_rewrite_from_matches_everything`.
     pub fn rewrite(&mut self, from: &str, to: &str) {
         self.rewrites.push((from.to_owned(), to.to_owned()));
     }
@@ -451,6 +457,33 @@ mod tests {
     // MUT:rewrite-chains — feeding the rewritten URL back through
     // `final_url` until it stops changing reds this (it would answer
     // "third.glb").
+
+    // An empty `from` is a prefix of every URL: the rule is a catch-all and
+    // shadows whatever is installed after it. The behaviour is the plain
+    // prefix test doing its job; it is pinned so the empty case cannot quietly
+    // start meaning something else (and so the doc's sentence is true).
+    //
+    // MUT:rewrite-empty-from-rejected — refusing an empty `from` reds the
+    // catch-all assertion.
+    #[test]
+    fn an_empty_rewrite_from_matches_everything() {
+        let (fetch, urls) = fake_fetch(vec![("https://mirror.example/cube.glb", b"mirrored")]);
+        let mut context = ResourceContext::new(fetch);
+        context.rewrite("", "https://mirror.example/");
+        context.rewrite("cube.glb", "shadowed.glb");
+        assert_eq!(
+            context.final_url("cube.glb"),
+            "https://mirror.example/cube.glb",
+            "the empty rule catches the URL first and keeps the rest"
+        );
+        assert_eq!(
+            get(&mut context, "cube.glb").as_deref(),
+            Ok(&b"mirrored"[..]),
+            "and the request runs against the catch-all's answer"
+        );
+        assert_eq!(urls.borrow().len(), 1);
+    }
+
     #[test]
     fn a_rewrite_does_not_chain_into_another_rule() {
         let (fetch, _urls) = fake_fetch(Vec::new());
