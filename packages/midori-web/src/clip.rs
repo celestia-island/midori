@@ -80,20 +80,86 @@
 //! naming a document node leaves a same-named joint alone) does not silence a
 //! clip: the clip drives the joint it names either way.
 //!
+//! # CUBICSPLINE
+//!
+//! A CUBICSPLINE sampler stores three values a key — the in-tangent, the value
+//! and the out-tangent (glTF 2.0 Appendix C) — and `gltf` keeps them as three
+//! output rows a key. Between keys `k` and `k+1`, with `td = t[k+1] - t[k]`
+//! and `s = (t - t[k]) / td`, the specification's polynomial is
+//!
+//! ```text
+//! p(t) = (2s³ - 3s² + 1) v_k + (s³ - 2s² + s) td b_k
+//!      + (-2s³ + 3s²) v_{k+1} + (s³ - s²) td a_{k+1}
+//! ```
+//!
+//! where `a` is the in-tangent and `b` the out-tangent (Khronos glTF 2.0,
+//! Appendix C "Interpolation", CUBICSPLINE). Every component is interpolated
+//! by that one polynomial — a rotation included, and its quaternion is then
+//! normalized: glTF 2.0 says a rotation's quaternion is renormalized after
+//! interpolating its components, and bevy does exactly that
+//! (`CubicRotationCurve::sample_clamped`,
+//! `bevy_animation-0.20.1/src/gltf_curves.rs:125-137`, calling
+//! `cubic_spline_interpolation` at `:371-388`, whose arguments are the
+//! value, the out-tangent, the in-tangent, the next value and the span).
+//! It is NOT a slerp of the two keys, and the tangents are not slerped either.
+//! A clip with one key has no span to read: its value row (the middle of the
+//! three) stands.
+//!
+//! # The weights path
+//!
+//! `target.path = "weights"` carries the whole array of morph-target weights
+//! at a key — one block of `n` numbers, `n` the mesh's target count — so a
+//! sample is one whole array and not one scalar: [`Playback::weights`] answers
+//! the played clip's own weights at the clock, and [`weights_of`] says how
+//! that array meets the document's `anim.morph` tracks — **the clip wins over
+//! the whole array**, the way a clip's pose wins over a track on a joint. That
+//! is the native renderer's order too: its `anim.morph` system runs in
+//! `Update` (`packages/midori-anim/src/lib.rs:537,600`) and writes
+//! `MorphWeights`, and bevy's `animate_targets` runs in `PostUpdate`
+//! (`bevy_animation-0.20.1/src/lib.rs:1322-1339`), where
+//! `WeightsCurveEvaluator::commit` overwrites `MorphWeights` entries from the
+//! clip's sample (`morph.rs:202-225`) — so the clip's weights replace the
+//! tracks' whole array, not one slot of it.
+//!
+//! # A clip that moves the model, not only the skin
+//!
+//! A channel may target any node of the glb, not only a joint. For an
+//! unskinned mesh, the node drawing the mesh has a world transform in the
+//! file's node tree, and the clip moves it; [`model_matrix`] composes that
+//! world transform (each node's local overlaid with the clip's pose for its
+//! name) and `scene::frame` multiplies it after the document's own
+//! `[nodes.transform]` pose, so the draw's `u_model` is `document × glb`. For a
+//! **skinned** mesh [`model_matrix`] is the identity: glTF ignores the
+//! transform of the node that carries a skinned mesh, and bevy's vertex stage
+//! does the same (`bevy_pbr-0.20.1/src/render/mesh.wesl:45-54` takes
+//! `skin_model` instead of the mesh entity's `world_from_local`), so every
+//! motion in the node tree reaches the picture through the joint palette,
+//! which composes the same clip poses over the whole tree.
+//!
+//! The boundary: a channel targeting a node that is not an ancestor of the
+//! mesh node moves nothing in an unskinned draw's model matrix (one mesh, one
+//! draw) — in a skinned draw it still reaches the palette if a joint hangs
+//! under it, because the palette composes the whole tree. A node the clip does
+//! not speak for keeps the file's own transform. A document track still
+//! addresses a joint only; a non-joint glb node follows the clip alone, never
+//! a document track.
+//!
 //! # Cost
 //!
 //! One sample a channel a frame: the palette is recomputed each draw anyway,
-//! and a channel is a binary search and one lerp (a rotation's two keys are
-//! slerped).
+//! and a channel is a binary search and one interpolation (a rotation's two
+//! LINEAR keys are slerped; a CUBICSPLINE key is one polynomial a component).
+//! The unskinned model matrix walks the file's node tree once a draw.
 
 #![forbid(unsafe_code)]
 
-use crate::gltf::{Channel, ChannelPath, Clip, Interpolation};
+use crate::gltf::{Channel, ChannelPath, Clip, Interpolation, Node, Skin};
+use crate::math::Mat4;
 use crate::tracks::{Clock, Pose, Tracks};
 use midori_anim_core::{normalise, slerp};
 use midori_scene::SceneDocument;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The clip a document asked to play, resolved against the glb it draws.
 ///
@@ -213,7 +279,8 @@ impl Playback {
 
     /// Every node the played clip speaks for at `seconds`, keyed by the glb
     /// node's name, with one [`Pose`] a node holding whichever transform parts
-    /// its channels cover.
+    /// its channels cover. A `weights` channel is not a transform part: it is
+    /// [`Playback::weights`]'s answer and never a key here.
     ///
     /// Empty when nothing plays — no clip, an unknown name, or a weight of
     /// zero, which holds the bind pose by not sampling at all. `seconds` is
@@ -233,6 +300,9 @@ impl Playback {
         }
         let mut poses: BTreeMap<String, Pose> = BTreeMap::new();
         for channel in &clip.channels {
+            if channel.path == ChannelPath::Weights {
+                continue;
+            }
             let value = sample_channel(channel, seconds);
             let pose = poses.entry(channel.target.clone()).or_insert(Pose::STILL);
             match channel.path {
@@ -245,8 +315,9 @@ impl Playback {
                 }
                 ChannelPath::Rotation => {
                     // Normalised here rather than trusted: a slerp's
-                    // thresholds and `Mat4::trs` both assume unit length, and
-                    // glTF's own rule for the values is a SHOULD.
+                    // thresholds and `Mat4::trs` both assume unit length, a
+                    // CUBICSPLINE renormalizes where glTF says to, and glTF's
+                    // own rule for the values is a SHOULD.
                     pose.orientation = Some(normalise([
                         f64::from(value[0]),
                         f64::from(value[1]),
@@ -261,9 +332,32 @@ impl Playback {
                         f64::from(value[2]),
                     ]);
                 }
+                ChannelPath::Weights => {}
             }
         }
         poses
+    }
+
+    /// The morph-target weights the played clip's `weights` channel answers at
+    /// `seconds`, one number per morph target of the mesh in the glb's slot
+    /// order. `None` when nothing plays or the clip carries no weights
+    /// channel — the caller then keeps the document's `anim.morph` answer
+    /// ([`weights_of`]).
+    ///
+    /// A weight of zero holds the bind pose here too: nothing plays, so no
+    /// array is answered, exactly like the transform parts.
+    ///
+    /// MUT:clip-weights-ignored — answering `None` always reds
+    /// `the_repository_s_grow_clip_reads_its_whole_weight_array`.
+    pub fn weights(&self, seconds: f64) -> Option<Vec<f32>> {
+        let clip = self.clip.as_ref()?;
+        if self.weight <= 0.0 {
+            return None;
+        }
+        clip.channels
+            .iter()
+            .find(|channel| channel.path == ChannelPath::Weights)
+            .map(|channel| sample_channel(channel, seconds))
     }
 }
 
@@ -300,8 +394,24 @@ pub fn joint_pose(
     }
 }
 
-/// What one channel says at `seconds`: the key before it and the key after,
-/// read by the sampler's interpolation.
+/// Output row `row` of a channel, as the `width` numbers its path reads:
+/// three for translation and scale, four for rotation, the mesh's target
+/// count for weights.
+fn row(channel: &Channel, row: usize) -> &[f32] {
+    &channel.values[row][..channel.width]
+}
+
+/// The value row of key `key`: the row itself for LINEAR and STEP, the middle
+/// of the three rows (in-tangent, value, out-tangent) for CUBICSPLINE.
+fn value_row(channel: &Channel, key: usize) -> &[f32] {
+    match channel.interpolation {
+        Interpolation::CubicSpline => row(channel, key * 3 + 1),
+        Interpolation::Linear | Interpolation::Step => row(channel, key),
+    }
+}
+
+/// What one channel says at `seconds`, as its `width` numbers: the key before
+/// the clock and the key after, read by the sampler's interpolation.
 ///
 /// The clock is clamped to the key range — before the first key the first key
 /// stands, past the last the last (the native renderer's answer: bevy samples
@@ -309,24 +419,29 @@ pub fn joint_pose(
 /// holds the last key; see the module docs). STEP holds the key that preceded
 /// the interval; LINEAR lerps, and a rotation is slerped by
 /// `midori_anim_core::slerp` — never component-wise, which shortens the
-/// quaternion and turns the joint by an angle nobody asked for.
+/// quaternion and turns the joint by an angle nobody asked for. CUBICSPLINE
+/// reads the specification's Hermite polynomial (the module docs carry the
+/// formula and the source); a rotation's result is normalized by the caller,
+/// which is what glTF 2.0 says to do after interpolating the components.
 ///
 /// MUT:clip-times-wrap-to-first — answering the first key past the last reds
 /// `the_repository_s_clip_scene_plays_its_named_clip`; MUT:clip-step-uses-linear
 /// — STEP falling into the lerp reds `a_step_sampler_holds_the_previous_key`;
 /// MUT:clip-slerp-replaced-by-lerp — a component lerp reds
 /// `a_rotation_channel_slerps_between_its_quaternions` (the quarter-way
-/// assertion; the midpoint of two unit quaternions is the same both ways).
-fn sample_channel(channel: &Channel, seconds: f64) -> [f32; 4] {
+/// assertion; the midpoint of two unit quaternions is the same both ways);
+/// MUT:clip-cubic-reads-linear — falling into the linear arm reds
+/// `a_cubic_spline_key_is_the_specifications_hermite_polynomial`.
+fn sample_channel(channel: &Channel, seconds: f64) -> Vec<f32> {
     let times = &channel.times;
     let last = times.len() - 1;
     // A NaN clock is not a position; the first key is the answer, the way
     // `at_time_with` answers a non-finite time.
     if seconds.is_nan() || seconds <= f64::from(times[0]) {
-        return channel.values[0];
+        return value_row(channel, 0).to_vec();
     }
     if seconds >= f64::from(times[last]) {
-        return channel.values[last];
+        return value_row(channel, last).to_vec();
     }
     // The segment the clock falls in, by binary search: times are validated
     // strictly increasing, so `times[low] <= seconds < times[high]`.
@@ -340,13 +455,13 @@ fn sample_channel(channel: &Channel, seconds: f64) -> [f32; 4] {
             high = middle;
         }
     }
-    let from = channel.values[low];
+    let from = value_row(channel, low);
+    let start = f64::from(times[low]);
+    let length = f64::from(times[high]) - start;
     match channel.interpolation {
-        Interpolation::Step => from,
+        Interpolation::Step => from.to_vec(),
         Interpolation::Linear => {
-            let to = channel.values[high];
-            let start = f64::from(times[low]);
-            let length = f64::from(times[high]) - start;
+            let to = value_row(channel, high);
             let along = (seconds - start) / length;
             match channel.path {
                 ChannelPath::Rotation => {
@@ -365,15 +480,37 @@ fn sample_channel(channel: &Channel, seconds: f64) -> [f32; 4] {
                         ]),
                         along,
                     );
-                    [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]
+                    q.iter().map(|value| *value as f32).collect()
                 }
-                _ => [
-                    lerp(from[0], to[0], along),
-                    lerp(from[1], to[1], along),
-                    lerp(from[2], to[2], along),
-                    0.0,
-                ],
+                _ => (0..channel.width)
+                    .map(|slot| lerp(from[slot], to[slot], along))
+                    .collect(),
             }
+        }
+        Interpolation::CubicSpline => {
+            let s = (seconds - start) / length;
+            let s2 = s * s;
+            let s3 = s2 * s;
+            // glTF 2.0 Appendix C: the cubic Hermite polynomial, with the
+            // start key's OUT-tangent and the next key's IN-tangent, each
+            // scaled by the span:
+            //   (2s³ - 3s² + 1) v_k + (s³ - 2s² + s) td b_k
+            // + (-2s³ + 3s²) v_{k+1} + (s³ - s²) td a_{k+1}.
+            let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+            let h10 = s3 - 2.0 * s2 + s;
+            let h01 = -2.0 * s3 + 3.0 * s2;
+            let h20 = s3 - s2;
+            let to = value_row(channel, high);
+            let out = row(channel, low * 3 + 2);
+            let arriving = row(channel, high * 3);
+            (0..channel.width)
+                .map(|slot| {
+                    (h00 * f64::from(from[slot])
+                        + h10 * length * f64::from(out[slot])
+                        + h01 * f64::from(to[slot])
+                        + h20 * length * f64::from(arriving[slot])) as f32
+                })
+                .collect()
         }
     }
 }
@@ -383,6 +520,87 @@ fn sample_channel(channel: &Channel, seconds: f64) -> [f32; 4] {
 /// comes back as the f32 the pose carries.
 fn lerp(from: f32, to: f32, along: f64) -> f32 {
     (f64::from(from) + (f64::from(to) - f64::from(from)) * along) as f32
+}
+
+/// The weights a draw takes: the clip's whole array when it plays one, else
+/// the document's own `anim.morph` answer.
+///
+/// Native's order gives the clip the array: `anim.morph` writes
+/// `MorphWeights` in `Update`, and bevy's `WeightsCurveEvaluator::commit`
+/// overwrites it in `PostUpdate` from the clip's sample
+/// (`bevy_animation-0.20.1/src/morph.rs:202-225`). A clip without a `weights`
+/// channel says nothing here and the tracks stand.
+///
+/// MUT:clip-weights-lose-to-track — returning `track` when both answer reds
+/// `the_clip_weights_replace_the_document_s_track_whole`.
+pub fn weights_of(clip: Option<&[f32]>, track: Vec<f32>) -> Vec<f32> {
+    match clip {
+        Some(clip) => clip.to_vec(),
+        None => track,
+    }
+}
+
+/// The pose of every glb node at `clock`: a joint's is [`joint_pose`] (the
+/// clip over the document's tracks), any other node's is the clip alone — a
+/// document track addresses a joint, and glTF's own animation addresses every
+/// node.
+pub fn node_poses<'a>(
+    played: &'a BTreeMap<String, Pose>,
+    joints: &'a BTreeSet<String>,
+    tracks: &'a Tracks,
+    clock: Clock,
+) -> impl Fn(&str) -> Pose + 'a {
+    move |key| {
+        if joints.contains(key) {
+            joint_pose(played, key, tracks, clock)
+        } else {
+            played.get(key).copied().unwrap_or(Pose::STILL)
+        }
+    }
+}
+
+/// The node key of every joint of the file (`skin::joint_key`): the set
+/// [`node_poses`] asks the document's tracks for.
+pub fn joint_keys(skin: Option<&Skin>) -> BTreeSet<String> {
+    skin.map(|skin| {
+        (0..skin.joints.len())
+            .map(|slot| crate::skin::joint_key(skin, slot))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The glb's own contribution to a draw's `u_model`: the world matrix of the
+/// node drawing mesh 0 in the file's node tree, with the clip's poses laid
+/// over the file's locals — a file whose nodes carry static transforms
+/// contributes those even where no channel moves them. `Mat4::IDENTITY` when
+/// the mesh is skinned (glTF ignores the transform of the node carrying a
+/// skinned mesh, and the palette already composes the tree) or when no node
+/// draws the mesh.
+///
+/// MUT:clip-model-ignores-node — returning `Mat4::IDENTITY` here reds
+/// `a_clip_driven_parent_chain_reaches_the_model_matrix`;
+/// MUT:clip-model-applied-to-skinned — dropping the `skinned` guard reds
+/// `a_skinned_mesh_ignores_its_node_transform_and_composes_the_tree`.
+pub fn model_matrix(
+    nodes: &[Node],
+    mesh_node: Option<usize>,
+    skinned: bool,
+    pose_of: &dyn Fn(&str) -> Pose,
+) -> Mat4 {
+    if skinned {
+        return Mat4::IDENTITY;
+    }
+    let Some(mesh_node) = mesh_node else {
+        return Mat4::IDENTITY;
+    };
+    if mesh_node >= nodes.len() {
+        return Mat4::IDENTITY;
+    }
+    crate::skin::node_globals(nodes, pose_of)
+        .get(mesh_node)
+        .copied()
+        .unwrap_or(Mat4::IDENTITY)
 }
 
 #[cfg(test)]
@@ -426,12 +644,20 @@ mod tests {
         times: &[f32],
         values: &[[f32; 4]],
     ) -> Channel {
+        let width = match path {
+            ChannelPath::Translation | ChannelPath::Scale => 3,
+            ChannelPath::Rotation => 4,
+            // A helper-built weights channel answers the two slots the tests
+            // use; the reader's own width comes from the mesh's target count.
+            ChannelPath::Weights => 2,
+        };
         Channel {
             target: target.to_owned(),
             path,
             interpolation,
             times: times.to_vec(),
             values: values.to_vec(),
+            width,
         }
     }
 
@@ -1078,5 +1304,380 @@ mod tests {
             pose.orientation.is_some(),
             "the clip still names the file's node"
         );
+    }
+
+    // A CUBICSPLINE sampler's output is three rows a key — in-tangent, value,
+    // out-tangent — and the sample between keys is glTF 2.0 Appendix C's
+    // Hermite polynomial:
+    //   (2s³-3s²+1) v_k + (s³-2s²+s) td b_k + (-2s³+3s²) v_{k+1} + (s³-s²) td a_{k+1}.
+    // Two keys at 0 s and 2 s with values (0,0,0) and (2,0,0), and an
+    // out-tangent of (2,0,0) on the first key: at 1 s the value is 1.5 where
+    // the straight line would read 1.0, and at 0.5 s it is 0.875 where the
+    // line reads 0.5. The ends clamp to the value rows (0 at 0 s, 2 at 2 s and
+    // past it).
+    //
+    // MUT:clip-cubic-reads-linear — falling into the linear arm reds the 1 s
+    // (1.0) and 0.5 s (0.5) assertions.
+    #[test]
+    fn a_cubic_spline_key_is_the_specifications_hermite_polynomial() {
+        let playback = with_clip(
+            "swing",
+            vec![channel(
+                "arm",
+                ChannelPath::Translation,
+                Interpolation::CubicSpline,
+                &[0.0, 2.0],
+                &[
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [2.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [2.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            )],
+            1.0,
+        );
+        let at = |seconds: f64| playback.sample(seconds)["arm"].position.unwrap();
+        let midpoint = at(1.0);
+        assert!((midpoint[0] - 1.5).abs() < 1e-6, "1 s is 1.5: {midpoint:?}");
+        let quarter = at(0.5);
+        assert!(
+            (quarter[0] - 0.875).abs() < 1e-6,
+            "0.5 s is 0.875: {quarter:?}"
+        );
+        assert_eq!(at(0.0)[0], 0.0, "the first key's value row");
+        assert_eq!(at(2.0)[0], 2.0, "the last key's value row");
+        assert_eq!(at(5.0)[0], 2.0, "and past it the last key holds");
+    }
+
+    // A single-key CUBICSPLINE channel has no segment to ride: the sample is
+    // that key's VALUE row (the middle of its three), before and past the key.
+    //
+    // MUT:cubic-single-key-wrong-row — taking the in-tangent row (`key*3`)
+    // instead of the value row (`key*3+1`) reds both assertions.
+    #[test]
+    fn a_single_key_cubic_spline_reads_the_value_row() {
+        let playback = with_clip(
+            "hold",
+            vec![channel(
+                "arm",
+                ChannelPath::Translation,
+                Interpolation::CubicSpline,
+                &[1.0],
+                &[
+                    [0.0, 0.0, 0.0, 0.0],
+                    [4.0, 0.0, 0.0, 0.0],
+                    [8.0, 0.0, 0.0, 0.0],
+                ],
+            )],
+            1.0,
+        );
+        let at = |seconds: f64| playback.sample(seconds)["arm"].position.unwrap();
+        assert_eq!(
+            at(0.0)[0],
+            4.0,
+            "the single key's value, not its in-tangent"
+        );
+        assert_eq!(at(1.0)[0], 4.0);
+        assert_eq!(at(9.0)[0], 4.0, "clamped past the key");
+    }
+
+    // A CUBICSPLINE weights channel rides the same Hermite polynomial per
+    // target: two targets, two keys, three rows a key. The middle of the ride
+    // is the Hermite answer per component, and the whole array replaces the
+    // document's answer at once.
+    //
+    // MUT:cubic-weights-linearised — riding the weights as a LINEAR ramp reds
+    // the midpoint assertion.
+    #[test]
+    fn a_cubic_spline_weights_channel_rides_its_own_hermite() {
+        let playback = with_clip(
+            "swell",
+            vec![channel(
+                "arm",
+                ChannelPath::Weights,
+                Interpolation::CubicSpline,
+                &[0.0, 2.0],
+                &[
+                    // key 0: in, value, out (two targets a row)
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.5, 0.0, 0.0],
+                    // key 1: in, value, out
+                    [0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.5, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            )],
+            1.0,
+        );
+        // The out-tangent of key 0 is (1, 0.5) over a 2 s span while the
+        // in-tangent of key 1 is zero, so the Hermite at the quarter point is
+        // 0.140625·2·1 + 0.15625·1 = 0.4375 per target — past the linear 0.25:
+        // that gap is the pin (0.21875 for the second target).
+        let quarter = playback.weights(0.5).expect("a weights channel");
+        assert!(
+            (quarter[0] - 0.4375).abs() < 1e-6 && (quarter[1] - 0.21875).abs() < 1e-6,
+            "the quarter point rides the tangents: {quarter:?}"
+        );
+        let start = playback.weights(0.0).expect("the first key");
+        assert_eq!(start, vec![0.0, 0.0]);
+        let end = playback.weights(2.0).expect("the last key");
+        assert_eq!(end, vec![1.0, 0.5]);
+    }
+
+    // A CUBICSPLINE rotation is the same component-wise Hermite polynomial,
+    // then normalised (glTF 2.0: quaternions are renormalized after
+    // interpolating their components; bevy's CubicRotationCurve does the
+    // same). Identity at 0 s to a quarter turn about z at 1 s, with a +0.5 z
+    // out-tangent on the first key and a -0.5 z in-tangent on the second: at
+    // 0.5 s the raw components are z = 0.4785534, w = 0.8535534 and the unit
+    // answer is z = 0.4890417, w = 0.8722604 (29.28 degrees), where a LINEAR
+    // slerp of the two keys is 22.5 degrees (0.3826834, 0.9238795).
+    //
+    // MUT:clip-cubic-rotation-slerped — a slerp of the two values reds the
+    // 0.4890 assertion; MUT:clip-cubic-rotation-not-normalised — returning
+    // the raw components reds the unit-length assertion.
+    #[test]
+    fn a_cubic_spline_rotation_is_component_wise_then_normalised() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let playback = with_clip(
+            "twist",
+            vec![channel(
+                "arm",
+                ChannelPath::Rotation,
+                Interpolation::CubicSpline,
+                &[0.0, 1.0],
+                &[
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [0.0, 0.0, 0.5, 0.0],
+                    [0.0, 0.0, -0.5, 0.0],
+                    [0.0, 0.0, half as f32, half as f32],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            )],
+            1.0,
+        );
+        let q = playback.sample(0.5)["arm"].orientation.unwrap();
+        let length = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        assert!((length - 1.0).abs() < 1e-9, "unit length: {q:?}");
+        assert!(
+            (q[2] - 0.489_041_7).abs() < 1e-5 && (q[3] - 0.872_260_4).abs() < 1e-5,
+            "29.28 degrees, not the 22.5-degree slerp: {q:?}"
+        );
+        assert!((q[2] - 0.382_683_4).abs() > 0.05, "not a slerp: {q:?}");
+        close_quaternion(
+            playback.sample(0.0)["arm"].orientation.unwrap(),
+            [0.0, 0.0, 0.0, 1.0],
+            "the first key",
+        );
+    }
+
+    // `clip.glb`'s `grow` clip: a LINEAR `weights` channel on `body` (the
+    // non-joint node that draws the mesh), two keys of TWO weights a key —
+    // [0, 0] at 0 s and [1, 0.5] at 2 s. A weights sample is one whole array;
+    // it is not a pose part, so `sample()` stays empty, and the vector clamps
+    // past the last key the way every other channel does.
+    //
+    // MUT:clip-weights-ignored — answering `None` reds the first assertion;
+    // MUT:clip-weights-unclamped — not clamping past the last key reds the 3 s
+    // assertion.
+    #[test]
+    fn the_repository_s_grow_clip_reads_its_whole_weight_array() {
+        let model = fixture_model();
+        let document = doc(include_str!("../scenes/clip-morph.toml"));
+        let playback = Playback::of(&document, &model.animations).unwrap();
+        assert_eq!(playback.clip_name(), Some("grow"));
+        assert_eq!(playback.weights(0.0), Some(vec![0.0, 0.0]));
+        let middle = playback.weights(1.0).expect("a weights channel");
+        assert!(
+            (middle[0] - 0.5).abs() < 1e-6 && (middle[1] - 0.25).abs() < 1e-6,
+            "the two targets' midpoint: {middle:?}"
+        );
+        let end = playback.weights(2.0).expect("the last key");
+        assert!(
+            (end[0] - 1.0).abs() < 1e-6 && (end[1] - 0.5).abs() < 1e-6,
+            "{end:?}"
+        );
+        let past = playback.weights(3.0).expect("clamped");
+        assert!(
+            (past[0] - 1.0).abs() < 1e-6 && (past[1] - 0.5).abs() < 1e-6,
+            "{past:?}"
+        );
+        assert!(
+            playback.sample(1.0).is_empty(),
+            "a weights channel is not a pose part"
+        );
+        // A clip with no weights channel answers none.
+        let slide = model_doc(Some("slide"), None);
+        assert_eq!(
+            Playback::of(&slide, &model.animations)
+                .unwrap()
+                .weights(1.0),
+            None
+        );
+        // And a weight of zero holds the bind pose by not sampling at all.
+        let zero = with_clip(
+            "grow",
+            vec![channel(
+                "body",
+                ChannelPath::Weights,
+                Interpolation::Linear,
+                &[0.0],
+                &[[1.0, 0.5, 0.0, 0.0]],
+            )],
+            0.0,
+        );
+        assert_eq!(zero.weights(0.0), None);
+    }
+
+    // The clip's weights and a document's `anim.morph` both speak for the
+    // mesh: the clip wins over the WHOLE array (native's order: `anim.morph`
+    // writes MorphWeights in Update, bevy's animate_targets overwrites it from
+    // the clip in PostUpdate), and a clip without a weights channel leaves the
+    // tracks' answer standing.
+    //
+    // MUT:clip-weights-lose-to-track — returning the track's array when both
+    // answer reds the 1 s assertion.
+    #[test]
+    fn the_clip_weights_replace_the_document_s_track_whole() {
+        let model = fixture_model();
+        let targets = model.mesh.morph_targets.clone();
+        let text = concat!(
+            "schema = 1\nid = \"both\"\n\n",
+            "[[nodes]]\nid = \"m\"\nkind = \"model.gltf\"\n[nodes.config]\n",
+            "asset = \"clip.glb\"\nanimation = \"grow\"\n\n",
+            "[[nodes]]\nid = \"lift\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"m\"\ntarget_name = \"tall\"\nkeys = [[0.0, 1.0]]\n\n",
+            "[[nodes]]\nid = \"spread\"\nkind = \"anim.morph\"\n[nodes.config]\n",
+            "target = \"m\"\ntarget_name = \"wide\"\nkeys = [[0.0, 1.0]]\n",
+        );
+        let document = doc(text);
+        let morphs = crate::morph::Morphs::of(&document);
+        let tracks = morphs.weights_at("m", 1.0, &targets);
+        assert_eq!(tracks.len(), 2, "two targets, two document tracks");
+        assert!(
+            (tracks[0] - 1.0).abs() < 1e-6 && (tracks[1] - 1.0).abs() < 1e-6,
+            "the document drives both targets to 1: {tracks:?}"
+        );
+        let playback = Playback::of(&document, &model.animations).unwrap();
+        let clip = playback.weights(1.0);
+        let merged = weights_of(clip.as_deref(), tracks.clone());
+        assert!(
+            (merged[0] - 0.5).abs() < 1e-6 && (merged[1] - 0.25).abs() < 1e-6,
+            "the clip's whole array wins: {merged:?}"
+        );
+        // With no clip weights, the tracks stand untouched.
+        assert_eq!(weights_of(None, tracks.clone()), tracks);
+    }
+
+    // A clip that moves the glb's NODE TREE, not just a skin: `clip-node.glb`
+    // is an unskinned cube under `rig` (1,0,0) -> `mid` (2,0,0) -> `body`
+    // (0,3,0), and its `swing` clip is a CUBICSPLINE translation on the root
+    // (values (1,0,0) and (3,0,0) at 0 and 2 s, +2 / -2 tangents). The file's
+    // own bind pose puts the mesh at (3,3,0); at 1 s the root's spline stands
+    // at x = 3 (where the straight line would read 2), so the chain puts the
+    // mesh at (5,3,0), and the document's [nodes.transform] y = -3 puts the
+    // draw's u_model at (5,0,0).
+    //
+    // MUT:clip-model-ignores-node — answering identity for the glb's
+    // contribution reds the 5.0 assertions (the document leaves x at 0);
+    // MUT:clip-cubic-reads-linear — the 1 s root would be 2, putting the mesh
+    // at x = 4.
+    #[test]
+    fn a_clip_driven_parent_chain_reaches_the_model_matrix() {
+        let model = crate::gltf::read_glb(include_bytes!("../scenes/clip-node.glb")).unwrap();
+        let document = doc(include_str!("../scenes/clip-node.toml"));
+        let playback = Playback::of(&document, &model.animations).unwrap();
+        let globals_at = |seconds: f64| {
+            let played = playback.sample(seconds);
+            let pose_of = |key: &str| played.get(key).copied().unwrap_or(Pose::STILL);
+            model_matrix(&model.nodes, model.mesh_node, false, &pose_of)
+        };
+        let at = |seconds: f64| globals_at(seconds).0[3];
+        assert_eq!(
+            at(0.0),
+            [3.0, 3.0, 0.0, 1.0],
+            "bind pose: rig 1 + mid 2, body 3"
+        );
+        assert_eq!(at(1.0), [5.0, 3.0, 0.0, 1.0], "1 s: root 3 + mid 2");
+        assert_eq!(at(2.0), [5.0, 3.0, 0.0, 1.0], "2 s: the last key");
+        // The document's own transform goes on top: y = -3 drops the chain
+        // three units, so u_model's translation is (5, 0, 0) at 1 s.
+        let frame = crate::scene::frame(
+            &document,
+            1.0,
+            &|_| Pose::STILL,
+            &|_| Vec::new(),
+            &|_| Vec::new(),
+            &|_| globals_at(1.0),
+        );
+        assert_eq!(frame.draws.len(), 1);
+        // The document carries a quarter turn about z, so the order of the
+        // two factors is observable: document x glb puts the glb translation
+        // (5,3,0) through the turn (to (-3,5,0)) before the document's own
+        // (0,-3,0), landing at (-3,2,0); the other order would land at (8,3,0).
+        let translation = frame.draws[0].model[3];
+        assert!(
+            (translation[0] + 3.0).abs() < 1e-4
+                && (translation[1] - 2.0).abs() < 1e-4
+                && translation[2].abs() < 1e-4,
+            "document rotation first, then the document's own: {translation:?}"
+        );
+    }
+
+    // A skinned mesh's node transform is ignored (glTF's skinned-mesh rule and
+    // bevy's vertex stage both take the joint palette instead), so the glb's
+    // own model contribution is the identity even when the clip moves the
+    // mesh node; and a clip that moves a non-joint ANCESTOR of a joint moves
+    // the joint through the palette's tree walk, because the palette asks for
+    // every node's pose, not only the joints'.
+    //
+    // MUT:clip-model-applied-to-skinned — dropping the skinned guard reds the
+    // identity assertion; MUT:palette-asks-joints-only — skipping non-joint
+    // nodes reds the ancestor's translation.
+    #[test]
+    fn a_skinned_mesh_ignores_its_node_transform_and_composes_the_tree() {
+        let model = fixture_model();
+        let moved_body = |key: &str| {
+            if key == "body" {
+                Pose {
+                    position: Some([4.0, 0.0, 0.0]),
+                    ..Pose::STILL
+                }
+            } else {
+                Pose::STILL
+            }
+        };
+        assert_eq!(
+            model_matrix(&model.nodes, model.mesh_node, true, &moved_body),
+            Mat4::IDENTITY,
+            "a skinned mesh's node transform is ignored"
+        );
+        // The clip moves the non-joint root `rig`; both joints hang under it,
+        // so both palettes are a +5 x translation in world (bind arithmetic:
+        // arm-a at (0,1,0) then IBM T(0,-1,0)).
+        let skin = model.skin.clone().unwrap();
+        let played: BTreeMap<String, Pose> = [(
+            "rig".to_owned(),
+            Pose {
+                position: Some([5.0, 0.0, 0.0]),
+                ..Pose::STILL
+            },
+        )]
+        .into_iter()
+        .collect();
+        let joints: BTreeSet<String> = ["arm-a".to_owned(), "arm-b".to_owned()]
+            .into_iter()
+            .collect();
+        let tracks = no_tracks();
+        let clock = Clock::from(0.0);
+        let pose_of = node_poses(&played, &joints, &tracks, clock);
+        let palette = crate::skin::joint_matrices(&skin, &pose_of);
+        let carried = Mat4::trs([5.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+        assert_matrix(&palette[0], &carried, "arm-a carried by the root");
+        assert_matrix(&palette[1], &carried, "arm-b carried by the root");
     }
 }

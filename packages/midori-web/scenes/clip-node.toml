@@ -1,0 +1,59 @@
+# A clip that moves the MODEL, not the skin: `clip-node.glb` is an unskinned
+# cube under a two-level chain (`rig` at (1,0,0) -> `mid` at (2,0,0) ->
+# `body`, the mesh node, at (0,3,0)), and its clip `swing` is a CUBICSPLINE
+# translation on the ROOT — the value (1,0,0) at 0 s and (3,0,0) at 2 s, with
+# a +2 out-tangent on the first key and a -2 in-tangent on the second, so the
+# 1 s sample stands at x = 3 where the straight line would read 2.
+#
+# There is no joint anywhere in this file, so the motion cannot reach the
+# picture through the palette: it has to be composed into the draw's
+# `u_model`, along the file's node tree (`clip::model_matrix`), and the
+# document's own `[nodes.transform]` goes on top of it — the chain hangs the
+# mesh at (3,3,0) in the file's bind pose and this document drops it three
+# units to stand the cube on the origin.
+#
+# What to look for: at 1 s the root is at x = 3 (5 at 1 s through the chain,
+# zero on y after the document's drop), where a LINEAR reading would put it
+# at 4 — and a reader that applied only the document's transform draws the
+# file's first key forever.
+#
+# The component fetches the glb THIS document names; the page's SCENE_URL is
+# still `cube.toml`, so this document is reachable by serving it under that
+# name (the same note `clip-skin.toml` carries).
+schema = 1
+id = "clip-node"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [4.0, 3.0, 14.0]
+look_at = [4.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "chain"
+kind = "model.gltf"
+[nodes.transform]
+y = -3.0
+# The rotation is what makes document x glb order observable: with a pure
+# translation on either side the two orders are the same matrix.
+rotate = [0.0, 0.0, 1.5707963]
+[nodes.config]
+asset = "clip-node.glb"
+animation = "swing"

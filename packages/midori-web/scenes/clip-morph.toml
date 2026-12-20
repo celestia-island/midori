@@ -1,0 +1,50 @@
+# The morph fixture driven by the FILE's own weights clip: `clip.glb` is
+# `skin.glb`'s two-joint rig with two morph targets added — `tall` lifts the
+# quad's top edge and `wide` spreads its side edges — and a clip named `grow`
+# whose `weights` channel is two keys of both weights: [0, 0] at 0 s and
+# [1, 0.5] at 2 s. A weights sample is one whole array, not one scalar, and
+# the clip's array replaces the document's `anim.morph` answer whole (this
+# document writes no track at all, so what moves is the file's alone).
+#
+# What to look for: the quad starts flat (the weights are [0, 0] at 0 s) and
+# at 1 s the clip's midpoint weights are [0.5, 0.25]; past 2 s the clock
+# clamps and the last key stands. (No `data-morph` attribute is published yet;
+# the weights reach `u_morph` through the draw.)
+# A reader that looked for the weights on a VEC3 row, or that left the
+# `weights` path for a document track, draws the bind pose forever.
+#
+# The component fetches the glb THIS document names; the page's SCENE_URL is
+# still `cube.toml`, so this document is reachable by serving it under that
+# name (the same note `clip-skin.toml` carries).
+schema = 1
+id = "clip-morph"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "skin"
+kind = "model.gltf"
+[nodes.config]
+asset = "clip.glb"
+animation = "grow"

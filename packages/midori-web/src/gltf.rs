@@ -16,7 +16,8 @@
 //! shader moves the vertex and keeps the base normal — so a morph that bends a
 //! surface is lit as if it had not bent. The file's own `mesh.weights` (its
 //! initial weights) are not read either: a target holds 0 until a document's
-//! `anim.morph` drives it.
+//! `anim.morph` drives it or the file's own clip does (`target.path =
+//! "weights"`, [`ChannelPath::Weights`]).
 //!
 //! What the skin half reads, and what it leaves on the table: the file's
 //! `nodes` (every node's `children` and its local `translation` / `rotation` /
@@ -34,18 +35,31 @@
 //! What the animation half reads, and what it leaves on the table: every
 //! `animations[]` entry's `name`, its `channels[]` (`target.node` resolved to
 //! the node's name — or `#<index>` for an unnamed node — and `target.path` ∈
-//! translation / rotation / scale) and the sampler each channel names
-//! (`input` = seconds, `output` = values, `interpolation` ∈ LINEAR (default)
-//! and STEP). What it refuses by name: `weights` (a morph clip is another
-//! slice), CUBICSPLINE, any other path or interpolation, a channel whose
-//! node or sampler does not exist, a sampler whose input is not SCALAR f32,
-//! whose times are empty or not strictly increasing, whose output width does
-//! not match its path (VEC3 f32 for translation and scale, VEC4 f32 for
-//! rotation), whose value count differs from its key count, and two clips
-//! with the same name. A rotation's four numbers are `(x, y, z, w)`, glTF's
-//! own order — the order [`Node`]'s `rotation`, `tracks::Pose::orientation`
-//! and `math::Mat4::trs` all use, so nothing reorders them; a VEC3 channel's
-//! stored row keeps a zero in its fourth slot.
+//! translation / rotation / scale / weights) and the sampler each channel names
+//! (`input` = seconds, `output` = values, `interpolation` ∈ LINEAR (default),
+//! STEP and CUBICSPLINE). What it refuses by name: any other path or
+//! interpolation, a channel whose node or sampler does not exist, a sampler
+//! whose input is not SCALAR f32, whose times are empty or not strictly
+//! increasing, whose output width does not match its path (VEC3 f32 for
+//! translation and scale, VEC4 f32 for rotation, SCALAR f32 for weights), whose
+//! value count differs from what the interpolation and the key count call for,
+//! a weights channel whose node draws no mesh 0 or whose mesh does not carry
+//! the targets this reader weighs, two weights channels on one node, and two
+//! clips with the same name.
+//!
+//! A channel's output is stored as [`Channel::values`]: one row a key — three
+//! rows a key for CUBICSPLINE, the in-tangent, the value and the out-tangent
+//! (glTF 2.0 Appendix C) — each row carrying [`Channel::width`] numbers in its
+//! low slots. For `weights` the output accessor is one flat SCALAR f32 list
+//! whose length is the mesh's morph-target count times the key count (three
+//! times that for CUBICSPLINE): glTF 2.0's output table says "If the animated
+//! property is `weights`, its array length is equal to the number of the mesh's
+//! morph targets", and its cubic rule stores three output elements a key, an
+//! output element being one block of those weights. A rotation's four numbers
+//! are `(x, y, z, w)`, glTF's own order — the order [`Node`]'s `rotation`,
+//! `tracks::Pose::orientation` and `math::Mat4::trs` all use, so nothing
+//! reorders them; a VEC3 channel's stored row keeps a zero in its fourth slot,
+//! and so does a weights row shorter than four.
 //!
 //! What the texture half reads, and what it leaves on the table: the
 //! primitive's material, the `pbrMetallicRoughness.baseColorTexture` index on
@@ -262,6 +276,15 @@ pub struct Model {
     /// for a file with none (or no `animations` key); `clip` chooses the one a
     /// document's `animation = "<clip>"` names and samples it.
     pub animations: Vec<Clip>,
+    /// Every node of the file's scene graph, in the file's order — the tree a
+    /// clip drives. The skin carries its own copy for the palette; this one is
+    /// what places an UNSKINNED mesh (`clip::model_matrix`) and what a clip's
+    /// non-joint targets are composed through.
+    pub nodes: Vec<Node>,
+    /// The index of the node that draws mesh 0 (the mesh this renderer draws),
+    /// or `None` for a file whose nodes reference no mesh. Its world transform
+    /// is the glb's own contribution to an unskinned draw's `u_model`.
+    pub mesh_node: Option<usize>,
 }
 
 /// One file's skin: which scene nodes are its joints, and the inverse bind
@@ -349,6 +372,11 @@ pub enum ChannelPath {
     Rotation,
     /// `scale`: the node's scale, three numbers.
     Scale,
+    /// `weights`: the morph-target weights of the mesh the node draws — one
+    /// number a target, as one block a key (`width` = the mesh's target
+    /// count). glTF 2.0's output table names the accessor type SCALAR for it;
+    /// the block is what a key adds up to.
+    Weights,
 }
 
 impl ChannelPath {
@@ -358,6 +386,7 @@ impl ChannelPath {
             ChannelPath::Translation => "translation",
             ChannelPath::Rotation => "rotation",
             ChannelPath::Scale => "scale",
+            ChannelPath::Weights => "weights",
         }
     }
 }
@@ -370,6 +399,11 @@ pub enum Interpolation {
     Linear,
     /// The key's value held until the next one begins — glTF's STEP.
     Step,
+    /// glTF's CUBICSPLINE: three numbers a key (in-tangent, value, out-tangent)
+    /// read as a cubic Hermite polynomial between two keys. glTF 2.0 Appendix C
+    /// interpolates each component and renormalizes a rotation; `clip` carries
+    /// the formula and where it comes from.
+    CubicSpline,
 }
 
 /// One channel of a clip: a node's property, its keys and how to read between
@@ -385,9 +419,14 @@ pub struct Channel {
     /// The keys' times in seconds, validated non-empty and strictly
     /// increasing.
     pub times: Vec<f32>,
-    /// One row a key: translation and scale use the first three numbers, the
-    /// fourth being zero; rotation uses all four as `(x, y, z, w)`.
+    /// The output rows: one a key for LINEAR and STEP, three a key for
+    /// CUBICSPLINE (in-tangent, value, out-tangent). A row carries `width`
+    /// numbers in its low slots; the slots past `width` stay zero.
     pub values: Vec<[f32; 4]>,
+    /// How many numbers a row carries: three for translation and scale, four
+    /// for rotation, and the mesh's morph-target count for weights. The
+    /// sampler reads only these slots.
+    pub width: usize,
 }
 
 /// What the reader refused.
@@ -505,19 +544,29 @@ pub enum GlbError {
     #[error("animation {0} channel {1} targets node {2}; the file has {3} node(s)")]
     ClipNode(usize, usize, usize, usize),
     #[error(
-        "animation {0} channel {1} animates `weights` (a morph clip); this reader animates translation, rotation and scale only"
-    )]
-    MorphClip(usize, usize),
-    #[error(
-        "animation {0} channel {1} animates {2:?}; this reader animates translation, rotation and scale only"
+        "animation {0} channel {1} animates {2:?}; this reader animates translation, rotation, scale and weights"
     )]
     ClipPath(usize, usize, String),
-    #[error("animation {0} sampler {1} is CUBICSPLINE; this reader reads LINEAR and STEP")]
-    CubicSpline(usize, usize),
     #[error(
-        "animation {0} sampler {1} names interpolation {2:?}; this reader reads LINEAR and STEP"
+        "animation {0} sampler {1} names interpolation {2:?}; this reader reads LINEAR, STEP and CUBICSPLINE"
     )]
     ClipInterpolation(usize, usize, String),
+    #[error(
+        "animation {0} channel {1} animates the `weights` of node {2}, which draws no mesh 0 this reader weighs"
+    )]
+    ClipWeightsNode(usize, usize, usize),
+    #[error(
+        "animation {0} channel {1} animates the weights of mesh 0, which carries {2} morph targets; this reader weighs one to four"
+    )]
+    ClipWeightsTargets(usize, usize, usize),
+    #[error(
+        "animation {0} channel {1}'s weights output is {2} numbers, not a whole number of {3}-weight blocks"
+    )]
+    ClipWeightsCount(usize, usize, usize, usize),
+    #[error(
+        "animation {0} animates the weights of node {1} twice; a mesh has one set of morph-target weights"
+    )]
+    DuplicateWeights(usize, usize),
     #[error("animation {0} channel {1}'s input accessor is {2}; times are SCALAR f32")]
     ClipInput(usize, usize, String),
     #[error(
@@ -529,10 +578,12 @@ pub enum GlbError {
     #[error("animation {0} channel {1}'s input has {2} keys; the accessor declares {3}")]
     ClipKeyCount(usize, usize, usize, usize),
     #[error(
-        "animation {0} channel {1} is {2} and its output accessor is {3}; this reader reads VEC3 f32 for translation and scale and VEC4 f32 for rotation"
+        "animation {0} channel {1} is {2} and its output accessor is {3}; this reader reads VEC3 f32 for translation and scale, VEC4 f32 for rotation and SCALAR f32 for weights"
     )]
     ClipOutput(usize, usize, &'static str, String),
-    #[error("animation {0} channel {1} has {2} values for {3} keys")]
+    #[error(
+        "animation {0} channel {1} has {2} output rows for {3} keys; LINEAR and STEP take one a key and CUBICSPLINE three"
+    )]
     ClipValueCount(usize, usize, usize, usize),
 }
 
@@ -909,11 +960,15 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
             }
         }
     }
+    let nodes = read_nodes(&json)?;
+    let mesh_node = mesh_node(&json, 0).map(|(index, _)| index);
     Ok(Model {
         mesh,
         skin,
         texture,
         animations,
+        nodes,
+        mesh_node,
     })
 }
 
@@ -1503,22 +1558,32 @@ fn read_nodes(json: &Json) -> Result<Vec<Node>, GlbError> {
 /// What is read: each clip's `name` (absent or empty → unnamed, which no
 /// document can choose), its `channels[]` — `target.node` resolved to the
 /// glTF node's name (or `#<index>` for a node the file does not name) and
-/// `target.path` ∈ translation / rotation / scale — and the sampler a channel
-/// names by `channel.sampler` (`input` = seconds, `output` = values,
-/// `interpolation` = LINEAR by default or STEP). What is refused by name:
-/// `weights` (a morph clip is another slice), CUBICSPLINE, any other path or
-/// interpolation, a channel whose node or sampler does not exist, a sampler
-/// whose input is not SCALAR f32, whose times are empty or not strictly
-/// increasing, whose output width is not VEC3 f32 for translation and scale
-/// (or VEC4 f32 for rotation), or whose value count differs from its key
-/// count, and two clips with the same name — a name that picked one of two
-/// would be a coin toss.
+/// `target.path` ∈ translation / rotation / scale / weights — and the sampler a
+/// channel names by `channel.sampler` (`input` = seconds, `output` = values,
+/// `interpolation` = LINEAR by default, STEP or CUBICSPLINE). What is refused
+/// by name: any other path or interpolation, a channel whose node or sampler
+/// does not exist, a sampler whose input is not SCALAR f32, whose times are
+/// empty or not strictly increasing, whose output width is not VEC3 f32 for
+/// translation and scale, VEC4 f32 for rotation, or SCALAR f32 for weights, a
+/// weights channel whose node does not draw mesh 0 or whose mesh carries no
+/// targets this reader weighs (more than `MAX_MORPH` or none), two weights
+/// channels on one node, a value count that is not one row a key (three for
+/// CUBICSPLINE), and two clips with the same name — a name that picked one of
+/// two would be a coin toss.
+///
+/// `weights` reads the flat SCALAR list as one row per key of `width` numbers
+/// (the mesh's target count); a CUBICSPLINE weights list is three such rows a
+/// key — in-tangent, value, out-tangent — in the order glTF writes them (the
+/// whole block a key, not a transposed layout: bevy's
+/// `WideCubicKeyframeCurve` divides the flat list by three times the key count
+/// for the same reason, `bevy_animation-0.20.1/src/gltf_curves.rs:337-364`).
 ///
 /// A file with no `animations` key reads no clips; a clip with no `channels`
 /// (or an empty list) is kept and poses nothing. A rotation's four numbers
 /// stay in glTF's `(x, y, z, w)` order — the order `Node`'s `rotation`,
-/// `tracks::Pose::orientation` and `math::Mat4::trs` all use. A VEC3 row is
-/// stored with a zero fourth slot.
+/// `tracks::Pose::orientation` and `math::Mat4::trs` all use. A VEC3 row and a
+/// weights row shorter than four are stored with zeros in the slots past
+/// `width`.
 pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
     let animations = match json.get("animations") {
         None => return Ok(Vec::new()),
@@ -1556,6 +1621,10 @@ pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
             Some(_) => return Err(GlbError::Malformed("animation.channels")),
         };
         let mut channels = Vec::with_capacity(channels_json.len());
+        // The node whose weights a channel in THIS clip already drives: one
+        // mesh has one weight set, so a second channel on the same node is a
+        // file whose two answers would overwrite each other silently.
+        let mut weights_target: Option<usize> = None;
         for (channel, channel_json) in channels_json.iter().enumerate() {
             let sampler_index = index_of(channel_json, "sampler", "channel.sampler")?
                 .ok_or(GlbError::Malformed("channel.sampler"))?;
@@ -1580,9 +1649,7 @@ pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
                 Some(Json::String(path)) if path == "translation" => ChannelPath::Translation,
                 Some(Json::String(path)) if path == "rotation" => ChannelPath::Rotation,
                 Some(Json::String(path)) if path == "scale" => ChannelPath::Scale,
-                Some(Json::String(path)) if path == "weights" => {
-                    return Err(GlbError::MorphClip(animation, channel));
-                }
+                Some(Json::String(path)) if path == "weights" => ChannelPath::Weights,
                 Some(Json::String(path)) => {
                     return Err(GlbError::ClipPath(animation, channel, path.clone()));
                 }
@@ -1596,9 +1663,7 @@ pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
                 None => Interpolation::Linear,
                 Some(Json::String(name)) if name == "LINEAR" => Interpolation::Linear,
                 Some(Json::String(name)) if name == "STEP" => Interpolation::Step,
-                Some(Json::String(name)) if name == "CUBICSPLINE" => {
-                    return Err(GlbError::CubicSpline(animation, sampler_index));
-                }
+                Some(Json::String(name)) if name == "CUBICSPLINE" => Interpolation::CubicSpline,
                 Some(Json::String(name)) => {
                     return Err(GlbError::ClipInterpolation(
                         animation,
@@ -1649,6 +1714,20 @@ pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
                     ));
                 }
             }
+            // The width of one output row, resolved before the bytes are read:
+            // a weights channel's width IS the mesh's morph-target count, and
+            // the node it names has to be the one drawing mesh 0.
+            let width = match path {
+                ChannelPath::Translation | ChannelPath::Scale => 3,
+                ChannelPath::Rotation => 4,
+                ChannelPath::Weights => {
+                    if weights_target.is_some_and(|first| first == node_index) {
+                        return Err(GlbError::DuplicateWeights(animation, node_index));
+                    }
+                    weights_target = Some(node_index);
+                    weights_width(json, node_index, animation, channel)?
+                }
+            };
             let (output_component, output_kind) = declared(json, output)?;
             let values: Vec<[f32; 4]> = match path {
                 ChannelPath::Rotation => {
@@ -1661,6 +1740,35 @@ pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
                         ));
                     }
                     read_f32x4(view(bin, json, output)?.0)
+                }
+                ChannelPath::Weights => {
+                    if (output_component, output_kind.as_str()) != (5126, "SCALAR") {
+                        return Err(GlbError::ClipOutput(
+                            animation,
+                            channel,
+                            path.name(),
+                            format!("{output_kind} {output_component}"),
+                        ));
+                    }
+                    // One flat SCALAR list, cut into blocks of `width`: glTF
+                    // writes the weights of one key together, and for
+                    // CUBICSPLINE writes three such blocks a key.
+                    let flat = read_f32(view(bin, json, output)?.0);
+                    if !flat.len().is_multiple_of(width) {
+                        return Err(GlbError::ClipWeightsCount(
+                            animation,
+                            channel,
+                            flat.len(),
+                            width,
+                        ));
+                    }
+                    flat.chunks_exact(width)
+                        .map(|block| {
+                            let mut row = [0.0f32; 4];
+                            row[..width].copy_from_slice(block);
+                            row
+                        })
+                        .collect()
                 }
                 _ => {
                     if (output_component, output_kind.as_str()) != (5126, "VEC3") {
@@ -1677,7 +1785,13 @@ pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
                         .collect()
                 }
             };
-            if values.len() != times.len() {
+            // One row a key (three for CUBICSPLINE's in-tangent, value and
+            // out-tangent).
+            let rows_a_key = match interpolation {
+                Interpolation::CubicSpline => 3,
+                Interpolation::Linear | Interpolation::Step => 1,
+            };
+            if values.len() != times.len() * rows_a_key {
                 return Err(GlbError::ClipValueCount(
                     animation,
                     channel,
@@ -1691,11 +1805,55 @@ pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
                 interpolation,
                 times,
                 values,
+                width,
             });
         }
         clips.push(Clip { name, channels });
     }
     Ok(clips)
+}
+
+/// How many numbers a `weights` channel's value row carries: the morph-target
+/// count of mesh 0, when the node the channel names is the node that draws it.
+///
+/// glTF addresses a `weights` channel to a node instantiating a mesh with
+/// morph targets; this renderer draws mesh 0 and weighs at most [`MAX_MORPH`]
+/// targets, so a channel on any other node, on a mesh with no targets, or on
+/// one past the budget is refused by name rather than sampled into a length the
+/// draw cannot take.
+///
+/// MUT:clip-weights-target-unchecked — reading the width from the first mesh
+/// whatever node the channel names reds
+/// `a_weights_channel_that_does_not_fit_the_mesh_is_refused_by_name`.
+fn weights_width(
+    json: &Json,
+    node_index: usize,
+    animation: usize,
+    channel: usize,
+) -> Result<usize, GlbError> {
+    let mesh = json
+        .get("nodes")
+        .and_then(|nodes| nodes.at(node_index))
+        .and_then(|node| node.get("mesh"))
+        .and_then(Json::as_usize);
+    if mesh != Some(0) {
+        return Err(GlbError::ClipWeightsNode(animation, channel, node_index));
+    }
+    let targets = json
+        .get("meshes")
+        .and_then(|meshes| meshes.at(0))
+        .and_then(|mesh| mesh.get("primitives"))
+        .and_then(|primitives| primitives.at(0))
+        .and_then(|primitive| primitive.get("targets"))
+        .and_then(|targets| match targets {
+            Json::Array(items) => Some(items.len()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if !(1..=MAX_MORPH).contains(&targets) {
+        return Err(GlbError::ClipWeightsTargets(animation, channel, targets));
+    }
+    Ok(targets)
 }
 
 /// The key count an accessor declares, so a truncated buffer is refused
@@ -4104,28 +4262,45 @@ mod tests {
     }
 
     // The repository's clip fixture (`tools/make_glb.py clip`): the skin
-    // fixture's two-joint rig plus one clip `slide` whose LINEAR translation
-    // channel drives arm-b from its file value (1,0,0) to (3,0,0) over two
-    // seconds. Every number is the writer's: a reader that lost the clip, the
-    // target node, or the interpolation draws `scenes/clip-skin.toml` at the
-    // bind pose forever.
+    // fixture's two-joint rig, two morph targets, and three clips —
+    // - `slide`: a LINEAR translation on arm-b from (1,0,0) to (3,0,0);
+    // - `grow`: a LINEAR `weights` channel on `body`, two blocks of two;
+    // - `arc`: a CUBICSPLINE translation on arm-a, three VEC3 rows a key.
+    // Every number is the writer's: a reader that lost a clip, the target
+    // node, or the interpolation draws the scene at the bind pose forever.
     //
     // MUT:gltf-clip-reads-first-node — resolving the target through node 0
     // instead of `target.node` reds the target assertion;
     // MUT:gltf-clip-drops-animations — answering no clips reds the length.
     #[test]
-    fn the_clip_fixture_reads_its_one_named_channel() {
+    fn the_clip_fixture_reads_its_named_channels() {
         let model = read_glb(include_bytes!("../scenes/clip.glb")).unwrap();
         assert_eq!(
             model.skin.as_ref().unwrap().joints,
             vec![1, 2],
             "the clip fixture carries skin.glb's rig"
         );
-        assert_eq!(model.animations.len(), 1, "one clip");
-        let clip = &model.animations[0];
-        assert_eq!(clip.name.as_deref(), Some("slide"));
-        assert_eq!(clip.channels.len(), 1, "one channel");
-        let channel = &clip.channels[0];
+        assert_eq!(
+            model.mesh.morph_targets.len(),
+            2,
+            "and two morph targets to weigh"
+        );
+        assert_eq!(
+            model.animations.len(),
+            3,
+            "three clips: slide, grow and arc"
+        );
+        assert_eq!(
+            model
+                .animations
+                .iter()
+                .map(|clip| clip.name.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("slide"), Some("grow"), Some("arc")]
+        );
+        let slide = &model.animations[0];
+        assert_eq!(slide.channels.len(), 1, "one channel");
+        let channel = &slide.channels[0];
         assert_eq!(
             channel.target, "arm-b",
             "node 2 by the name the file gives it"
@@ -4137,6 +4312,30 @@ mod tests {
             channel.values,
             vec![[1.0, 0.0, 0.0, 0.0], [3.0, 0.0, 0.0, 0.0]],
             "the two VEC3 keys, the fourth slot zero"
+        );
+
+        let grow = &model.animations[1];
+        let weights = &grow.channels[0];
+        assert_eq!(weights.path, ChannelPath::Weights);
+        assert_eq!(weights.target, "body", "the non-joint node draws the mesh");
+        assert_eq!(weights.width, 2, "the mesh's two targets");
+        assert_eq!(
+            weights.values,
+            vec![[0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.0, 0.0]],
+            "one block a key"
+        );
+
+        let arc = &model.animations[2];
+        let cubic = &arc.channels[0];
+        assert_eq!(cubic.target, "arm-a");
+        assert_eq!(cubic.interpolation, Interpolation::CubicSpline);
+        assert_eq!(cubic.values.len(), 6, "three rows a key");
+        assert_eq!(cubic.values[1], [0.0, 1.0, 0.0, 0.0], "key 0's value");
+        assert_eq!(cubic.values[4], [2.0, 1.0, 0.0, 0.0], "key 1's value");
+        assert_eq!(
+            model.mesh_node,
+            Some(3),
+            "node 3 draws mesh 0, the node a weights channel addresses"
         );
     }
 
@@ -4173,20 +4372,195 @@ mod tests {
         );
     }
 
-    // `target.path = "weights"` animates a mesh's morph targets (its output
-    // is a scalar list, not a TRS row). Morph clips are another slice; refused
-    // by name rather than read as a translation.
+    /// A file about the weights path: ONE node (`body`) drawing mesh 0, a mesh
+    /// whose primitive carries `targets` morph targets, and one clip `Grow`
+    /// whose `weights` channel reads the flat `weights` list (one block a
+    /// key). The binary holds the times, then the flat weights, the way glTF
+    /// stores them.
+    fn weights_document(times: &[f32], weights: &[f32], targets: usize) -> (String, Vec<u8>) {
+        let mut bin: Vec<u8> = times.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let time_len = bin.len();
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let value_at = bin.len();
+        bin.extend(weights.iter().flat_map(|v| v.to_le_bytes()));
+        let target_list = vec![r#"{"POSITION":0}"#; targets].join(",");
+        let json = format!(
+            concat!(
+                r#"{{"asset":{{"version":"2.0"}},"#,
+                r#""nodes":[{{"name":"body","mesh":0}}],"#,
+                r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{target_list}]}}]}}],"#,
+                r#""animations":[{{"name":"Grow","channels":[{{"sampler":0,"target":{{"node":0,"path":"weights"}}}}],"#,
+                r#""samplers":[{{"input":0,"output":1,"interpolation":"LINEAR"}}]}}],"#,
+                r#""accessors":[{{"bufferView":0,"componentType":5126,"count":{keys},"type":"SCALAR"}},"#,
+                r#"{{"bufferView":1,"componentType":5126,"count":{value_count},"type":"SCALAR"}}],"#,
+                r#""bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{time_len}}},"#,
+                r#"{{"buffer":0,"byteOffset":{value_at},"byteLength":{value_len}}}],"#,
+                r#""buffers":[{{"byteLength":{bin_len}}}]}}"#
+            ),
+            target_list = target_list,
+            keys = times.len(),
+            value_count = weights.len(),
+            time_len = time_len,
+            value_at = value_at,
+            value_len = weights.len() * 4,
+            bin_len = bin.len(),
+        );
+        (json, bin)
+    }
+
+    // `target.path = "weights"` animates a mesh's morph targets: the output
+    // is one flat SCALAR list, read as one block of `n` weights a key (n the
+    // mesh's target count), not a TRS row. The row keeps the block in its low
+    // slots and the declaration `width` is n.
     //
-    // MUT:clip-morph-path-accepted — mapping `weights` to Translation (or
-    // skipping the channel) reds the unwrap_err() assertion.
+    // MUT:clip-weights-row-order-swapped — writing each block's numbers back
+    // to front reds the values assertion ([0.5, 1] for [1, 0.5]).
     #[test]
-    fn a_weights_channel_is_refused_by_name() {
-        let (json, bin) = clip_fixture();
-        let json = json.replace(r#""path":"translation""#, r#""path":"weights""#);
+    fn a_weights_channel_reads_one_block_per_key() {
+        let (json, bin) = weights_document(&[0.0, 1.0], &[0.0, 0.0, 1.0, 0.5], 2);
+        let clips = read_clip(&json, &bin).unwrap();
+        let channel = &clips[0].channels[0];
+        assert_eq!(channel.path, ChannelPath::Weights);
+        assert_eq!(channel.path.name(), "weights");
+        assert_eq!(channel.width, 2, "the mesh's two targets are one block");
+        assert_eq!(channel.interpolation, Interpolation::Linear);
+        assert_eq!(
+            channel.values,
+            vec![[0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.0, 0.0]],
+            "one block a key, in the flat order glTF writes"
+        );
+    }
+
+    // A CUBICSPLINE weights channel is three blocks a key — in-tangent, value,
+    // out-tangent — so 2 keys of 2 targets is twelve numbers, six rows, and
+    // the value of key 0 is row 1.
+    //
+    // MUT:clip-cubic-weights-transposed — reading the flat list as a
+    // per-component layout reds the value rows.
+    #[test]
+    fn a_cubic_spline_weights_channel_reads_three_blocks_a_key() {
+        let (json, bin) = weights_document(
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 2.0, 4.0, 0.0, 0.0],
+            2,
+        );
+        let json = json.replace(
+            r#""interpolation":"LINEAR""#,
+            r#""interpolation":"CUBICSPLINE""#,
+        );
+        let clips = read_clip(&json, &bin).unwrap();
+        let channel = &clips[0].channels[0];
+        assert_eq!(channel.interpolation, Interpolation::CubicSpline);
+        assert_eq!(channel.values.len(), 6, "three rows a key");
+        assert_eq!(channel.width, 2);
+        assert_eq!(channel.values[0], [0.0, 0.0, 0.0, 0.0], "key 0 in");
+        assert_eq!(channel.values[1], [0.0, 0.0, 0.0, 0.0], "key 0 value");
+        assert_eq!(channel.values[2], [1.0, 0.0, 0.0, 0.0], "key 0 out");
+        assert_eq!(channel.values[3], [-1.0, 0.0, 0.0, 0.0], "key 1 in");
+        assert_eq!(channel.values[4], [2.0, 4.0, 0.0, 0.0], "key 1 value");
+    }
+
+    // The same three-row layout for a VEC3 path: glTF writes key 0's
+    // in-tangent, value and out-tangent before key 1's, and the reader keeps
+    // that order rather than the accessor's bytes being read as two keys.
+    //
+    // MUT:clip-cubic-rows-reordered — writing the rows value-first reds the
+    // in-tangent row.
+    #[test]
+    fn a_cubic_spline_channel_reads_three_values_a_key() {
+        let rows = [
+            [1.0f32, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [3.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let (json, bin) = clip_document("VEC3", &[0.0, 1.0], &flat, "translation");
+        let json = json.replace(
+            r#""interpolation":"LINEAR""#,
+            r#""interpolation":"CUBICSPLINE""#,
+        );
+        let clips = read_clip(&json, &bin).unwrap();
+        let channel = &clips[0].channels[0];
+        assert_eq!(channel.interpolation, Interpolation::CubicSpline);
+        assert_eq!(channel.values.len(), 6);
+        assert_eq!(channel.values[0], [1.0, 0.0, 0.0, 0.0], "key 0 in");
+        assert_eq!(channel.values[1], [0.0, 1.0, 0.0, 0.0], "key 0 value");
+        assert_eq!(channel.values[2], [2.0, 0.0, 0.0, 0.0], "key 0 out");
+        assert_eq!(channel.values[3], [-1.0, 0.0, 0.0, 0.0], "key 1 in");
+        assert_eq!(channel.values[4], [3.0, 1.0, 0.0, 0.0], "key 1 value");
+    }
+
+    // A weights channel reads the width from the mesh its target node draws;
+    // a flat list that is not a whole number of blocks, a node that draws no
+    // mesh 0, a mesh with no targets and two channels on one node are each
+    // refused by name — and the last one only inside one clip.
+    //
+    // MUT:clip-weights-width-from-columns — assuming 4 weights a row reds the
+    // ragged row; MUT:clip-weights-target-unchecked — reading the width from
+    // mesh 0 whatever the node names reds the off-mesh row.
+    #[test]
+    fn a_weights_channel_that_does_not_fit_the_mesh_is_refused_by_name() {
+        let (json, bin) = weights_document(&[0.0, 1.0], &[0.0, 0.0, 1.0], 2);
         let error = read_clip(&json, &bin).unwrap_err();
-        assert_eq!(error, GlbError::MorphClip(0, 0));
-        assert!(error.to_string().contains("weights"), "{error}");
-        assert!(error.to_string().contains("morph clip"), "{error}");
+        assert_eq!(error, GlbError::ClipWeightsCount(0, 0, 3, 2));
+        assert!(error.to_string().contains("2-weight blocks"), "{error}");
+
+        let no_mesh = json.replace(r#""name":"body","mesh":0"#, r#""name":"body""#);
+        assert_eq!(
+            read_clip(&no_mesh, &bin).unwrap_err(),
+            GlbError::ClipWeightsNode(0, 0, 0)
+        );
+
+        let other_mesh = json.replace(r#""mesh":0"#, r#""mesh":1"#);
+        assert_eq!(
+            read_clip(&other_mesh, &bin).unwrap_err(),
+            GlbError::ClipWeightsNode(0, 0, 0)
+        );
+
+        let (no_targets, bin) = weights_document(&[0.0], &[], 0);
+        let error = read_clip(&no_targets, &bin).unwrap_err();
+        assert_eq!(error, GlbError::ClipWeightsTargets(0, 0, 0));
+        assert!(error.to_string().contains("0 morph targets"), "{error}");
+
+        let (json, bin) = weights_document(&[0.0], &[1.0, 0.0], 2);
+        let doubled = json.replace(
+            r#""channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}]"#,
+            r#""channels":[{"sampler":0,"target":{"node":0,"path":"weights"}},{"sampler":0,"target":{"node":0,"path":"weights"}}]"#,
+        );
+        assert_ne!(doubled, json, "the channels list was rewritten");
+        assert_eq!(
+            read_clip(&doubled, &bin).unwrap_err(),
+            GlbError::DuplicateWeights(0, 0)
+        );
+    }
+
+    // CUBICSPLINE's row count is three a key, and one row a key for the other
+    // two interpolations: a cubic output that is not three times the keys, and
+    // a LINEAR output that carries three rows, are both refused with the row
+    // count and the key count.
+    //
+    // MUT:clip-cubic-row-count-unchecked — dropping the `rows_a_key` test
+    // reds the cubic row.
+    #[test]
+    fn a_cubic_spline_output_whose_row_count_is_not_three_times_the_keys_is_refused() {
+        let (json, bin) = clip_document(
+            "VEC3",
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            "translation",
+        );
+        let cubic = json.replace(
+            r#""interpolation":"LINEAR""#,
+            r#""interpolation":"CUBICSPLINE""#,
+        );
+        let error = read_clip(&cubic, &bin).unwrap_err();
+        assert_eq!(error, GlbError::ClipValueCount(0, 0, 2, 2));
+        assert!(error.to_string().contains("CUBICSPLINE three"), "{error}");
     }
 
     // A path this reader does not know (or none at all), a channel targeting
@@ -4224,27 +4598,18 @@ mod tests {
         assert!(error.to_string().contains("names sampler 3"), "{error}");
     }
 
-    // CUBICSPLINE is refused by name — its output holds three values a key
-    // (arriving tangent, value, departing tangent) and this reader reads
-    // LINEAR and STEP; a spelling neither is refused with its own string; a
-    // sampler that writes no interpolation is LINEAR (glTF's default) and STEP
-    // is read as Step.
+    // An interpolation this reader does not know is refused with its own
+    // string; a sampler that writes none is LINEAR (glTF's default) and STEP
+    // is read as Step. CUBICSPLINE is read — with the output rows a key glTF
+    // writes for it (`a_cubic_spline_channel_reads_three_values_a_key`).
     //
-    // MUT:clip-cubic-accepted — treating CUBICSPLINE as LINEAR reds the
-    // CubicSpline row; MUT:clip-interpolation-default-step — defaulting an
-    // omitted interpolation to Step reds the omitted row;
+    // MUT:clip-interpolation-unknown-accepted — reading an unknown name as
+    // LINEAR reds the CUBIC row; MUT:clip-interpolation-default-step —
+    // defaulting an omitted interpolation to Step reds the omitted row;
     // MUT:clip-step-read-as-linear — reading STEP as Linear reds the last row.
     #[test]
-    fn an_interpolation_other_than_linear_or_step_is_refused() {
+    fn an_interpolation_this_reader_does_not_know_is_refused() {
         let (json, bin) = clip_fixture();
-        let cubic = json.replace(
-            r#""interpolation":"LINEAR""#,
-            r#""interpolation":"CUBICSPLINE""#,
-        );
-        let error = read_clip(&cubic, &bin).unwrap_err();
-        assert_eq!(error, GlbError::CubicSpline(0, 0));
-        assert!(error.to_string().contains("CUBICSPLINE"), "{error}");
-
         let other = json.replace(r#""interpolation":"LINEAR""#, r#""interpolation":"CUBIC""#);
         assert_eq!(
             read_clip(&other, &bin).unwrap_err(),
@@ -4396,7 +4761,10 @@ mod tests {
         let (json, bin) = clip_document("VEC3", &[0.0, 1.0], &[0.0, 0.0, 0.0], "translation");
         let error = read_clip(&json, &bin).unwrap_err();
         assert_eq!(error, GlbError::ClipValueCount(0, 0, 1, 2));
-        assert!(error.to_string().contains("1 values for 2 keys"), "{error}");
+        assert!(
+            error.to_string().contains("1 output rows for 2 keys"),
+            "{error}"
+        );
     }
 
     // The three paths each answer their own name — translation and scale

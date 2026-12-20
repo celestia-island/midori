@@ -15,9 +15,10 @@
 //! # What poses a joint
 //!
 //! A joint is addressed by the glTF node's own **name** (`nodes[joints[k]].name`),
-//! or by `#<k>` — its slot in the skin's joint list — when the file names none.
-//! That is the key `tracks::Tracks::pose_at_joint` answers by and the key
-//! `gltf` gives a clip's channel, so `boot` hands `pose_of` the join of the two
+//! or by `#<node index>` — the node's own position in the file's node list —
+//! when the file names none. That is the key `tracks::Tracks::pose_at_joint`
+//! answers by and the key `gltf` gives a clip's channel (whose unnamed target
+//! is spelled the same way), so `boot` hands `pose_of` the join of the two
 //! (`clip::joint_pose`) and the palette moves at the clock the document's tracks
 //! and clip run at.
 //!
@@ -33,8 +34,10 @@
 //!
 //! # Cost
 //!
-//! One palette per draw: `joints.len()` matrix products, recomputed each frame
-//! and uploaded to `u_joints` (at most `gltf::MAX_JOINTS`).
+//! One palette per draw: one `posed_matrix` for every node of the file's tree
+//! (`node_globals`, so a clip-driven ancestor carries its descendants), then
+//! `joints.len()` world × inverse-bind products — recomputed each frame and
+//! uploaded to `u_joints` (at most `gltf::MAX_JOINTS`).
 
 #![forbid(unsafe_code)]
 
@@ -79,59 +82,64 @@ impl Skinning {
     }
 }
 
-/// The key a joint's pose is asked by: the glTF node's name, or `#<node
-/// index>` for a joint the file does not name. The node index is what a clip
-/// channel's unnamed target spells too (`gltf::read_animations`), so a clip
-/// reaches an unnamed joint without a translation layer — and because the
-/// index is the NODE's, a palette whose `joints` order differs from the node
-/// order still asks by each joint's own node (measured by the seat that found
-/// `#<slot>` here breaking exactly that file).
-pub(crate) fn joint_key(skin: &Skin, slot: usize) -> String {
-    let node = skin.joints[slot];
-    match skin.nodes[node].name.as_deref() {
+/// The key a glb node's pose is asked by: the node's name, or `#<node index>`
+/// for a node the file does not name. The node index is what a clip channel's
+/// unnamed target spells too (`gltf::read_animations`), so a clip reaches an
+/// unnamed joint without a translation layer — and because the index is the
+/// NODE's, a palette whose `joints` order differs from the node order still
+/// asks by each joint's own node (measured by the seat that found `#<slot>`
+/// here breaking exactly that file).
+pub fn node_key(nodes: &[Node], index: usize) -> String {
+    match nodes.get(index).and_then(|node| node.name.as_deref()) {
         Some(name) if !name.is_empty() => name.to_owned(),
-        _ => format!("#{node}"),
+        _ => format!("#{index}"),
     }
 }
 
-/// Every joint's matrix at a pose: `global(joints[k]) * inverseBindMatrices[k]`,
-/// in the file's joint order.
-pub fn joint_matrices(skin: &Skin, pose_of: &dyn Fn(&str) -> Pose) -> Vec<Mat4> {
-    // The slot a node plays, when it is a joint: only a joint is posed, and
-    // only the joint's own slot names it when the file gives the node no name.
-    let mut slot_of = vec![None; skin.nodes.len()];
-    for (slot, &node) in skin.joints.iter().enumerate() {
-        if node < slot_of.len() && slot_of[node].is_none() {
-            slot_of[node] = Some(slot);
-        }
-    }
-    let locals: Vec<Mat4> = skin
-        .nodes
+/// The key a joint's pose is asked by — its node's [`node_key`].
+pub(crate) fn joint_key(skin: &Skin, slot: usize) -> String {
+    node_key(&skin.nodes, skin.joints[slot])
+}
+
+/// Every node's world matrix at `pose_of`: `global(n) = global(parent) *
+/// local(n)`, where `local(n)` is the file's own transform with the parts the
+/// pose speaks for replaced.
+///
+/// The palette (`joint_matrices`) and a clip's model matrix (`clip::model_matrix`)
+/// both compose the SAME tree, and both ask `pose_of` for every node — a clip
+/// drives any node, so a non-joint parent of a joint moves it too.
+pub fn node_globals(nodes: &[Node], pose_of: &dyn Fn(&str) -> Pose) -> Vec<Mat4> {
+    let locals: Vec<Mat4> = nodes
         .iter()
         .enumerate()
-        .map(|(index, node)| {
-            let pose = match slot_of[index] {
-                Some(slot) => pose_of(&joint_key(skin, slot)),
-                None => Pose::STILL,
-            };
-            node.local.posed(&pose)
-        })
+        .map(|(index, node)| node.local.posed(&pose_of(&node_key(nodes, index))))
         .collect();
-    let parent = parents(&skin.nodes);
-    let mut globals: Vec<Option<Mat4>> = vec![None; skin.nodes.len()];
-    for index in 0..skin.nodes.len() {
+    let parent = parents(nodes);
+    let mut globals: Vec<Option<Mat4>> = vec![None; nodes.len()];
+    for index in 0..nodes.len() {
         global(index, &parent, &locals, &mut globals, 0);
     }
+    globals
+        .into_iter()
+        .map(|matrix| matrix.unwrap_or(Mat4::IDENTITY))
+        .collect()
+}
+
+/// Every joint's matrix at a pose: `global(joints[k]) * inverseBindMatrices[k]`,
+/// in the file's joint order. `pose_of` is asked for EVERY node's key
+/// (`node_key`), not only the joints', because a clip moves non-joint nodes of
+/// the tree too and a joint below one moves with it.
+pub fn joint_matrices(skin: &Skin, pose_of: &dyn Fn(&str) -> Pose) -> Vec<Mat4> {
+    let globals = node_globals(&skin.nodes, pose_of);
     skin.joints
         .iter()
         .zip(&skin.inverse_bind_matrices)
         .map(|(&node, inverse_bind)| {
-            let world = globals
+            globals
                 .get(node)
-                .and_then(|matrix| *matrix)
-                .or_else(|| locals.get(node).copied())
-                .unwrap_or(Mat4::IDENTITY);
-            world.mul(inverse_bind)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY)
+                .mul(inverse_bind)
         })
         .collect()
 }
@@ -432,10 +440,16 @@ mod tests {
         );
     }
 
-    // A joint's key is its glTF node name, in the file's order: the document's
-    // tracks answer pose_at by exactly this string.
+    // Every node of the file's tree is asked by its glTF node name, in the
+    // tree's order: a joint's answer is the document track's string, and a
+    // non-joint node's is the clip's — a clip drives any node, so the palette's
+    // walk has to visit a non-joint parent a joint hangs under too.
+    //
+    // MUT:palette-asks-joints-only — asking the pose only for the joint slots
+    // reds the asked list (a non-joint ancestor would keep its file transform
+    // while a clip moved it).
     #[test]
-    fn the_joint_key_is_the_gltf_node_s_name() {
+    fn the_node_key_is_the_gltf_node_s_name() {
         let skin = fixture();
         let asked = std::cell::RefCell::new(Vec::new());
         joint_matrices(&skin, &|key| {
@@ -444,9 +458,16 @@ mod tests {
         });
         assert_eq!(
             asked.into_inner(),
-            vec!["arm-a".to_owned(), "arm-b".to_owned()],
-            "one question a joint, by the name the file gives it"
+            vec![
+                "rig".to_owned(),
+                "arm-a".to_owned(),
+                "arm-b".to_owned(),
+                "body".to_owned()
+            ],
+            "one question a node, in the file's order"
         );
+        assert_eq!(joint_key(&skin, 0), "arm-a");
+        assert_eq!(joint_key(&skin, 1), "arm-b");
     }
 
     // A node written as a matrix has no TRS to override, so a pose leaves it

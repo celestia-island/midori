@@ -1,7 +1,10 @@
 # The skin fixture driven by the FILE's own clip: `clip.glb` is `skin.glb`'s
-# two-joint rig (arm-a at (0,1,0), its child arm-b at (1,0,0)) plus one
-# animation clip named `slide` — a LINEAR translation channel on arm-b whose
-# two keys are its file value (1,0,0) at 0 s and (3,0,0) at 2 s.
+# two-joint rig (arm-a at (0,1,0), its child arm-b at (1,0,0)) with two morph
+# targets and three animation clips; the one THIS document plays is `slide` —
+# a LINEAR translation channel on arm-b whose two keys are its file value
+# (1,0,0) at 0 s and (3,0,0) at 2 s. The file's `grow` clip (the whole morph
+# weight array) is what `clip-morph.toml` plays, and `arc` is the CUBICSPLINE
+# one the reader's tests pin.
 #
 # `animation = "slide"` is the key the native renderer's model plugin reads
 # for the same job (three.js's `mixer.clipAction(name)`): the clip's channels
