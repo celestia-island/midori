@@ -87,10 +87,24 @@ def scene_documents(command: list[str]) -> tuple[Path, ...]:
 class Lane:
     """One check: what it is called, the command that runs it, and its scene."""
 
-    def __init__(self, name: str, command: list[str], *, headless: bool = False) -> None:
+    def __init__(
+        self,
+        name: str,
+        command: list[str],
+        *,
+        headless: bool = False,
+        needs: tuple[str, ...] = (),
+    ) -> None:
         self.name = name
         self.command = command
         self.headless = headless
+        # Prerequisites outside the tree a lane cannot make itself: the built
+        # web dist and the browser it is loaded in. `skip_reason` names what is
+        # missing and the command that produces it, never a silent red.
+        self.needs = tuple(needs)
+        unknown = tuple(need for need in self.needs if need not in NEEDS)
+        if unknown:
+            raise ValueError(f"lane `{name}` names unknown prerequisites: {unknown}")
         # What this lane reads. `absent` below turns a document the tree no
         # longer has into a SKIPPED line instead of a red one.
         self.scenes = scene_documents(command)
@@ -137,22 +151,68 @@ class Lane:
         return ok, seconds, said
 
 
-def skip_reason(lane: "Lane") -> str | None:
+# Where the browser lanes load the packaged component from, and the command
+# that writes it. `packages/midori-web/Cargo.toml` sets `output-dir` to this
+# path, so the build stays under target/ like every other artifact; the
+# packager CLI is `cargo install tairitsu-packager` and the scene documents it
+# copies in are read from that crate's own `scenes/` directory.
+WEB_DIST = "target/web"
+TAIRITSU_BUILD = "tairitsu build --manifest-path packages/midori-web/Cargo.toml"
+
+
+def web_dist_reason(root: Path) -> str | None:
+    """Why the web lanes have no bundle to load, or None when target/web is built."""
+    if (root / WEB_DIST / "index.html").is_file():
+        return None
+    return (
+        f"{WEB_DIST}/index.html is not built; `{TAIRITSU_BUILD}` writes it "
+        "(the packager CLI comes from `cargo install tairitsu-packager`, and "
+        "its browser glue from the tairitsu tree)"
+    )
+
+
+def shirabe_reason(root: Path) -> str | None:
+    """Why the browser probe cannot start a browser, or None when shirabe is on PATH."""
+    del root  # the prerequisite is the machine's PATH, not this tree
+    if shutil.which("shirabe") is not None:
+        return None
+    return (
+        "shirabe is not on PATH; `npm install -g @celestia-island/shirabe` "
+        "installs the headless browser the probe drives"
+    )
+
+
+# Every prerequisite a Lane may name (`needs=`). A name outside this table is
+# refused when the lane is built, so a typo cannot quietly satisfy nothing.
+NEEDS = {
+    "web-dist": web_dist_reason,
+    "shirabe": shirabe_reason,
+}
+
+
+def skip_reason(lane: "Lane", root: Path | None = None) -> str | None:
     """Why a lane cannot run on this tree, or None when it can.
 
     A lane whose scene document is not here is SKIPPED: not a failure (the lane
     is fine, the corpus is archived) and not a silent drop (a lane that quietly
     disappears guards nothing). The reason names the missing path and the
     command that restores it, so it is actionable without reading this file.
+    A lane whose prerequisite is missing (the web dist, shirabe) is skipped the
+    same way, with the command that supplies it.
     """
     absent = lane.absent()
-    if absent is None:
-        return None
-    try:
-        shown = absent.relative_to(ROOT)
-    except ValueError:  # a lane naming a path outside the tree still gets named
-        shown = absent
-    return f"{shown} is not in the tree; {RESTORE} puts it back"
+    if absent is not None:
+        try:
+            shown = absent.relative_to(ROOT)
+        except ValueError:  # a lane naming a path outside the tree still gets named
+            shown = absent
+        return f"{shown} is not in the tree; {RESTORE} puts it back"
+    tree = root or ROOT
+    for need in lane.needs:
+        why = NEEDS[need](tree)
+        if why is not None:
+            return why
+    return None
 
 
 def pack_commands(root: Path) -> list[str]:
@@ -1173,6 +1233,56 @@ def lanes() -> list[Lane]:
             [python, "tools/board.py", "scenes/threejs/webgl_buffergeometry_instancing_interleaved/scene.toml", "--timeout", "1500"],
             headless=True,
         ),
+        # The browser lanes: the real component, in a real browser, through the
+        # packaged dist (`target/web`) and shirabe. The component fetches its
+        # scene under the fixed `cube.toml`, so each lane serves one of the
+        # documents the packager copied into the dist under that name and
+        # judges what the canvas published. The expectations are what the glb
+        # behind each scene carries — read off the file, not guessed:
+        #   cube.toml         -> cube.glb:    no texture, no skin, no clip
+        #   cube-texture.toml -> texture.glb: an 8x8 embedded PNG
+        #   cube-skin.toml    -> skin.glb:    two joints, no clip
+        #   clip-skin.toml    -> clip.glb:    two joints, clip `slide` whose
+        #                     translation channel slides arm-b +2 in x over 2 s
+        Lane(
+            "web cube",
+            [
+                python, "tools/web_probe.py", "--dist", WEB_DIST,
+                "--expect-texture", "none",
+                "--expect-joints", "0",
+                "--expect-clip", "-",
+            ],
+            needs=("web-dist", "shirabe"),
+        ),
+        Lane(
+            "web texture",
+            [
+                python, "tools/web_probe.py", "--dist", WEB_DIST,
+                "--scene", "cube-texture.toml",
+                "--expect-texture", "8x8",
+            ],
+            needs=("web-dist", "shirabe"),
+        ),
+        Lane(
+            "web skin",
+            [
+                python, "tools/web_probe.py", "--dist", WEB_DIST,
+                "--scene", "cube-skin.toml",
+                "--expect-joints", "2",
+            ],
+            needs=("web-dist", "shirabe"),
+        ),
+        Lane(
+            "web clip",
+            [
+                python, "tools/web_probe.py", "--dist", WEB_DIST,
+                "--scene", "clip-skin.toml",
+                "--expect-clip", "slide",
+                "--expect-joints", "2",
+                "--expect-pose", "moves",
+            ],
+            needs=("web-dist", "shirabe"),
+        ),
     ]
     return found
 
@@ -1346,6 +1456,22 @@ def choose(all_lanes: list["Lane"], only: str | None) -> list["Lane"]:
         for lane in all_lanes
         if lane.name == only or lane.name.startswith(only + " ")
     ]
+
+
+def list_lines(all_lanes: list["Lane"], reason_of=None) -> list[str]:
+    """The `--list` output: every lane once, with its skip reason when it has one.
+
+    Split from `main` so the selftest drives the real formatting: a lane that
+    cannot run on this machine has to read `<name>  SKIPPED: <reason>` in the
+    listing, never silently disappear from it.
+    """
+    if reason_of is None:
+        reason_of = skip_reason
+    lines = []
+    for lane in all_lanes:
+        reason = reason_of(lane)
+        lines.append(lane.name if reason is None else f"{lane.name}  SKIPPED: {reason}")
+    return lines
 
 
 def target_dir() -> str:
@@ -1585,9 +1711,8 @@ def main() -> int:
     if args.list:
         # A dry run, not only a table of contents: a lane whose scene is archived
         # says so here, so the skip can be read without a 25-minute run.
-        for lane in all_lanes:
-            reason = skip_reason(lane)
-            print(lane.name if reason is None else f"{lane.name}  SKIPPED: {reason}")
+        for line in list_lines(all_lanes):
+            print(line)
         return EXIT_OK
     chosen = choose(all_lanes, args.only)
     if not chosen:
@@ -1680,6 +1805,7 @@ def selftest() -> int:
     """The checks the last delta review found unguarded: the verdict, the
     selection, and the leftovers predicates."""
     import tempfile
+    from unittest import mock
 
     checks = 0
 
@@ -1717,7 +1843,7 @@ def selftest() -> int:
         "(the cool re-run decides)" in production,
         "the re-run's verdict is marked as the deciding one",
     )
-    expect(len(lanes()) == 162, f"the registry has 162 real lanes, not {len(lanes())}")
+    expect(len(lanes()) == 166, f"the registry has 166 real lanes, not {len(lanes())}")
     expect(any(lane.name == "profile gpu sync" for lane in lanes()), "GPU sync has a real lane")
 
     # Every lane-tool's complaints must reach a FAILURE RETURN, and the check
@@ -1939,6 +2065,92 @@ def selftest() -> int:
         "the curated example that stayed is not skipped",
     )
     expect(len(skipped_now) < len(lanes()), "and the rest of the registry still runs")
+
+    # The browser lanes: all four are registered, name the dist and shirabe as
+    # their prerequisites, and skip with the command that supplies what is
+    # missing. The missing-dist path is driven on a throwaway root so the
+    # assertion holds whether or not this machine has built target/web.
+    web_names = ("web cube", "web texture", "web skin", "web clip")
+    web_lanes = [lane for lane in lanes() if lane.name in web_names]
+    expect(
+        [lane.name for lane in web_lanes] == list(web_names),
+        f"the four browser lanes are registered: {[lane.name for lane in web_lanes]}",
+    )
+    expect(
+        all(lane.needs == ("web-dist", "shirabe") for lane in web_lanes),
+        "and each names the web dist and shirabe as its prerequisites",
+    )
+    with tempfile.TemporaryDirectory(prefix="verify-selftest-") as scratch:
+        bare = Path(scratch)
+        web_lane = Lane("web fixture", [sys.executable, "tools/web_probe.py"], needs=("web-dist",))
+        reason = skip_reason(web_lane, bare)
+        expect(
+            reason is not None and WEB_DIST in reason and TAIRITSU_BUILD in reason,
+            f"a missing dist skips with the command that builds it: {reason}",
+        )
+        listed = list_lines([web_lane], lambda lane: skip_reason(lane, bare))
+        expect(
+            listed == [f"web fixture  SKIPPED: {reason}"],
+            f"and --list renders that skip as a SKIPPED line: {listed}",
+        )
+        # A built dist satisfies the prerequisite: the skip goes away.
+        (bare / WEB_DIST).mkdir(parents=True)
+        (bare / WEB_DIST / "index.html").write_text("<!doctype html>", encoding="utf-8")
+        expect(web_dist_reason(bare) is None, "a built dist satisfies the web-dist prerequisite")
+        # The other precondition: no shirabe on PATH names how to install it.
+        saved_path = os.environ.get("PATH")
+        os.environ["PATH"] = ""
+        try:
+            missing = shirabe_reason(ROOT)
+        finally:
+            if saved_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = saved_path
+        expect(
+            missing is not None and "shirabe" in missing and "install" in missing,
+            f"no shirabe on PATH skips naming how to install it: {missing}",
+        )
+    try:
+        Lane("bad needs", ["true"], needs=("no-such-prereq",))
+        refused = False
+    except ValueError:
+        refused = True
+    expect(refused, "a lane naming an unknown prerequisite is refused")
+    dist_there = (ROOT / WEB_DIST / "index.html").is_file()
+    for lane in web_lanes:
+        reason = skip_reason(lane)
+        if not dist_there:
+            expect(
+                reason is not None and TAIRITSU_BUILD in reason,
+                f"`{lane.name}` skips naming the dist build command while the dist is missing: {reason}",
+            )
+        elif shutil.which("shirabe") is None:
+            expect(
+                reason is not None and "shirabe" in reason,
+                f"`{lane.name}` skips naming shirabe while it is not on PATH: {reason}",
+            )
+            # The positive branch is otherwise reachable only on a machine
+            # where the dist is built AND shirabe is installed: a checker that
+            # always answered "missing" stayed green here (the adversarial
+            # seat measured it). A one-line shim named shirabe puts the branch
+            # under test on any checkout.
+            shim_dir = Path(tempfile.mkdtemp(prefix="verify-shim-"))
+            shim = shim_dir / "shirabe"
+            shim.write_text("#!/bin/sh\nexit 0\n")
+            shim.chmod(0o755)
+            try:
+                environment = dict(os.environ)
+                environment["PATH"] = f"{shim_dir}{os.pathsep}{environment.get('PATH', '')}"
+                with mock.patch.dict(os.environ, environment):
+                    expect(
+                        shirabe_reason(ROOT) is None,
+                        "shirabe on the PATH satisfies the prerequisite",
+                    )
+            finally:
+                shutil.rmtree(shim_dir, ignore_errors=True)
+        else:
+            expect(reason is None, f"`{lane.name}` runs once the dist and shirabe are there")
     expect(
         'f"verify: {passed} passed, {len(failed)} failed, {len(skipped)} skipped "' in production,
         "the summary counts what passed, what failed and what was skipped",

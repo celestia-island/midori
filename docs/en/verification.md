@@ -3,7 +3,7 @@
 The repository verifies itself in two halves. The gate is the fast one:
 formatting, clippy, unit tests, the licence check, and the self-test of every
 tool under `tools/`. Nothing in it runs the binary. The verification run is the
-slow one: `tools/verify.py` holds 162 lanes that run the real binary, and prints
+slow one: `tools/verify.py` holds 166 lanes (four of them in a browser) that run the real binary, and prints
 what each said and how long it took.
 
 The split exists because the two halves can see different things.

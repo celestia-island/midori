@@ -3,7 +3,7 @@
 El repositorio se verifica a sí mismo en dos mitades. La puerta es la rápida:
 formato, clippy, pruebas unitarias, la comprobación de licencias y la autoprueba
 de cada herramienta bajo `tools/`. Nada en ella ejecuta el binario. La pasada de
-verificación es la lenta: `tools/verify.py` contiene 162 carriles que ejecutan
+verificación es la lenta: `tools/verify.py` contiene 166 carriles (cuatro de ellos en un navegador) que ejecutan
 el binario real, e imprime lo que dijo cada uno y cuánto tardó.
 
 La división existe porque las dos mitades pueden ver cosas distintas.
