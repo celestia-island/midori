@@ -64,9 +64,14 @@
 //! back. One context serves the boot and the page (`resource::shared`, made on
 //! first use — a hook may arrive before `lifecycle.start`), and the three
 //! page-side hooks drive it through `install_rewrite` / `install_provide` /
-//! `install_clear`. The module's docs hold the order, the page-side story and
-//! the export gap: the WIT forwarding waits on tairitsu's consumer seam, because
-//! the world's `export!` and its no-op `Guest` impl belong to tairitsu-web.
+//! `install_clear`. The shared context is also what the exported
+//! `resource-hooks` interface writes: tairitsu-web's
+//! `consumer-resource-hooks` feature forwards the world's three exports to the
+//! C symbols this crate defines in `boot` (the same seam shape as
+//! `tairitsu_component_bootstrap`), and the wasm link resolves their
+//! references against those definitions. The module's docs hold the order, the
+//! consumer contract and the library-lane ordering
+//! (`loadComponent → component.resourceHooks.* → call("start")`).
 
 #![deny(unsafe_code)]
 

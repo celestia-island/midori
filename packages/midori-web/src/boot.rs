@@ -20,10 +20,14 @@
 //! `resource-provide`, `resource-clear`). It is the ONE shared context
 //! `resource::shared` hands out, created on first use: a hook installed
 //! before `lifecycle.start` creates it, and `run` below takes that same one
-//! instead of making a second. The three WIT exports that forward into it are
-//! a later slice — tairitsu-web owns the world's `export!` and its no-op
-//! `resource_hooks::Guest` impl cannot be overridden from this crate (see
-//! `resource`'s docs for the order, the export gap and the linker evidence).
+//! instead of making a second. The three WIT exports reach it through
+//! tairitsu-web's `consumer-resource-hooks` feature (tairitsu #273): the
+//! world's `Guest` calls the three C symbols defined below
+//! (`tairitsu_component_resource_rewrite`, `..._provide`, `..._clear`), each
+//! of which hands its payload slices to `resource::wire_*` so the rule or copy
+//! lands on that same context. The consumer contract, the lazy creation and the
+//! library-lane ordering (`loadComponent → component.resourceHooks.* →
+//! call("start")`) are in `resource`'s docs.
 
 #![deny(unsafe_code)]
 
@@ -93,6 +97,90 @@ struct State {
 #[unsafe(no_mangle)]
 pub extern "C" fn tairitsu_component_bootstrap() {
     let _ = run();
+}
+
+// The consumer half of the exported `resource-hooks` interface, reached
+// through tairitsu-web's `consumer-resource-hooks` feature (tairitsu #273):
+// the world's `Guest` impl calls these three C symbols by their exact names,
+// with the canonical-ABI payload already lowered to `(ptr, len)` pairs. A
+// missing symbol fails the wasm link, like a missing
+// `tairitsu_component_bootstrap`. Each forwards to `resource::wire_*` on the
+// shared context — the same one `run` adopts, created by the hook call when it
+// runs first.
+
+/// View a canonical-ABI `(ptr, len)` pair as a byte slice.
+///
+/// # Safety
+///
+/// `ptr` must be valid for reads of `len` bytes for the duration of the call
+/// (tairitsu's consumer contract: every pointer is valid only for the call and
+/// must not be retained). `len == 0` is an empty payload whose pointer may be
+/// a dangling aligned one, so it is never dereferenced.
+#[allow(unsafe_code)]
+unsafe fn payload<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 {
+        return &[];
+    }
+    // SAFETY: the caller upholds the pair contract — `ptr` is valid for `len`
+    // bytes for the whole call, non-null and aligned as a canonical-ABI
+    // buffer. The view is dropped before this function's caller returns and is
+    // never stored.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+/// `tairitsu-browser:full/resource-hooks@0.2.0#resource-rewrite`, by the
+/// symbol name tairitsu-web's `consumer-resource-hooks` arm declares: install
+/// one URL mirror rule. The payloads are live only for this call;
+/// `resource::wire_rewrite` copies what it keeps and drops the whole call
+/// silently when either payload is not UTF-8.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tairitsu_component_resource_rewrite(
+    from_ptr: *const u8,
+    from_len: usize,
+    to_ptr: *const u8,
+    to_len: usize,
+) {
+    // SAFETY: the two `(ptr, len)` pairs are the `string` payloads of one
+    // call, valid for reads of their lengths until this function returns and
+    // not retained; `payload` does not dereference an empty pair.
+    let (from, to) = unsafe { (payload(from_ptr, from_len), payload(to_ptr, to_len)) };
+    crate::resource::wire_rewrite(|| Box::new(tairitsu_web::fetch_bytes), from, to);
+}
+
+/// `tairitsu-browser:full/resource-hooks@0.2.0#resource-provide`, by the
+/// symbol name tairitsu-web's `consumer-resource-hooks` arm declares: store a
+/// local copy. The bytes are arbitrary binary (`list<u8>`) and are copied by
+/// `resource::wire_provide`; a URL that is not UTF-8 drops the call silently.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tairitsu_component_resource_provide(
+    url_ptr: *const u8,
+    url_len: usize,
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+) {
+    // SAFETY: the `(ptr, len)` pairs are the `string` and `list<u8>` payloads
+    // of one call, valid for reads of their lengths until this function
+    // returns and not retained; `payload` does not dereference an empty pair.
+    let (url, bytes) = unsafe { (payload(url_ptr, url_len), payload(bytes_ptr, bytes_len)) };
+    crate::resource::wire_provide(|| Box::new(tairitsu_web::fetch_bytes), url, bytes);
+}
+
+/// `tairitsu-browser:full/resource-hooks@0.2.0#resource-clear`, by the symbol
+/// name tairitsu-web's `consumer-resource-hooks` arm declares: drop a URL from
+/// the cache and the provided copies. Answers `0` when nothing was removed and
+/// non-zero when something was — the C mapping of the WIT `bool`. A URL that
+/// is not UTF-8 drops the call and answers `0`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tairitsu_component_resource_clear(url_ptr: *const u8, url_len: usize) -> i32 {
+    // SAFETY: the `(ptr, len)` pair is the `string` payload of one call, valid
+    // for reads of its length until this function returns and not retained;
+    // `payload` does not dereference an empty pair.
+    let url = unsafe { payload(url_ptr, url_len) };
+    let removed = crate::resource::wire_clear(|| Box::new(tairitsu_web::fetch_bytes), url);
+    i32::from(removed)
 }
 
 fn run() -> Result<(), String> {

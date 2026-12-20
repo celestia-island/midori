@@ -6051,12 +6051,12 @@ dependencies = [
 [[package]]
 name = "tairitsu-browser-worlds"
 version = "0.6.7"
-source = "git+https://github.com/celestia-island/tairitsu?branch=master#f25c0b78f9f967c8dfe642157bb11729a3cb5021"
+source = "git+https://github.com/celestia-island/tairitsu?branch=master#7e768a3caedceb05f3e92b9155383eaf2ab078e4"
 
 [[package]]
 name = "tairitsu-hooks"
 version = "0.6.7"
-source = "git+https://github.com/celestia-island/tairitsu?branch=master#f25c0b78f9f967c8dfe642157bb11729a3cb5021"
+source = "git+https://github.com/celestia-island/tairitsu?branch=master#7e768a3caedceb05f3e92b9155383eaf2ab078e4"
 dependencies = [
  "anyhow",
  "tairitsu-vdom",
@@ -6067,7 +6067,7 @@ dependencies = [
 [[package]]
 name = "tairitsu-macros"
 version = "0.6.7"
-source = "git+https://github.com/celestia-island/tairitsu?branch=master#f25c0b78f9f967c8dfe642157bb11729a3cb5021"
+source = "git+https://github.com/celestia-island/tairitsu?branch=master#7e768a3caedceb05f3e92b9155383eaf2ab078e4"
 dependencies = [
  "grass",
  "proc-macro2",
@@ -6081,7 +6081,7 @@ dependencies = [
 [[package]]
 name = "tairitsu-style"
 version = "0.6.7"
-source = "git+https://github.com/celestia-island/tairitsu?branch=master#f25c0b78f9f967c8dfe642157bb11729a3cb5021"
+source = "git+https://github.com/celestia-island/tairitsu?branch=master#7e768a3caedceb05f3e92b9155383eaf2ab078e4"
 dependencies = [
  "pest",
  "pest_derive",
@@ -6095,7 +6095,7 @@ dependencies = [
 [[package]]
 name = "tairitsu-vdom"
 version = "0.6.7"
-source = "git+https://github.com/celestia-island/tairitsu?branch=master#f25c0b78f9f967c8dfe642157bb11729a3cb5021"
+source = "git+https://github.com/celestia-island/tairitsu?branch=master#7e768a3caedceb05f3e92b9155383eaf2ab078e4"
 dependencies = [
  "tracing",
  "wit-bindgen",
@@ -6104,7 +6104,7 @@ dependencies = [
 [[package]]
 name = "tairitsu-web"
 version = "0.6.7"
-source = "git+https://github.com/celestia-island/tairitsu?branch=master#f25c0b78f9f967c8dfe642157bb11729a3cb5021"
+source = "git+https://github.com/celestia-island/tairitsu?branch=master#7e768a3caedceb05f3e92b9155383eaf2ab078e4"
 dependencies = [
  "anyhow",
  "serde",

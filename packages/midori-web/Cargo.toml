@@ -40,8 +40,13 @@ zune-jpeg = "^0.5"
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The WIT bindings and the platform that drives them. Taken from git until the
 # 0.7 line with the WebGL 2 half is on crates.io (tairitsu #268).
+# `consumer-resource-hooks` turns the world's exported `resource-hooks`
+# interface from tairitsu's no-op into a forwarding seam: the three
+# `tairitsu_component_resource_*` symbols this crate defines beside
+# `tairitsu_component_bootstrap` receive the calls (tairitsu #273).
 tairitsu-web = { git = "https://github.com/celestia-island/tairitsu", branch = "master", default-features = false, features = [
   "browser",
+  "consumer-resource-hooks",
   "vdom",
   "wit-bindings",
 ] }
