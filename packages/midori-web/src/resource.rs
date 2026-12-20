@@ -73,7 +73,9 @@
 //!   nothing is cached;
 //! - `get_text`'s decode error names the URL asked for.
 //!
-//! Nothing is cached on any error, so a retry reaches the fetch again.
+//! A `fetch` or `transform` error caches nothing, so a retry reaches the
+//! fetch again. A byte copy that was fetched fine and only failed to decode
+//! IS cached (the `# Text` section above): the fetch succeeded.
 //!
 //! # Page-side hooks (declarative)
 //!
@@ -103,8 +105,11 @@
 //!
 //! (a) decrypt the bytes itself and hand them to `resource-provide` — the
 //!     context then never fetches that URL, and its copy is delivered as-is;
-//! (b) run the component through a host or embedder that installs a Rust
-//!     `transform` closure with [`ResourceContext::set_transform`].
+//! (b) a host or embedder that owns its own [`ResourceContext`] (the crate's
+//!     public API) installs a `transform` with
+//!     [`ResourceContext::set_transform`]. The component's own context lives
+//!     inside `boot` and nothing outside reads it yet, so a page cannot reach
+//!     route (b) until the resource-hooks interface above exists.
 //!
 //! No cryptographic format is invented here: `transform` is a hook, and what
 //! goes in it is the embedder's choice.
@@ -280,10 +285,14 @@ impl ResourceContext {
     /// ones.
     pub(crate) fn get_shared(&self, url: &str, on_done: OnDone) {
         let final_url = self.final_url(url);
-        // A hit is cloned out and the borrow released before the callback
-        // runs: a callback is allowed to ask the context for the next
-        // resource, and a borrow held across it would panic.
-        if let Some(bytes) = self.cache.borrow().get(&final_url).cloned() {
+        // A hit is cloned out and the borrow released IN ITS OWN STATEMENT
+        // before the callback runs: a callback is allowed to ask the context
+        // for the next resource, and a `Ref` held across it panics on the
+        // next insert. `if let Some(x) = self.cache.borrow()...` would keep
+        // the temporary alive through the whole block (edition 2024's `if let`
+        // does not shorten it), so the lookup stands alone.
+        let cached = self.cache.borrow().get(&final_url).cloned();
+        if let Some(bytes) = cached {
             on_done(Ok(bytes));
             return;
         }
@@ -753,6 +762,59 @@ mod tests {
     // MUT:text-decodes-with-replacement — `String::from_utf8_lossy` reds the
     // refusal assertion; MUT:text-error-without-the-url — dropping the
     // requested URL from the message reds the contains assertion.
+
+    // A cache hit answers SYNCHRONOUSLY, and its callback is allowed to ask
+    // for the next resource — the documented contract (`Fetch` answers now or
+    // later, and a callback may chain). That means the `Ref` into the cache
+    // must be gone before the callback runs: `if let Some(bytes) =
+    // self.cache.borrow().get(..).cloned()` keeps the temporary alive through
+    // the whole block (edition 2024 does not shorten it), so the nested insert
+    // panics on an already-borrowed RefCell. This test nests exactly that: a
+    // cache hit whose callback fetches (and therefore caches) another URL.
+    //
+    // MUT:cache-hit-holds-the-borrow — putting the lookup back into the `if
+    // let` reds this with `RefCell already borrowed`.
+    #[test]
+    fn a_cache_hit_callback_can_ask_for_the_next_resource() {
+        let (fetch, urls) = fake_fetch(vec![("first.toml", b"one"), ("second.toml", b"two")]);
+        let mut context = ResourceContext::new(fetch);
+        // Warm the cache, then hit it.
+        assert_eq!(get(&mut context, "first.toml").as_deref(), Ok(&b"one"[..]));
+        let nested: Answer = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&nested);
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(context));
+        // The outer request hits the cache (synchronously), and its callback
+        // asks for a URL the fetch answers immediately — which writes the
+        // cache while the outer borrow would still be alive under the bug.
+        let outer = std::rc::Rc::clone(&shared);
+        let inner = std::rc::Rc::clone(&shared);
+        outer.borrow().get_shared(
+            "first.toml",
+            Box::new(move |answer| {
+                assert_eq!(answer.as_deref(), Ok(&b"one"[..]));
+                let slot = std::rc::Rc::clone(&slot);
+                inner.borrow().get_shared(
+                    "second.toml",
+                    Box::new(move |answer| *slot.borrow_mut() = Some(answer)),
+                );
+            }),
+        );
+        let answer = nested
+            .borrow_mut()
+            .take()
+            .expect("the nested fetch settled");
+        assert_eq!(
+            answer.as_deref(),
+            Ok(&b"two"[..]),
+            "the nested request arrived"
+        );
+        assert_eq!(
+            urls.borrow().len(),
+            2,
+            "one fetch a URL, the hit did not refetch"
+        );
+    }
+
     #[test]
     fn get_text_decodes_utf8_and_refuses_bytes_that_are_not_text() {
         let (fetch, urls) = fake_fetch(vec![

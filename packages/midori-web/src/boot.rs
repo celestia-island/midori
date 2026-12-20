@@ -124,7 +124,15 @@ fn run() -> Result<(), String> {
             let text = match answer {
                 Ok(text) => text,
                 Err(error) => {
-                    publish("error", &format!("fetch {url}: {error}"));
+                    // `get_text` already names the URL when the bytes were
+                    // fetched but are not text; a fetch error carries only its
+                    // own reason, so the prefix belongs on that one.
+                    let problem = if error.starts_with(url) {
+                        error
+                    } else {
+                        format!("fetch {url}: {error}")
+                    };
+                    publish("error", &problem);
                     return;
                 }
             };
