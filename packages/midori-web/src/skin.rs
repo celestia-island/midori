@@ -15,9 +15,10 @@
 //! # What poses a joint
 //!
 //! A joint is addressed by the glTF node's own **name** (`nodes[joints[k]].name`),
-//! or by `#<k>` — its slot in the skin's joint list — when the file names none.
-//! That is the key `tracks::Tracks::pose_at_joint` answers by and the key
-//! `gltf` gives a clip's channel, so `boot` hands `pose_of` the join of the two
+//! or by `#<node index>` — the node's own position in the file's node list —
+//! when the file names none. That is the key `tracks::Tracks::pose_at_joint`
+//! answers by and the key `gltf` gives a clip's channel (whose unnamed target
+//! is spelled the same way), so `boot` hands `pose_of` the join of the two
 //! (`clip::joint_pose`) and the palette moves at the clock the document's tracks
 //! and clip run at.
 //!
@@ -33,8 +34,10 @@
 //!
 //! # Cost
 //!
-//! One palette per draw: `joints.len()` matrix products, recomputed each frame
-//! and uploaded to `u_joints` (at most `gltf::MAX_JOINTS`).
+//! One palette per draw: one `posed_matrix` for every node of the file's tree
+//! (`node_globals`, so a clip-driven ancestor carries its descendants), then
+//! `joints.len()` world × inverse-bind products — recomputed each frame and
+//! uploaded to `u_joints` (at most `gltf::MAX_JOINTS`).
 
 #![forbid(unsafe_code)]
 

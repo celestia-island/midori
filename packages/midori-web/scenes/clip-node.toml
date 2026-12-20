@@ -51,6 +51,9 @@ id = "chain"
 kind = "model.gltf"
 [nodes.transform]
 y = -3.0
+# The rotation is what makes document x glb order observable: with a pure
+# translation on either side the two orders are the same matrix.
+rotate = [0.0, 0.0, 1.5707963]
 [nodes.config]
 asset = "clip-node.glb"
 animation = "swing"

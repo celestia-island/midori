@@ -6,9 +6,10 @@
 # the clip's array replaces the document's `anim.morph` answer whole (this
 # document writes no track at all, so what moves is the file's alone).
 #
-# What to look for: the quad starts flat (`data-morph` is empty in the picture
-# sense — the weights are [0, 0] at 0 s) and at 1 s the clip's midpoint
-# weights are [0.5, 0.25]; past 2 s the clock clamps and the last key stands.
+# What to look for: the quad starts flat (the weights are [0, 0] at 0 s) and
+# at 1 s the clip's midpoint weights are [0.5, 0.25]; past 2 s the clock
+# clamps and the last key stands. (No `data-morph` attribute is published yet;
+# the weights reach `u_morph` through the draw.)
 # A reader that looked for the weights on a VEC3 row, or that left the
 # `weights` path for a document track, draws the bind pose forever.
 #

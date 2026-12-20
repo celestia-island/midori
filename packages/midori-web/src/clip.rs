@@ -572,15 +572,16 @@ pub fn joint_keys(skin: Option<&Skin>) -> BTreeSet<String> {
 
 /// The glb's own contribution to a draw's `u_model`: the world matrix of the
 /// node drawing mesh 0 in the file's node tree, with the clip's poses laid
-/// over the file's locals. `Mat4::IDENTITY` when the mesh is skinned (glTF
-/// ignores the transform of the node carrying a skinned mesh, and the palette
-/// already composes the tree), when no node draws the mesh, or when the clip
-/// speaks for no ancestor of it.
+/// over the file's locals — a file whose nodes carry static transforms
+/// contributes those even where no channel moves them. `Mat4::IDENTITY` when
+/// the mesh is skinned (glTF ignores the transform of the node carrying a
+/// skinned mesh, and the palette already composes the tree) or when no node
+/// draws the mesh.
 ///
 /// MUT:clip-model-ignores-node — returning `Mat4::IDENTITY` here reds
 /// `a_clip_driven_parent_chain_reaches_the_model_matrix`;
 /// MUT:clip-model-applied-to-skinned — dropping the `skinned` guard reds
-/// `a_skinned_mesh_keeps_the_palette_and_ignores_the_mesh_node_transform`.
+/// `a_skinned_mesh_ignores_its_node_transform_and_composes_the_tree`.
 pub fn model_matrix(
     nodes: &[Node],
     mesh_node: Option<usize>,
@@ -1350,6 +1351,82 @@ mod tests {
         assert_eq!(at(5.0)[0], 2.0, "and past it the last key holds");
     }
 
+    // A single-key CUBICSPLINE channel has no segment to ride: the sample is
+    // that key's VALUE row (the middle of its three), before and past the key.
+    //
+    // MUT:cubic-single-key-wrong-row — taking the in-tangent row (`key*3`)
+    // instead of the value row (`key*3+1`) reds both assertions.
+    #[test]
+    fn a_single_key_cubic_spline_reads_the_value_row() {
+        let playback = with_clip(
+            "hold",
+            vec![channel(
+                "arm",
+                ChannelPath::Translation,
+                Interpolation::CubicSpline,
+                &[1.0],
+                &[
+                    [0.0, 0.0, 0.0, 0.0],
+                    [4.0, 0.0, 0.0, 0.0],
+                    [8.0, 0.0, 0.0, 0.0],
+                ],
+            )],
+            1.0,
+        );
+        let at = |seconds: f64| playback.sample(seconds)["arm"].position.unwrap();
+        assert_eq!(
+            at(0.0)[0],
+            4.0,
+            "the single key's value, not its in-tangent"
+        );
+        assert_eq!(at(1.0)[0], 4.0);
+        assert_eq!(at(9.0)[0], 4.0, "clamped past the key");
+    }
+
+    // A CUBICSPLINE weights channel rides the same Hermite polynomial per
+    // target: two targets, two keys, three rows a key. The middle of the ride
+    // is the Hermite answer per component, and the whole array replaces the
+    // document's answer at once.
+    //
+    // MUT:cubic-weights-linearised — riding the weights as a LINEAR ramp reds
+    // the midpoint assertion.
+    #[test]
+    fn a_cubic_spline_weights_channel_rides_its_own_hermite() {
+        let playback = with_clip(
+            "swell",
+            vec![channel(
+                "arm",
+                ChannelPath::Weights,
+                Interpolation::CubicSpline,
+                &[0.0, 2.0],
+                &[
+                    // key 0: in, value, out (two targets a row)
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.5, 0.0, 0.0],
+                    // key 1: in, value, out
+                    [0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.5, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            )],
+            1.0,
+        );
+        // The out-tangent of key 0 is (1, 0.5) over a 2 s span while the
+        // in-tangent of key 1 is zero, so the Hermite at the quarter point is
+        // 0.140625·2·1 + 0.15625·1 = 0.4375 per target — past the linear 0.25:
+        // that gap is the pin (0.21875 for the second target).
+        let quarter = playback.weights(0.5).expect("a weights channel");
+        assert!(
+            (quarter[0] - 0.4375).abs() < 1e-6 && (quarter[1] - 0.21875).abs() < 1e-6,
+            "the quarter point rides the tangents: {quarter:?}"
+        );
+        let start = playback.weights(0.0).expect("the first key");
+        assert_eq!(start, vec![0.0, 0.0]);
+        let end = playback.weights(2.0).expect("the last key");
+        assert_eq!(end, vec![1.0, 0.5]);
+    }
+
     // A CUBICSPLINE rotation is the same component-wise Hermite polynomial,
     // then normalised (glTF 2.0: quaternions are renormalized after
     // interpolating their components; bevy's CubicRotationCurve does the
@@ -1538,7 +1615,17 @@ mod tests {
             &|_| globals_at(1.0),
         );
         assert_eq!(frame.draws.len(), 1);
-        assert_eq!(frame.draws[0].model[3], [5.0, 0.0, 0.0, 1.0]);
+        // The document carries a quarter turn about z, so the order of the
+        // two factors is observable: document x glb puts the glb translation
+        // (5,3,0) through the turn (to (-3,5,0)) before the document's own
+        // (0,-3,0), landing at (-3,2,0); the other order would land at (8,3,0).
+        let translation = frame.draws[0].model[3];
+        assert!(
+            (translation[0] + 3.0).abs() < 1e-4
+                && (translation[1] - 2.0).abs() < 1e-4
+                && translation[2].abs() < 1e-4,
+            "document rotation first, then the document's own: {translation:?}"
+        );
     }
 
     // A skinned mesh's node transform is ignored (glTF's skinned-mesh rule and
