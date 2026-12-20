@@ -486,11 +486,11 @@ pub struct MeshOnGpu {
     /// flat-colour switch, so a file's material wins when the file carries one,
     /// and a material-less file keeps the document's `color`.
     pub base_color_factor: Option<[f32; 4]>,
-    /// The file's `[metallic, roughness]` factors, or `None` when the material
-    /// names no `metallicRoughnessTexture` and writes neither factor — where a
-    /// draw keeps the document's `metallic`/`roughness` channels, the values a
-    /// material-less file (the cube) has always drawn with. `Some` carries
-    /// glTF's 1.0 default for whichever factor the file left out.
+    /// The file's `[metallic, roughness]` factors, or `None` only when the file
+    /// has no material at all — where a draw keeps the document's
+    /// `metallic`/`roughness` channels, the values the material-less cube has
+    /// always drawn with. `Some` carries glTF's 1.0 default for whichever
+    /// factor the file left out.
     pub metallic_roughness: Option<[f32; 2]>,
     /// The metallic-roughness texture on unit 1: the file's (linear) or the
     /// 1×1 white fallback, whose G/B are 1.0 — the product of the shader is
@@ -817,13 +817,13 @@ pub fn draw_frame(
         // multiplies two linear values.
         let factor = mesh.base_color_factor.unwrap_or(draw.base_color);
         gl.uniform_4f(program.base_color_factor, factor);
-        // The metallic and roughness factors: the glb material's own pair when
-        // it names a metallic-roughness texture or writes either factor, and
-        // the document's `metallic`/`roughness` channels otherwise — the same
-        // file-wins-else-document rule the base colour follows. A file that
-        // names nothing (the cube) therefore draws with exactly the values it
-        // drew with before this slice, and the shader's `factor × texel`
-        // against the 1×1 white fallback is the factor itself.
+        // The metallic and roughness factors: the glb material's own pair for
+        // every material it has (glTF's 1.0 defaults when it writes none), and
+        // the document's `metallic`/`roughness` channels only for a file with
+        // no material at all. A material-less file (the cube) therefore draws
+        // with exactly the values it drew with before this slice, and the
+        // shader's `factor × texel` against the 1×1 white fallback is the
+        // factor itself.
         let [metallic, roughness] = mesh
             .metallic_roughness
             .unwrap_or([draw.metallic, draw.roughness]);

@@ -28,12 +28,11 @@ pub struct Draw {
     /// document's `color` is the material-less fallback.
     pub base_color: [f32; 4],
     /// The document's `metallic` channel (default 0.0) and `roughness`
-    /// (default 0.8). `gl::draw_frame` uses them only for a mesh with no glTF
-    /// metallic-roughness pair (`MeshOnGpu::metallic_roughness == None`): when
-    /// the file names a `metallicRoughnessTexture` or writes either factor, the
-    /// file's pair is the draw's — the same file-wins-else-document rule
-    /// `base_color` follows, and why a material-less glb's picture does not
-    /// move.
+    /// (default 0.8). `gl::draw_frame` uses them only for a file with no
+    /// material at all (`MeshOnGpu::metallic_roughness == None`): every
+    /// material answers a pair — glTF's 1.0 defaults when it writes none — and
+    /// that pair is the draw's, which is why a material-less glb's picture does
+    /// not move.
     pub metallic: f32,
     pub roughness: f32,
     /// The morph weights, one per target the mesh carries, in the glb's
