@@ -28,6 +28,14 @@ toml = { workspace = true }
 # decoder chain. What it does not read, this reader refuses by name; see
 # `gltf::decode_png_rgba8`.
 minipng = "^1"
+# A glb's embedded JPEGs, decoded to RGBA8 inside the component. `zune-jpeg`
+# is the decoder the native renderer's glTF loader reaches through Bevy's
+# `image` dependency, so a JPEG the browser component draws goes through the
+# same family of code the native window does — parity first. It is pure Rust,
+# brings one dependency (`zune-core`), and is
+# MIT OR Apache-2.0 OR Zlib, all three on `deny.toml`'s allow-list. What it
+# does not read, this reader refuses by name; see `gltf::decode_jpeg_rgba8`.
+zune-jpeg = "^0.5"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The WIT bindings and the platform that drives them. Taken from git until the

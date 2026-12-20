@@ -15,6 +15,17 @@ pub struct Draw {
     pub node_id: String,
     pub asset: String,
     pub model: [[f32; 4]; 4],
+    /// The document's `color` for this draw, sRGB-decoded to linear, or the
+    /// fallback grey `[0.8, 0.8, 0.8, 1.0]` when the document writes none.
+    /// `gl::draw_frame` uses it only for a mesh with no glTF material base
+    /// colour (`MeshOnGpu::base_color_factor == None`): when the file's
+    /// primitive names a material with a `baseColorTexture` or a written
+    /// `baseColorFactor`, the file's factor is the draw's base colour. That is
+    /// native's `native = true` / `material = "native"` look (midori-model's
+    /// `ModelConfig::native` keeps the file's materials, and `ModelTint` is
+    /// applied only when no role and not native); this component has no flat
+    /// switch, so the file wins whenever it names a material colour and the
+    /// document's `color` is the material-less fallback.
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,

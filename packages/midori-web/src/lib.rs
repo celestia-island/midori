@@ -8,13 +8,16 @@
 //! canvas, which is what `tools/wasip2_closure.py` holds it to.
 //!
 //! What it draws in this cut: one `model.gltf` (a single primitive, PBR
-//! metallic-roughness with its material's one base-colour PNG decoded to RGBA8
-//! and sampled at `TEXCOORD_0`, up to four morph targets with their POSITION
+//! metallic-roughness with its material's one base-colour PNG or JPEG decoded
+//! to RGBA8 and sampled at `TEXCOORD_0` through an `SRGB8_ALPHA8` texture so
+//! the texels arrive linear, multiplied by the material's linear
+//! `baseColorFactor` when the file names a texture or factor — a material-less
+//! file keeps the document's `color` — up to four morph targets with their POSITION
 //! deltas applied and their NORMAL deltas read but not applied, and a skin of at
 //! most `gltf::MAX_JOINTS` joints whose four-slot vertex weights the vertex
 //! stage applies), `light.directional`, `light.ambient`, a perspective
 //! `camera`, and the position, rotation and scale an `anim.track` /
-//! `anim.vector` puts a node at. Shadows, environments, JPEG/WebP/KTX2 images,
+//! `anim.vector` puts a node at. Shadows, environments, WebP/KTX2 images,
 //! external `images[].uri` files and the interface kinds are the next slices;
 //! a textureless model binds a 1×1 white texture so the one program's sampler
 //! has no branch. `scene::frame` takes a `pose_of`, a `morph_of`, a

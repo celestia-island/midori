@@ -8,12 +8,17 @@
 //! flat colour rather than an environment map, which is the next slice.
 //!
 //! The sampler is **unconditional**: every mesh binds a texture to unit 0 (its
-//! glb's base-colour PNG, or `gl`'s 1×1 white fallback when the file names
-//! none), so there is no "has texture" uniform and no branch. The texel's RGB is
-//! used as a linear multiplier — the PNG's bytes are sRGB, and this stage does
-//! not undo that transfer, so a textured surface is drawn lighter than a
-//! specification sRGB pipeline would draw it. (The document's `#rrggbb` colours
-//! DO come in linear: the CPU side undoes the transfer before the uniform.)
+//! glb's base-colour PNG or JPEG, or `gl`'s 1×1 white fallback when the file
+//! names none), so there is no "has texture" uniform and no branch. The texture
+//! is uploaded with the `SRGB8_ALPHA8` internal format, so the sRGB bytes the
+//! file carries arrive in the fragment stage **linear**: WebGL 2 converts on
+//! sample, filtering and mip levels included (OpenGL ES 3.0 §3.8.16). The
+//! shader multiplies that linear texel by `u_base_color_factor`, which is linear
+//! too — glTF's `baseColorFactor` is a linear value, and the document's
+//! `#rrggbb` colours are converted on the CPU side before the uniform. The
+//! product is the albedo, and the fragment's alpha is the product's alpha
+//! (`baseColorFactor.a` × the texel's), which is glTF's component-wise
+//! multiply.
 //!
 //! Morph targets: the vertex is the base position plus each target's delta
 //! times its weight (`u_morph[i]`, one per slot, set by every draw). The
@@ -110,10 +115,12 @@ in vec3 v_normal;
 in vec3 v_world;
 in vec2 v_uv;
 
-// The factor the document's colour gives a draw, and the sampler every draw
-// binds to texture unit 0 (its glb's base-colour texture, or the 1×1 white
-// fallback). The texel's sRGB bytes are used as linear here — see the module
-// docs.
+// The factor the draw starts its base colour from — the glb material's
+// `baseColorFactor` (linear, glTF's default [1,1,1,1]) or the document's
+// `color` (already linear) — and the sampler every draw binds to texture unit
+// 0 (its glb's base-colour texture, or the 1×1 white fallback). The texel is
+// linear because the texture's internal format is SRGB8_ALPHA8 — see the
+// module docs.
 uniform vec4 u_base_color_factor;
 uniform sampler2D u_base_color;
 uniform float u_metallic;
@@ -152,7 +159,10 @@ vec3 fresnel(float v_dot_h, vec3 f0) {
 void main() {
     vec3 n = normalize(v_normal);
     vec3 v = normalize(u_eye - v_world);
-    vec3 albedo = u_base_color_factor.rgb * texture(u_base_color, v_uv).rgb;
+    // glTF: base colour = baseColorFactor × baseColorTexture, component-wise,
+    // alpha included, with both sides linear by the time they meet here.
+    vec4 base_color = u_base_color_factor * texture(u_base_color, v_uv);
+    vec3 albedo = base_color.rgb;
     vec3 f0 = mix(vec3(0.04), albedo, u_metallic);
     float alpha = u_roughness * u_roughness;
 
@@ -178,7 +188,7 @@ void main() {
     // lit face: Reinhard in linear, then the sRGB transfer the canvas expects.
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
-    o_color = vec4(color, u_base_color_factor.a);
+    o_color = vec4(color, base_color.a);
 }
 "#;
 
@@ -261,14 +271,18 @@ mod tests {
         );
     }
 
-    // The fragment stage multiplies the factor uniform by the sampled texel.
-    // A shader that renamed the vec4 uniform to `u_base_color_factor` and left
-    // a `u_base_color.rgb` term behind would not link at all, and a shader that
-    // sampled the texture and never multiplied it would draw the white fallback
-    // for every texture.
+    // The fragment stage multiplies the factor uniform by the sampled texel —
+    // the whole vec4, so the alpha multiplies too, which is glTF's
+    // component-wise baseColorFactor × baseColorTexture. A shader that renamed
+    // the vec4 uniform to `u_base_color_factor` and left a `u_base_color.rgb`
+    // term behind would not link at all, and a shader that sampled the texture
+    // and never multiplied it would draw the white fallback for every texture.
     //
-    // MUT:glsl-albedo-untextured — dropping `* texture(u_base_color, v_uv).rgb`
-    // from the albedo line reds the term assertion.
+    // MUT:glsl-albedo-untextured — dropping
+    // `* texture(u_base_color, v_uv)` from the base-colour line reds the term
+    // assertion.
+    // MUT:glsl-alpha-drops-texel — writing `u_base_color_factor.a` as the
+    // fragment's alpha instead of `base_color.a` reds the alpha assertion.
     #[test]
     fn the_fragment_shader_samples_the_base_color_texture() {
         assert!(
@@ -280,10 +294,13 @@ mod tests {
             "the sampler is declared"
         );
         assert!(
-            FRAGMENT.contains(
-                "vec3 albedo = u_base_color_factor.rgb * texture(u_base_color, v_uv).rgb;"
-            ),
-            "the albedo is the factor times the sampled texel"
+            FRAGMENT
+                .contains("vec4 base_color = u_base_color_factor * texture(u_base_color, v_uv);"),
+            "the base colour is the factor times the sampled texel, alpha included"
+        );
+        assert!(
+            FRAGMENT.contains("vec3 albedo = base_color.rgb;"),
+            "the albedo is the product's rgb"
         );
         // The old vec4's name is gone: no term may read the sampler as a vec4.
         assert!(
@@ -307,14 +324,15 @@ mod tests {
         }
         assert_eq!(
             FRAGMENT.matches("u_base_color_factor.rgb").count(),
-            1,
-            "the factor's rgb is used only where albedo is defined"
+            0,
+            "the factor is read as the whole vec4, not its rgb alone"
         );
-        // The alpha still comes from the factor, not from the texture's alpha:
-        // this stage writes an opaque fragment whose only alpha is the draw's.
+        // The alpha is the product's: the factor's alpha times the texel's,
+        // which is what glTF's component-wise multiply says. A stage that wrote
+        // only the factor's alpha would drop a texture's transparency.
         assert!(
-            FRAGMENT.contains("o_color = vec4(color, u_base_color_factor.a);"),
-            "the fragment's alpha is the factor's"
+            FRAGMENT.contains("o_color = vec4(color, base_color.a);"),
+            "the fragment's alpha is the factor's times the texel's"
         );
     }
 

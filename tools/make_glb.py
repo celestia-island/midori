@@ -59,6 +59,8 @@ FIXTURES = {
     "clip": "packages/midori-web/scenes/clip.glb",
     "clip-node": "packages/midori-web/scenes/clip-node.glb",
     "texture": "packages/midori-web/scenes/texture.glb",
+    "texture-jpeg": "packages/midori-web/scenes/texture-jpeg.glb",
+    "texture-factor": "packages/midori-web/scenes/texture-factor.glb",
 }
 
 
@@ -83,6 +85,10 @@ def bytes_of(fixture: str) -> bytes:
         return build_clip_node()
     if fixture == "texture":
         return build_texture()
+    if fixture == "texture-jpeg":
+        return build_texture_jpeg()
+    if fixture == "texture-factor":
+        return build_texture_factor()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 # The sphere, as a scene about a material wants it: fine enough that a
@@ -756,6 +762,31 @@ def checker_texel(x: int, y: int) -> tuple[int, int, int, int]:
     return TEXTURE_RED if even else TEXTURE_BLUE
 
 
+#: A baseline 4x4 JPEG, 4:4:4, quality 95: the left half red, the right half
+#: blue. Embedded as bytes rather than encoded here — the standard library has
+#: no JPEG writer and a system encoder's bytes differ between hosts, while a
+#: committed fixture has to be byte for byte. Generated once with Pillow 12.3.0
+#: (`Image.save(..., "JPEG", quality=95, subsampling=0, progressive=False,
+#: optimize=False)`) and frozen; the Rust reader's tests carry the same bytes as
+#: `gltf::tests::JPEG_4X4`.
+JPEG_4X4 = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504"
+    "040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb0043010202"
+    "02020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+    "0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080004000403011100021101031101ffc4001f0000010501010101010100"
+    "000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221"
+    "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a"
+    "434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899"
+    "9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1"
+    "f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100"
+    "020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015"
+    "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a63646566676869"
+    "6a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4"
+    "c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00fc"
+    "a2f8f3ff00255f55ff00b61ffa223aff0054be84bff28c5907fdcd7fea6e24fd03e97dff0029139dff00dcb7fea261cf"
+    "ffd9"
+)
+
 def _png_chunk(kind: bytes, data: bytes) -> bytes:
     """One PNG chunk: length, type, data, and the standard CRC."""
     crc = zlib.crc32(kind + data) & 0xFFFFFFFF
@@ -806,36 +837,32 @@ def png_rgba(width: int, height: int, texel) -> bytes:
     )
 
 
-def build_texture() -> bytes:
+def texture_glb(
+    image: bytes, mime: str, factor: list[float] | None, material_name: str
+) -> bytes:
     """The glTF binary with one base-colour texture: a quad, TEXCOORD_0, and an
-    8x8 PNG embedded in the BIN chunk.
+    image embedded in the BIN chunk.
 
     The quad is two triangles in the XY plane wound so +Z is its front (the side
-    a scene's camera looks from, as the skin fixture's is), and the image is a
-    checkerboard of 2x2-texel cells, red and blue. At the quad's centre (uv
-    0.5, 0.5, exactly a cell corner) a LINEAR sample averages two red and two
-    blue texels, so the centre pixel is purple: a colour no single texel is and
-    no base-colour factor in this slice can produce, which is what makes the
-    browser probe's reading evidence that the texture was sampled. Every mip
-    level of a checker with equal areas averages to the same purple, so the
-    reading does not depend on which level a driver picks.
+    a scene's camera looks from, as the skin fixture's is). `image` is the
+    encoded file, `mime` its mimeType, and `factor` the material's
+    `baseColorFactor` — `None` leaves it out, glTF's default of [1,1,1,1].
 
     The sampler asks for LINEAR_MIPMAP_LINEAR minification (so the upload has to
     generate a mip chain), CLAMP_TO_EDGE wrapping and LINEAR magnification. The
-    material's factors are written as a plain dielectric even though this
-    renderer reads them from the document, not from the file.
+    material's metallic and roughness factors are written as a plain dielectric
+    even though this renderer reads them from the document, not from the file.
     """
     positions = [(-1.0, -1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0)]
     normals = [(0.0, 0.0, 1.0)] * 4
     uvs = [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
     indices = (0, 2, 1, 1, 2, 3)
-    png = png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel)
     chunks = [
         ("positions", b"".join(struct.pack("<3f", *v) for v in positions)),
         ("normals", b"".join(struct.pack("<3f", *v) for v in normals)),
         ("uvs", b"".join(struct.pack("<2f", *uv) for uv in uvs)),
         ("indices", b"".join(struct.pack("<H", i) for i in indices)),
-        ("image", png),
+        ("image", image),
     ]
     binary = b""
     views: dict[str, dict[str, int]] = {}
@@ -860,10 +887,10 @@ def build_texture() -> bytes:
         "asset": {"version": "2.0", "generator": "midori tools/make_glb.py"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
-        "nodes": [{"name": "textured", "mesh": 0}],
+        "nodes": [{"name": material_name, "mesh": 0}],
         "meshes": [
             {
-                "name": "textured",
+                "name": material_name,
                 "primitives": [
                     {
                         "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
@@ -876,11 +903,16 @@ def build_texture() -> bytes:
         ],
         "materials": [
             {
-                "name": "textured",
+                "name": material_name,
                 "pbrMetallicRoughness": {
                     "baseColorTexture": {"index": 0},
                     "metallicFactor": 0.0,
                     "roughnessFactor": 0.8,
+                    **(
+                        {"baseColorFactor": factor}
+                        if factor is not None
+                        else {}
+                    ),
                 },
             }
         ],
@@ -888,7 +920,7 @@ def build_texture() -> bytes:
         "samplers": [
             {"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}
         ],
-        "images": [{"bufferView": list(views).index("image"), "mimeType": "image/png"}],
+        "images": [{"bufferView": list(views).index("image"), "mimeType": mime}],
         "accessors": [
             {
                 **accessor("positions", 5126, len(positions), "VEC3"),
@@ -921,6 +953,53 @@ def build_texture() -> bytes:
     out += struct.pack("<I", len(document)) + b"JSON" + document
     out += struct.pack("<I", len(binary)) + b"BIN" + bytes(1) + binary
     return bytes(out)
+
+
+def build_texture() -> bytes:
+    """The web component's 8x8 checker texture: a quad, TEXCOORD_0, and an 8x8
+    PNG embedded in the BIN chunk.
+
+    The image is a checkerboard of 2x2-texel cells, red and blue. At the quad's
+    centre (uv 0.5, 0.5, exactly a cell corner) a LINEAR sample averages two red
+    and two blue texels, so the centre pixel is purple: a colour no single texel
+    is and no base-colour factor can produce, which is what makes the browser
+    probe's reading evidence that the texture was sampled. Every mip level of a
+    checker with equal areas averages to the same purple, so the reading does
+    not depend on which level a driver picks.
+    """
+    return texture_glb(
+        png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel),
+        "image/png",
+        None,
+        "textured",
+    )
+
+
+def build_texture_jpeg() -> bytes:
+    """The same quad with a 4x4 baseline JPEG embedded: the left half red, the
+    right half blue.
+
+    It is the same bytes the Rust reader carries as a constant (see
+    `JPEG_4X4`); the fixture is what proves a JPEG inside a glb reaches the
+    decoder, and the constant is what proves the decoder on its own.
+    """
+    return texture_glb(JPEG_4X4, "image/jpeg", None, "textured-jpeg")
+
+
+def build_texture_factor() -> bytes:
+    """The checker texture with the material's `baseColorFactor` written:
+    [0.5, 0.25, 0.75, 0.5], a value no default produces.
+
+    The alpha (0.5) is written so a reader that drops the factor's fourth
+    component — or multiplies only RGB — is observable, and the texture is kept
+    so the factor multiplies a texel rather than the white fallback.
+    """
+    return texture_glb(
+        png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel),
+        "image/png",
+        [0.5, 0.25, 0.75, 0.5],
+        "textured-factor",
+    )
 
 
 def build_morph() -> bytes:
@@ -1325,6 +1404,66 @@ def selftest() -> int:
             hashlib.sha256(build_texture()).digest() == hashlib.sha256(texture).digest(),
             "the texture is byte for byte",
         )
+        # The JPEG fixture: the same quad with a 4x4 baseline JPEG embedded.
+        # The standard library cannot decode a JPEG, so the tool's check is the
+        # container and the frozen bytes; the Rust reader decodes it and asserts
+        # the pixels. The JPEG's own SOF0 carries the dimensions checked here.
+        expect(
+            committed("texture-jpeg") == ROOT / "packages/midori-web/scenes/texture-jpeg.glb",
+            "the JPEG fixture is the web component's scenes/texture-jpeg.glb",
+        )
+        jpeg_glb = bytes_of("texture-jpeg")
+        jpeg_doc_len = struct.unpack("<I", jpeg_glb[12:16])[0]
+        jpeg_doc = json.loads(jpeg_glb[20 : 20 + jpeg_doc_len])
+        jpeg_image = jpeg_doc["images"][0]
+        expect(jpeg_image["mimeType"] == "image/jpeg", "the image is a JPEG")
+        expect("uri" not in jpeg_image, "and it is embedded, not a uri")
+        expect(
+            "baseColorFactor" not in jpeg_doc["materials"][0]["pbrMetallicRoughness"],
+            "and no factor is written",
+        )
+        jpeg_view = jpeg_doc["bufferViews"][jpeg_image["bufferView"]]
+        jpeg_at = 20 + jpeg_doc_len + 8 + jpeg_view["byteOffset"]
+        jpeg_bytes = jpeg_glb[jpeg_at : jpeg_at + jpeg_view["byteLength"]]
+        expect(jpeg_bytes == JPEG_4X4, "the embedded image is the frozen JPEG constant")
+        expect(jpeg_bytes[:2] == b"\xff\xd8", "it starts with the JPEG SOI marker")
+        # The SOF0 segment: FF C0, length 17, precision 8, height 4, width 4.
+        sof = jpeg_bytes.find(b"\xff\xc0\x00\x11")
+        expect(sof >= 0, "it has an SOF0 segment")
+        expect(
+            sof >= 0 and struct.unpack(">HH", jpeg_bytes[sof + 5 : sof + 9]) == (4, 4),
+            "baseline, four texels a side",
+        )
+        expect(
+            hashlib.sha256(build_texture_jpeg()).digest() == hashlib.sha256(jpeg_glb).digest(),
+            "the JPEG fixture is byte for byte",
+        )
+        # The factor fixture: the same checker PNG with a written
+        # baseColorFactor, a value no default can produce.
+        expect(
+            committed("texture-factor")
+            == ROOT / "packages/midori-web/scenes/texture-factor.glb",
+            "the factor fixture is the web component's scenes/texture-factor.glb",
+        )
+        factor_glb = bytes_of("texture-factor")
+        factor_doc_len = struct.unpack("<I", factor_glb[12:16])[0]
+        factor_doc = json.loads(factor_glb[20 : 20 + factor_doc_len])
+        expect(
+            factor_doc["materials"][0]["pbrMetallicRoughness"].get("baseColorFactor")
+            == [0.5, 0.25, 0.75, 0.5],
+            "the material writes baseColorFactor",
+        )
+        expect(factor_doc["images"][0]["mimeType"] == "image/png", "beside the checker PNG")
+        expect(
+            hashlib.sha256(build_texture_factor()).digest() == hashlib.sha256(factor_glb).digest(),
+            "the factor fixture is byte for byte",
+        )
+        # The original texture fixture writes no baseColorFactor: it stays the
+        # texture-only default the reader answers [1,1,1,1] for.
+        expect(
+            "baseColorFactor" not in texture_doc["materials"][0]["pbrMetallicRoughness"],
+            "the texture fixture writes no factor",
+        )
         # The clip fixture: the same rig plus three clips and two morph
         # targets. Every number is hand-computable, so the reader, the sampler
         # and the palette have an exact answer to answer.
@@ -1485,6 +1624,14 @@ def selftest() -> int:
         "the committed clip-node.glb matches",
     )
     expect(main(["texture", "--check"]) == EXIT_OK, "the committed texture.glb matches")
+    expect(
+        main(["texture-jpeg", "--check"]) == EXIT_OK,
+        "the committed texture-jpeg.glb matches",
+    )
+    expect(
+        main(["texture-factor", "--check"]) == EXIT_OK,
+        "the committed texture-factor.glb matches",
+    )
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK
 
