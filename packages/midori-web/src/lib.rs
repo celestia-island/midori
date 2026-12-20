@@ -61,8 +61,12 @@
 //! `resource::ResourceContext`: the fetch is an injected hook (the library
 //! opens no socket itself), beside hooks that rewrite a URL (a mirror), answer
 //! from a local copy, transform fetched bytes (decrypt) and cache what came
-//! back. The module's docs hold the order and the page-side story (declarative
-//! hooks; the WIT exports they need are not tairitsu's to add here).
+//! back. One context serves the boot and the page (`resource::shared`, made on
+//! first use — a hook may arrive before `lifecycle.start`), and the three
+//! page-side hooks drive it through `install_rewrite` / `install_provide` /
+//! `install_clear`. The module's docs hold the order, the page-side story and
+//! the export gap: the WIT forwarding waits on tairitsu's consumer seam, because
+//! the world's `export!` and its no-op `Guest` impl belong to tairitsu-web.
 
 #![deny(unsafe_code)]
 
