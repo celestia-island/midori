@@ -2,7 +2,7 @@
 //! primitive, `POSITION` / `NORMAL` / `TEXCOORD_0` / u16-or-u32 indices, up to
 //! [`MAX_MORPH`] morph targets, one skin of at most [`MAX_JOINTS`] joints, and
 //! a material's five texture slots (base colour, metallic-roughness, normal,
-//! occlusion, emissive) as PNG or JPEG embedded in the file.
+//! occlusion, emissive) as PNG, JPEG or WebP embedded in the file.
 //!
 //! Why not a crate: `gltf` pulls `gltf-json` and a hundred types this never
 //! names, and the whole point of this crate is a closure that compiles on
@@ -64,14 +64,23 @@
 //!
 //! What the texture half reads, and what it leaves on the table: the
 //! primitive's material, the `pbrMetallicRoughness.baseColorTexture` index on
-//! it, the `textures[i].source` / `.sampler` that name an image and a sampler,
-//! the image itself — a `bufferView` with `mimeType: "image/png"` (decoded by
-//! [`minipng`]) or `"image/jpeg"` (decoded by [`zune_jpeg`]), or a `uri`
-//! naming a file beside the glb — and the material's `baseColorFactor`, the
-//! linear RGBA multiplier glTF says a draw starts from. minipng hands back RGBA8
-//! directly and zune-jpeg hands RGB8, which `decode_jpeg_rgba8` widens with an
-//! opaque alpha — both arrive with the file's rows top-down, as [`Texture`]
-//! says.
+//! it, the `textures[i]` image and `.sampler` that name a texture, the image
+//! itself — a `bufferView` with `mimeType: "image/png"` (decoded by
+//! [`minipng`]), `"image/jpeg"` (decoded by [`zune_jpeg`]) or `"image/webp"`
+//! (decoded by [`image_webp`]) — or a `uri` naming a file beside the glb, and
+//! the material's `baseColorFactor`, the linear RGBA multiplier glTF says a
+//! draw starts from. minipng hands back RGBA8 directly; zune-jpeg hands RGB8,
+//! and image-webp hands RGB8 or RGBA8 depending on the file's alpha; the two
+//! RGB8 cases are widened with an opaque alpha by `decode_jpeg_rgba8` and
+//! `decode_webp_rgba8`, so all three arrive with the file's rows top-down, as
+//! [`Texture`] says.
+//!
+//! `EXT_texture_webp` is read: when a texture carries the extension, the
+//! extension's `source` is the image the texture draws, whether or not a base
+//! `source` sits beside it ([`texture_image_index`] states the priority, and
+//! that the extension is honoured even when `extensionsUsed` does not list
+//! it). The extension only names the image; the image's own `mimeType` or
+//! fetched bytes still decide the decoder.
 //!
 //! An image written as a `uri` is not fetched here: this reader reads bytes it
 //! is handed, so it records the material slot and the relative path in
@@ -90,13 +99,21 @@
 //! both is read as the embedded image — the order three.js's loader checks — so
 //! no request is made for a uri that sits beside a bufferView.
 //!
-//! What it does not read is refused by name: a `mimeType` that is neither PNG
-//! nor JPEG (WebP and KTX2 are later slices), an external image whose fetched
-//! bytes are neither PNG nor JPEG ([`GlbError::ExternalImageFormat`] — the uri
-//! form usually carries no `mimeType` at all, so the bytes decide), an
-//! interlaced PNG (minipng decodes non-interlaced only; JPEG has no interlace
-//! flag to refuse), a side past [`MAX_TEXTURE`], and a
+//! What it does not read is refused by name: a `mimeType` that is neither PNG,
+//! JPEG nor WebP ([`GlbError::UnsupportedMime`]), an external image whose
+//! fetched bytes are none of the three ([`GlbError::ExternalImageFormat`] — the
+//! uri form usually carries no `mimeType` at all, so the bytes decide), an
+//! animated WebP (a texture is one still image, not a frame of an animation),
+//! an interlaced PNG (minipng decodes non-interlaced only; JPEG has no
+//! interlace flag to refuse), a side past [`MAX_TEXTURE`], and a
 //! `baseColorTexture.texCoord` other than 0 (this reader carries one UV set).
+//! A KTX2 image — `mimeType: "image/ktx2"`, fetched bytes that start with the
+//! KTX2 identifier, or a texture carrying `KHR_texture_basisu`
+//! ([`GlbError::Ktx2NeedsTranscode`] / [`GlbError::BasisUniversalUnsupported`])
+//! — is refused by name too, and the refusal says why: a `.ktx2` in glTF is
+//! Basis Universal, whose ETC1S/UASTC data needs the transcoder this component
+//! does not ship (its wasm size), so the file is asked to export PNG, JPEG or
+//! WebP.
 //!
 //! The same chain serves the material slots layered over the base colour:
 //!
@@ -189,6 +206,25 @@ const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 /// A JPEG file's SOI marker, the two bytes that decide the format of a
 /// fetched external image the glb declares no `mimeType` for.
 const JPEG_SOI: [u8; 2] = [0xff, 0xd8];
+
+/// A WebP file's RIFF wrapper: `RIFF` at byte 0 and the `WEBP` form type at
+/// byte 8, with the file size between them. A fetched external image the glb
+/// declares no `mimeType` for is sniffed by the pair: the lossless (VP8L) and
+/// lossy (VP8) bitstreams and an extended (`VP8X`, alpha or animation) file all
+/// sit behind the same wrapper.
+const WEBP_RIFF: [u8; 4] = *b"RIFF";
+const WEBP_FORM: [u8; 4] = *b"WEBP";
+
+/// The KTX2 identifier, the twelve bytes a `.ktx2` file starts with
+/// (`«KTX 20»\r\n\x1a\n`). A fetched image whose bytes start with this is
+/// refused as KTX2 by name: a glTF texture is a `.ktx2` for exactly one reason,
+/// `KHR_texture_basisu`, and Basis Universal needs a transcoder this component
+/// does not ship. The KTX1 identifier (`«KTX 11»\xbb\r\n\x1a\n`) is not
+/// matched — no glTF extension names it — so such a file is an unknown format
+/// (`ExternalImageFormat`), not a named KTX2 refusal.
+const KTX2_SIGNATURE: [u8; 12] = [
+    0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
+];
 
 /// A triangle mesh as the GPU takes it: positions and normals interleaved per
 /// vertex, the index buffer, and the morph targets.
@@ -309,10 +345,10 @@ impl Default for Sampler {
 
 /// One decoded base-colour image and the sampler that reads it: RGBA8, one byte
 /// a channel, `width * height * 4` bytes in row-major order, the first row being
-/// the one `texImage2D` stores at `v = 0`. A PNG and a JPEG both write their
-/// rows top-down, and glTF puts `v = 0` at the top of the image, so
-/// `texImage2D`'s first-row-is-`v = 0` convention already matches either file:
-/// this reader keeps the file's rows as written and does not flip them. (The
+/// the one `texImage2D` stores at `v = 0`. A PNG, a JPEG and a WebP all write
+/// their rows top-down, and glTF puts `v = 0` at the top of the image, so
+/// `texImage2D`'s first-row-is-`v = 0` convention already matches every one of
+/// them: this reader keeps the file's rows as written and does not flip them. (The
 /// WIT upload has no `UNPACK_FLIP_Y_WEBGL` switch, and none is needed.)
 #[allow(missing_docs)] // a field is its own name
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,11 +443,14 @@ pub struct ExternalImage {
     /// the glb's JSON, so the decode after the fetch keeps it.
     pub sampler: Sampler,
     /// The `mimeType` the file declares, when it declares one this reader
-    /// decodes. `None` — the usual case for a `uri` image — means the fetched
-    /// bytes decide: the PNG signature or the JPEG `SOI` marker, in
+    /// decodes: `image/png`, `image/jpeg` or `image/webp`. A declared
+    /// `image/ktx2` is refused at parse time ([`GlbError::Ktx2NeedsTranscode`]),
+    /// before any fetch. `None` — the usual case for a `uri` image — means the
+    /// fetched bytes decide: the PNG signature, the JPEG `SOI` marker or the
+    /// WebP RIFF wrapper, and the KTX2 identifier is refused by name, in
     /// [`install_external_images`]. A declared type is honoured, so a file that
     /// lies about its bytes fails in the named decoder instead of being sniffed
-    /// into the other one.
+    /// into another one.
     pub mime: Option<&'static str>,
 }
 
@@ -717,12 +756,20 @@ pub enum GlbError {
         "image {0}'s uri {1:?} names a scheme; this reader fetches a path relative to the glb's directory (a mirror is the page's resource-rewrite hook)"
     )]
     ExternalUriScheme(usize, String),
-    #[error("image {0} names {1:?}; the fetched bytes are neither a PNG nor a JPEG")]
+    #[error("image {0} names {1:?}; the fetched bytes are neither a PNG, a JPEG nor a WebP")]
     ExternalImageFormat(usize, String),
     #[error("the model names {0} external image(s); {1} were fetched")]
     ExternalImageCount(usize, usize),
-    #[error("image {0} is {1:?}; this reader decodes image/png and image/jpeg")]
+    #[error("image {0} is {1:?}; this reader decodes image/png, image/jpeg and image/webp")]
     UnsupportedMime(usize, String),
+    #[error(
+        "image {0} is KTX2; a glTF KTX2 texture is KHR_texture_basisu, and its Basis Universal data needs the ETC1S/UASTC transcoder this component does not ship (its wasm size), so export PNG, JPEG or WebP instead"
+    )]
+    Ktx2NeedsTranscode(usize),
+    #[error(
+        "texture {0} carries KHR_texture_basisu (image {1}); Basis Universal data needs the ETC1S/UASTC transcoder this component does not ship (its wasm size), so export PNG, JPEG or WebP instead"
+    )]
+    BasisUniversalUnsupported(usize, usize),
     #[error("image {0} has no bufferView")]
     ImageWithoutData(usize),
     #[error("image {0} is {1}x{2}; this reader decodes at most {3}x{3}")]
@@ -735,6 +782,8 @@ pub enum GlbError {
     Png(usize, String),
     #[error("image {0}'s JPEG does not decode: {1}")]
     Jpeg(usize, String),
+    #[error("image {0}'s WebP does not decode: {1}")]
+    Webp(usize, String),
     #[error("image {0}'s JPEG decodes to {1} bytes; {2}x{3} RGB is {4}")]
     JpegLength(usize, usize, u32, u32, usize),
     #[error("image {0} decodes to {1} bytes; {2}x{3} RGBA8 is {4}")]
@@ -1206,10 +1255,14 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
 ///
 /// A declared `mimeType` decides the decoder (`ExternalImage::mime`); a file
 /// that declares none — the usual shape for a `uri` image — is decided by its
-/// bytes: the PNG signature or the JPEG SOI marker. Bytes that are neither are
-/// refused by name ([`GlbError::ExternalImageFormat`]); a declared type that
+/// bytes: the PNG signature, the JPEG SOI marker or the WebP RIFF wrapper.
+/// Bytes that are none of the three are refused by name
+/// ([`GlbError::ExternalImageFormat`]), and bytes that start with the KTX2
+/// identifier are refused as KTX2 ([`GlbError::Ktx2NeedsTranscode`]) rather
+/// than as an unknown format: the file is a Basis Universal texture and the
+/// reason it cannot be drawn is the missing transcoder. A declared type that
 /// does not match its bytes fails in that type's decoder instead of being
-/// sniffed into the other one.
+/// sniffed into another one.
 pub fn install_external_images(model: &mut Model, fetched: &[Vec<u8>]) -> Result<(), GlbError> {
     if fetched.len() != model.external_images.len() {
         return Err(GlbError::ExternalImageCount(
@@ -1254,6 +1307,12 @@ fn decode_external(entry: &ExternalImage, bytes: &[u8]) -> Result<Texture, GlbEr
         Some(mime) => mime,
         None if bytes.starts_with(&PNG_SIGNATURE) => "image/png",
         None if bytes.starts_with(&JPEG_SOI) => "image/jpeg",
+        None if is_webp(bytes) => "image/webp",
+        // Before the unknown-format refusal: the bytes say what the file is,
+        // and what it is needs a transcoder, not a different decoder.
+        None if bytes.starts_with(&KTX2_SIGNATURE) => {
+            return Err(GlbError::Ktx2NeedsTranscode(entry.image));
+        }
         None => {
             return Err(GlbError::ExternalImageFormat(
                 entry.image,
@@ -1264,6 +1323,7 @@ fn decode_external(entry: &ExternalImage, bytes: &[u8]) -> Result<Texture, GlbEr
     let (width, height, pixels) = match mime {
         "image/png" => decode_png_rgba8(entry.image, bytes)?,
         "image/jpeg" => decode_jpeg_rgba8(entry.image, bytes)?,
+        "image/webp" => decode_webp_rgba8(entry.image, bytes)?,
         _ => return Err(GlbError::UnsupportedMime(entry.image, mime.to_owned())),
     };
     Ok(Texture {
@@ -1272,6 +1332,13 @@ fn decode_external(entry: &ExternalImage, bytes: &[u8]) -> Result<Texture, GlbEr
         pixels,
         sampler: entry.sampler,
     })
+}
+
+/// Whether `bytes` start with the WebP RIFF wrapper — `RIFF` at byte 0 and the
+/// `WEBP` form type at byte 8: what a fetched external image the glb declares
+/// no `mimeType` for is sniffed by.
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes[..4] == WEBP_RIFF && bytes[8..12] == WEBP_FORM
 }
 
 /// Mesh 0, primitive 0: positions, normals, indices, morph targets and the
@@ -1535,7 +1602,9 @@ impl MaterialRead {
 /// (`Malformed`), a material or texture or image index that names nothing, a
 /// texture with no `source`, a `uri` image whose path leaves the glb's
 /// directory or names a scheme (`ExternalUri*`), a `mimeType` that is neither
-/// PNG nor JPEG, a missing `bufferView` on an image that names no `uri`, a
+/// PNG, JPEG nor WebP (an `image/ktx2` is [`GlbError::Ktx2NeedsTranscode`], and
+/// a `KHR_texture_basisu` texture is [`GlbError::BasisUniversalUnsupported`]), a
+/// missing `bufferView` on an image that names no `uri`, a
 /// factor that is not the numbers glTF's schema calls for (`Malformed`), and
 /// (in the decoders) an interlaced PNG or a side past [`MAX_TEXTURE`]. An
 /// image written as a relative `uri` is not refused: it is recorded in
@@ -1726,10 +1795,69 @@ fn check_external_uri(image: usize, uri: &str) -> Result<String, GlbError> {
     Ok(normalised)
 }
 
+/// Which image a `textures[i]` entry draws: the extension that replaces the
+/// image, or `source`.
+///
+/// glTF lets a texture carry extensions that name a different image than
+/// `source` does, and this reader reads two:
+///
+/// - `EXT_texture_webp` — an image whose bytes are a WebP. This reader decodes
+///   WebP, so the extension's `source` is the texture, whether or not a base
+///   `source` is written beside it. The extension is read even when
+///   `extensionsUsed` does not list it: glTF asks a writer to declare what it
+///   used, and a file that forgot the declaration still means the same image.
+/// - `KHR_texture_basisu` — an image whose bytes are Basis Universal (a
+///   `.ktx2` container). This component has no ETC1S/UASTC transcoder and does
+///   not ship one, so the texture is refused by name
+///   ([`GlbError::BasisUniversalUnsupported`]) even when a base `source` is
+///   written beside it: the base `source` is the picture for a loader that has
+///   never heard of the extension, and silently drawing that lower-resolution
+///   fallback would draw a different picture than the file's own texture with
+///   nothing to say why.
+/// - when a texture carries both, `EXT_texture_webp` wins: it is the one this
+///   reader can decode, and the order the JSON object writes its keys in is no
+///   priority.
+/// - no extension and no `source` — [`GlbError::ImageSource`], as before.
+///
+/// The extension only names the image; the image's own `mimeType` (or a
+/// fetched file's bytes) still decides the decoder, so an extension naming a
+/// PNG decodes as PNG. A value that is the wrong shape is `Malformed` rather
+/// than ignored: `texture.extensions` must be an object when it is there, and
+/// so must the two extension objects.
+fn texture_image_index(texture: &Json, texture_index: usize) -> Result<usize, GlbError> {
+    let extensions = match texture.get("extensions") {
+        None => {
+            return index_of(texture, "source", "texture.source")?
+                .ok_or(GlbError::ImageSource(texture_index));
+        }
+        Some(extensions @ Json::Object(_)) => extensions,
+        Some(_) => return Err(GlbError::Malformed("texture.extensions")),
+    };
+    match extensions.get("EXT_texture_webp") {
+        Some(webp @ Json::Object(_)) => {
+            return index_of(webp, "source", "EXT_texture_webp.source")?
+                .ok_or(GlbError::ImageSource(texture_index));
+        }
+        Some(_) => return Err(GlbError::Malformed("EXT_texture_webp")),
+        None => {}
+    }
+    match extensions.get("KHR_texture_basisu") {
+        Some(basisu @ Json::Object(_)) => {
+            let image = index_of(basisu, "source", "KHR_texture_basisu.source")?
+                .ok_or(GlbError::ImageSource(texture_index))?;
+            return Err(GlbError::BasisUniversalUnsupported(texture_index, image));
+        }
+        Some(_) => return Err(GlbError::Malformed("KHR_texture_basisu")),
+        None => {}
+    }
+    index_of(texture, "source", "texture.source")?.ok_or(GlbError::ImageSource(texture_index))
+}
+
 /// One texture reference of the material: its `index`, its `texCoord` (only 0
-/// is read), the `textures[i].source` image — decoded to RGBA8 when embedded,
-/// or recorded as a relative `uri` when the image is a file beside the glb —
-/// and the sampler that reads it. `slot` names the field in the refusals —
+/// is read), the image the texture names — its `EXT_texture_webp` source when
+/// the extension is present, otherwise `source` (see [`texture_image_index`]) —
+/// decoded to RGBA8 when embedded, or recorded as a relative `uri` when the
+/// image is a file beside the glb — and the sampler that reads it. `slot` names the field in the refusals —
 /// every slot goes through this one chain, so a file that breaks it is refused
 /// with the field that named it.
 ///
@@ -1764,8 +1892,7 @@ fn read_texture_slot(
         .get("textures")
         .and_then(|textures| textures.at(texture_index))
         .ok_or(GlbError::TextureMissing(material, texture_index))?;
-    let image_index = index_of(texture, "source", "texture.source")?
-        .ok_or(GlbError::ImageSource(texture_index))?;
+    let image_index = texture_image_index(texture, texture_index)?;
     let image = json
         .get("images")
         .and_then(|images| images.at(image_index))
@@ -1786,6 +1913,10 @@ fn read_texture_slot(
             None => None,
             Some(Json::String(mime)) if mime == "image/png" => Some("image/png"),
             Some(Json::String(mime)) if mime == "image/jpeg" => Some("image/jpeg"),
+            Some(Json::String(mime)) if mime == "image/webp" => Some("image/webp"),
+            Some(Json::String(mime)) if mime == "image/ktx2" => {
+                return Err(GlbError::Ktx2NeedsTranscode(image_index));
+            }
             Some(Json::String(mime)) => {
                 return Err(GlbError::UnsupportedMime(image_index, mime.clone()));
             }
@@ -1802,7 +1933,10 @@ fn read_texture_slot(
         Some(Json::String(mime)) => mime.as_str(),
         _ => "",
     };
-    if mime != "image/png" && mime != "image/jpeg" {
+    if mime == "image/ktx2" {
+        return Err(GlbError::Ktx2NeedsTranscode(image_index));
+    }
+    if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" {
         return Err(GlbError::UnsupportedMime(image_index, mime.to_owned()));
     }
     let view_index = view_index.ok_or(GlbError::ImageWithoutData(image_index))?;
@@ -1810,6 +1944,7 @@ fn read_texture_slot(
     let (width, height, pixels) = match mime {
         "image/png" => decode_png_rgba8(image_index, image_data)?,
         "image/jpeg" => decode_jpeg_rgba8(image_index, image_data)?,
+        "image/webp" => decode_webp_rgba8(image_index, image_data)?,
         // Unreachable after the mime check above; the match still has to say
         // what an unknown type does rather than fall through to a default.
         _ => return Err(GlbError::UnsupportedMime(image_index, mime.to_owned())),
@@ -2140,6 +2275,60 @@ fn decode_jpeg_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), 
         pixels.extend_from_slice(texel);
         pixels.push(255);
     }
+    let pixels = rgba8_len_checked(image, width, height, pixels)?;
+    Ok((width, height, pixels))
+}
+
+/// Decode one embedded WebP to RGBA8.
+///
+/// The headers are read first (`image_webp::WebPDecoder::new`) — a non-WebP, a
+/// truncated file or an unknown chunk is refused under [`GlbError::Webp`] — and
+/// then, before any pixel buffer is allocated, an animation and a side past
+/// [`MAX_TEXTURE`] are refused by name. A texture is one still image: an
+/// animated file (`VP8X` + `ANIM`) has no frame a glTF image means, so it is
+/// refused rather than silently drawn as its first frame.
+///
+/// A still image is decoded to RGBA8. `image-webp` hands RGBA8 when the file has
+/// an alpha channel (lossless VP8L with alpha, or lossy VP8 behind an `ALPH`
+/// chunk) and RGB8 when it has none; the RGB8 case is widened with an opaque
+/// alpha, the way [`decode_jpeg_rgba8`] widens zune-jpeg's. Both the lossless
+/// (VP8L) and the lossy (VP8) bitstreams decode; the reader does not choose
+/// between them. Rows arrive top-down, as [`Texture`] documents.
+fn decode_webp_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), GlbError> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+        .map_err(|error| GlbError::Webp(image, error.to_string()))?;
+    let (width, height) = decoder.dimensions();
+    if width > MAX_TEXTURE || height > MAX_TEXTURE {
+        return Err(GlbError::TooLargeImage(image, width, height, MAX_TEXTURE));
+    }
+    if decoder.is_animated() {
+        return Err(GlbError::Webp(
+            image,
+            format!(
+                "the file is an animation ({} frames); a texture is one still image",
+                decoder.num_frames()
+            ),
+        ));
+    }
+    // The size the decoder will write, from its own header: the buffer has to
+    // match it exactly (`read_image` refuses anything else).
+    let size = decoder.output_buffer_size().ok_or_else(|| {
+        GlbError::Webp(image, "the image's byte size overflows this target".into())
+    })?;
+    let mut buffer = vec![0u8; size];
+    decoder
+        .read_image(&mut buffer)
+        .map_err(|error| GlbError::Webp(image, error.to_string()))?;
+    let pixels = if decoder.has_alpha() {
+        buffer
+    } else {
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        for texel in buffer.as_chunks::<3>().0 {
+            pixels.extend_from_slice(texel);
+            pixels.push(255);
+        }
+        pixels
+    };
     let pixels = rgba8_len_checked(image, width, height, pixels)?;
     Ok((width, height, pixels))
 }
@@ -3988,6 +4177,58 @@ mod tests {
         0xfa, 0xf7, 0x1f, 0xdc, 0x4f, 0x6a, 0xff, 0xd9,
     ];
 
+    // Three tiny WebPs, frozen as bytes for the reason the JPEGs above are:
+    // the standard library has no WebP writer, and a test that called a system
+    // encoder would depend on that encoder's bytes. All three are lossless
+    // (VP8L), generated once with Pillow 12.3.0 (`Image.save(buf, "WEBP",
+    // lossless=True, exact=True, quality=100, method=0)`, libwebp's lossless
+    // encoder) and frozen here. The 4x4 one is also the image the `webp`
+    // fixture in `tools/make_glb.py` embeds.
+    //
+    // Lossless is what makes an exact texel assertion possible: every channel
+    // of every texel is the one that was written, alpha included — the opposite
+    // of the JPEG constants above, where only a trend survives.
+    //
+    // `WEBP_4X4` is four 2x2-texel quadrant cells, red top-left, green
+    // top-right, blue bottom-left, white bottom-right, and carries NO alpha
+    // channel (`alpha_is_used` 0), so the decoder hands RGB8 and this reader
+    // widens it to opaque.
+    const WEBP_4X4: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x2c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x1f, 0x00, 0x00, 0x00, 0x2f, 0x03, 0xc0, 0x00, 0x00, 0x1f, 0x20, 0x10, 0x48, 0xde,
+        0x1f, 0x3a, 0x8d, 0xf9, 0x17, 0x10, 0x14, 0xfc, 0x1f, 0xdd, 0xfc, 0x47, 0x64, 0x0f, 0xe0,
+        0x5a, 0xf0, 0x11, 0xfd, 0x0f, 0x06, 0x00,
+    ];
+
+    // `WEBP_2X2_ALPHA` is 2x2 — red, green, blue and a white at alpha 128 —
+    // and DOES carry an alpha channel, so the decoder hands RGBA8 and the
+    // reader must not widen (or flatten) it.
+    const WEBP_2X2_ALPHA: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x2e, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x21, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x10, 0x1f, 0xb0, 0xff, 0x02, 0x82,
+        0x82, 0xff, 0xa3, 0x13, 0x10, 0x14, 0xf9, 0x3f, 0x9a, 0x80, 0xa0, 0xe8, 0x39, 0xd3, 0xa3,
+        0xb7, 0x16, 0xc0, 0x2e, 0x44, 0xf4, 0x3f, 0x02, 0x00,
+    ];
+
+    // `WEBP_ANIMATED` is an extended (`VP8X`) WebP of two 2x2 lossless frames,
+    // 100 ms each, generated once with Pillow 12.3.0 (`save_all=True`,
+    // `append_images=[second]`, `duration=100`, `loop=0`, `lossless=True`). A
+    // glTF image is one still picture, so this file is refused by name rather
+    // than decoded as its first frame; nothing else in the suite has an
+    // animation.
+    const WEBP_ANIMATED: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x84, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x58, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x41, 0x4e, 0x49, 0x4d, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41,
+        0x4e, 0x4d, 0x46, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x64, 0x00, 0x00, 0x02, 0x56, 0x50, 0x38, 0x4c, 0x0f, 0x00, 0x00,
+        0x00, 0x2f, 0x01, 0x40, 0x00, 0x00, 0x07, 0x10, 0xfd, 0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff,
+        0x01, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x56, 0x50, 0x38, 0x4c,
+        0x0f, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x00, 0x07, 0x10, 0xd1, 0xff, 0xfe, 0x07,
+        0x22, 0xa2, 0xff, 0x01, 0x00,
+    ];
+
     /// A PNG of eight-bit RGBA texels, filter 0 on every row and a stored
     /// (uncompressed) DEFLATE stream, so its bytes depend on nothing but the
     /// texels. Chunk CRCs and the zlib Adler-32 are zero: minipng checks
@@ -4088,6 +4329,10 @@ mod tests {
         images: Vec<Vec<u8>>,
         /// The mimeType written on every image.
         mime: &'static str,
+        /// One mimeType per image, when the images are different formats (a
+        /// WebP under `EXT_texture_webp` beside a PNG fallback). `None` writes
+        /// `mime` on every image.
+        image_mimes: Option<Vec<&'static str>>,
         /// A uri instead of an embedded bufferView (and no image bytes).
         uri: Option<&'static str>,
         /// The sampler: None writes no samplers and no sampler on the texture;
@@ -4126,6 +4371,7 @@ mod tests {
                     }
                 })],
                 mime: "image/png",
+                image_mimes: None,
                 uri: None,
                 sampler: Some((
                     r#"{"magFilter":9729,"minFilter":9729,"wrapS":33071,"wrapT":33071}"#.to_owned(),
@@ -4226,13 +4472,17 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(image, _)| {
+                    let mime = spec
+                        .image_mimes
+                        .as_ref()
+                        .map_or(spec.mime, |mimes| mimes[image]);
                     if spec.uri_also_embedded {
                         format!(
                             r#"{{"bufferView":{},"mimeType":"{}","uri":"{uri_json}"}}"#,
-                            image_views[image], spec.mime,
+                            image_views[image], mime,
                         )
                     } else if spec.uri_mime {
-                        format!(r#"{{"uri":"{uri_json}","mimeType":"{}"}}"#, spec.mime)
+                        format!(r#"{{"uri":"{uri_json}","mimeType":"{mime}"}}"#)
                     } else {
                         format!(r#"{{"uri":"{uri_json}"}}"#)
                     }
@@ -4243,7 +4493,15 @@ mod tests {
             spec.images
                 .iter()
                 .zip(image_views.iter())
-                .map(|(_, view)| format!(r#"{{"bufferView":{view},"mimeType":"{}"}}"#, spec.mime))
+                .enumerate()
+                .map(|(image, (_, view))| {
+                    format!(
+                        r#"{{"bufferView":{view},"mimeType":"{}"}}"#,
+                        spec.image_mimes
+                            .as_ref()
+                            .map_or(spec.mime, |mimes| mimes[image])
+                    )
+                })
                 .collect::<Vec<String>>()
                 .join(",")
         };
@@ -5588,14 +5846,18 @@ mod tests {
     }
 
     // An external image with no declared mimeType is decided by its bytes; the
-    // JPEG SOI sniffs as a JPEG, the PNG signature as a PNG, and anything else
-    // is refused by name rather than handed to a decoder that would say
-    // something less clear. A declared type is honoured: a PNG declared
-    // image/jpeg fails in the JPEG decoder instead of being sniffed back.
+    // JPEG SOI sniffs as a JPEG, the PNG signature as a PNG and the RIFF/WEBP
+    // wrapper as a WebP, and anything else is refused by name rather than
+    // handed to a decoder that would say something less clear. A declared type
+    // is honoured: a PNG declared image/jpeg fails in the JPEG decoder instead
+    // of being sniffed back. Declared image/webp is carried to the decode like
+    // the other two; declared image/ktx2 is the KTX2 refusal, at parse time.
     //
     // MUT:external-bytes-not-sniffed - refusing every undeclared mimeType reds
-    // the JPEG case; MUT:external-declared-mime-ignored - sniffing over a
-    // declared type decodes the PNG and reds the Jpeg refusal.
+    // the JPEG case; MUT:external-webp-not-sniffed - dropping the RIFF/WEBP
+    // arm answers ExternalImageFormat for the WebP bytes;
+    // MUT:external-declared-mime-ignored - sniffing over a declared type
+    // decodes the PNG and reds the Jpeg refusal.
     #[test]
     fn an_external_images_format_comes_from_its_bytes_when_undeclared() {
         let undeclared = read_glb(&tex_glb(&TexSpec {
@@ -5612,13 +5874,30 @@ mod tests {
             (4, 4),
             "the JPEG's own size"
         );
-        // Bytes that are neither are refused, naming the file.
-        let mut model = undeclared;
+        // The RIFF/WEBP wrapper sniffs as a WebP and decodes to its quadrants.
+        let mut webp_model = undeclared.clone();
+        install_external_images(&mut webp_model, &[WEBP_4X4.to_vec()]).unwrap();
+        let texture = webp_model.texture.expect("the WebP is installed");
+        assert_eq!((texture.width, texture.height), (4, 4));
+        assert_eq!(
+            &texture.pixels[..8],
+            &[255, 0, 0, 255, 255, 0, 0, 255],
+            "the top-left quadrant is red, opaque"
+        );
+        // Bytes that are none of the three are refused, naming the file.
+        let mut model = undeclared.clone();
         let error = install_external_images(&mut model, &[b"not an image".to_vec()]).unwrap_err();
         assert_eq!(error, GlbError::ExternalImageFormat(0, "albedo.jpg".into()));
         assert_eq!(
             error.to_string(),
-            r#"image 0 names "albedo.jpg"; the fetched bytes are neither a PNG nor a JPEG"#
+            r#"image 0 names "albedo.jpg"; the fetched bytes are neither a PNG, a JPEG nor a WebP"#
+        );
+        // Bytes that start with the KTX2 identifier are refused as KTX2, not
+        // as an unknown format: the reason is the missing transcoder.
+        let mut ktx2_model = undeclared;
+        assert_eq!(
+            install_external_images(&mut ktx2_model, &[KTX2_IDENTIFIER.to_vec()]).unwrap_err(),
+            GlbError::Ktx2NeedsTranscode(0)
         );
         // A declared mimeType wins over the bytes: a PNG declared JPEG goes to
         // the JPEG decoder and fails there.
@@ -5633,16 +5912,33 @@ mod tests {
         let png = png_of(2, 2, 0, |_, _| [255, 0, 0, 255]);
         let error = install_external_images(&mut declared_model, &[png]).unwrap_err();
         assert!(matches!(error, GlbError::Jpeg(0, _)), "{error:?}");
+        // A declared image/webp is carried to the decode, like PNG and JPEG.
+        let declared_webp = read_glb(&tex_glb(&TexSpec {
+            uri: Some("albedo.webp"),
+            mime: "image/webp",
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(declared_webp.external_images[0].mime, Some("image/webp"));
+        let mut declared_webp_model = declared_webp;
+        install_external_images(&mut declared_webp_model, &[WEBP_4X4.to_vec()]).unwrap();
+        assert_eq!(
+            (
+                declared_webp_model.texture.as_ref().unwrap().width,
+                declared_webp_model.texture.as_ref().unwrap().height,
+            ),
+            (4, 4),
+        );
         // An unsupported declared mimeType is refused at parse time, before any
         // fetch: the bytes could not change the answer.
         let spec = TexSpec {
-            uri: Some("albedo.webp"),
-            mime: "image/webp",
+            uri: Some("albedo.gif"),
+            mime: "image/gif",
             ..TexSpec::default()
         };
         assert_eq!(
             read_glb(&tex_glb(&spec)).unwrap_err(),
-            GlbError::UnsupportedMime(0, "image/webp".into())
+            GlbError::UnsupportedMime(0, "image/gif".into())
         );
         // A model with no external image installs an empty list as a no-op.
         let mut plain = read_glb(&tex_glb(&TexSpec::default())).unwrap();
@@ -5650,18 +5946,19 @@ mod tests {
         assert!(plain.texture.is_some());
     }
 
-    // PNG and JPEG are decoded; any other mimeType is refused by name, before
-    // its bytes are read. WebP and KTX2 are legal glTF and later slices, and an
-    // image with no mimeType says so as the empty string.
+    // PNG, JPEG and WebP are decoded; any other mimeType is refused by name,
+    // before its bytes are read. An image with no mimeType says so as the empty
+    // string, and `image/ktx2` has its own refusal (`Ktx2NeedsTranscode`, the
+    // test below).
     //
     // MUT:unsupported-mime-read-as-png - mapping another mimeType to
     // `image/png` before the decode reds all three cases: the fixture's bytes
-    // are a PNG, so the reader would decode what it should have refused. (The
-    // match's own `_` arm refuses too, but the check above is the one that
-    // answers before the image bytes are read.)
+    // are a PNG, so the reader would decode what it should have refused. (The match's
+    // own `_` arm refuses too, but the check above is the one that answers
+    // before the image bytes are read.)
     #[test]
     fn a_mime_type_this_reader_does_not_decode_is_refused_by_name() {
-        for mime in ["image/webp", "image/ktx2", ""] {
+        for mime in ["image/gif", "image/avif", ""] {
             let spec = TexSpec {
                 mime,
                 ..TexSpec::default()
@@ -5672,6 +5969,387 @@ mod tests {
                 "{mime:?}"
             );
         }
+    }
+
+    // The KTX2 identifier: `«KTX 20»\r\n\x1a\n`, twelve bytes. A test constant
+    // rather than one the reader exports: the tests below say what a file that
+    // starts with it is refused as.
+    const KTX2_IDENTIFIER: &[u8] = &[
+        0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
+    ];
+
+    /// A `tex_glb` whose `textures` array is written as `textures` — the one
+    /// part of the document a test about `extensions` has to replace whole,
+    /// and too long for the single-substring `texture_json`.
+    fn tex_glb_with_textures(spec: &TexSpec, textures: &str) -> Vec<u8> {
+        let bytes = tex_glb(spec);
+        let json_length = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&bytes[20..20 + json_length]).unwrap();
+        let at = json
+            .find(r#""textures":"#)
+            .expect("the glb has a textures array");
+        let end = at + json[at..].find(']').expect("the array ends") + 1;
+        let rewritten = format!("{}\"textures\":{}{}", &json[..at], textures, &json[end..]);
+        glb(&rewritten, &bytes[20 + json_length + 8..])
+    }
+
+    // The committed WebP fixture: the same quad with a 4x4 lossless WebP
+    // embedded under `mimeType: "image/webp"`. The image has no alpha channel,
+    // so `image-webp` hands RGB8 and the reader widens it with an opaque alpha;
+    // its four 2x2 quadrants are red, green, blue and white, so a reader that
+    // reordered rows, swapped channels or dropped the widening cannot pass.
+    //
+    // MUT:webp-fixture-mime-png — writing `mimeType: "image/png"` in
+    // tools/make_glb.py (and regenerating the file) reds this with NotPng
+    // before a pixel is read; MUT:webp-rgb-not-widened — returning the
+    // decoder's RGB8 straight through reds the RGBA length check;
+    // MUT:webp-channels-swapped — swapping the R and B bytes reds the red and
+    // blue quadrants.
+    #[test]
+    fn the_webp_texture_fixture_decodes_its_four_by_four_image() {
+        let model = read_glb(include_bytes!("../scenes/texture-webp.glb")).unwrap();
+        assert!(model.skin.is_none(), "the quad carries no skin");
+        assert_eq!(model.mesh.positions.len(), 4);
+        assert_eq!(
+            model.base_color_factor,
+            Some([1.0, 1.0, 1.0, 1.0]),
+            "a texture-only material takes glTF's default factor"
+        );
+        let texture = model.texture.unwrap();
+        assert_eq!((texture.width, texture.height), (4, 4));
+        assert_eq!(texture.pixels.len(), 4 * 4 * 4);
+        let texel = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 4 + x) * 4;
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&texture.pixels[at..at + 4]);
+            out
+        };
+        for y in 0..4 {
+            for x in 0..4 {
+                let want = match (x < 2, y < 2) {
+                    (true, true) => [255, 0, 0, 255],
+                    (false, true) => [0, 255, 0, 255],
+                    (true, false) => [0, 0, 255, 255],
+                    (false, false) => [255, 255, 255, 255],
+                };
+                assert_eq!(texel(x, y), want, "quadrant at ({x}, {y})");
+            }
+        }
+    }
+
+    // A lossless WebP that DOES carry an alpha channel: `image-webp` hands RGBA8
+    // then, and the reader keeps the fourth channel as the bitstream wrote it
+    // (a forced opaque alpha would flatten the 128 to 255, and treating the
+    // file as the RGB case would read its bytes three at a time). 2x2: red,
+    // green, blue and a white at alpha 128.
+    //
+    // MUT:webp-always-widened — taking the no-alpha branch for every WebP hands
+    // the RGBA bytes to the RGB widening loop and reds this;
+    // MUT:webp-alpha-flattened — overwriting the fourth byte with 255 in the
+    // alpha branch reds the last texel.
+    #[test]
+    fn a_lossless_webp_with_alpha_keeps_its_alpha() {
+        let spec = TexSpec {
+            images: vec![WEBP_2X2_ALPHA.to_vec()],
+            mime: "image/webp",
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(
+            texture.pixels,
+            vec![
+                255, 0, 0, 255, // row 0: red, green
+                0, 255, 0, 255, //
+                0, 0, 255, 255, // row 1: blue, half-transparent white
+                255, 255, 255, 128,
+            ],
+            "row-major, top-down, the alpha the file wrote"
+        );
+    }
+
+    // A WebP this reader cannot decode is refused by name: a side past
+    // MAX_TEXTURE from the VP8L header, before the pixel buffer is allocated;
+    // a file that is not a WebP, or is truncated, inside the decoder's own
+    // error under the WebP variant; and an animation, because a glTF image is
+    // one still picture (drawing the first frame would be a silent partial
+    // read).
+    //
+    // MUT:webp-size-unchecked — dropping the MAX_TEXTURE pre-check lets the
+    // decoder fail on the bitstream instead, which reds the TooLargeImage
+    // assertion; MUT:webp-decode-mapped-to-png — mapping the decoder's error to
+    // `GlbError::Png` reds the `Webp` variant assertions;
+    // MUT:webp-animation-drawn — dropping the animation check decodes the first
+    // frame and reds the animation refusal.
+    #[test]
+    fn a_webp_this_reader_cannot_decode_is_refused_by_name() {
+        // The VP8L header: fourteen bits of width-1, then fourteen of height-1.
+        let mut large = WEBP_4X4.to_vec();
+        let head = MAX_TEXTURE | (3 << 14);
+        large[21..25].copy_from_slice(&head.to_le_bytes());
+        let spec = TexSpec {
+            images: vec![large],
+            mime: "image/webp",
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::TooLargeImage(0, MAX_TEXTURE + 1, 4, MAX_TEXTURE)
+        );
+        // A PNG wearing image/webp: the decoder's own error, under our name.
+        let spec = TexSpec {
+            images: vec![png_of(2, 2, 0, |_, _| [255, 0, 0, 255])],
+            mime: "image/webp",
+            ..TexSpec::default()
+        };
+        let error = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert!(matches!(error, GlbError::Webp(0, _)), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("image 0's WebP does not decode:"),
+            "{error}"
+        );
+        // Truncated after the headers: the decoder fails reading the bitstream.
+        let mut truncated = WEBP_4X4.to_vec();
+        truncated.truncate(30);
+        let spec = TexSpec {
+            images: vec![truncated],
+            mime: "image/webp",
+            ..TexSpec::default()
+        };
+        let error = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert!(matches!(error, GlbError::Webp(0, _)), "{error:?}");
+        // An animation is refused by name: a texture is one still image.
+        let spec = TexSpec {
+            images: vec![WEBP_ANIMATED.to_vec()],
+            mime: "image/webp",
+            ..TexSpec::default()
+        };
+        let error = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert_eq!(
+            error,
+            GlbError::Webp(
+                0,
+                "the file is an animation (2 frames); a texture is one still image".into()
+            )
+        );
+        assert!(error.to_string().contains("one still image"), "{error}");
+    }
+
+    // `EXT_texture_webp`: the extension's `source` is the image the texture
+    // draws, whether or not the base `source` names another one. The base
+    // source here names a PNG of a colour no quadrant of the WebP is, so a
+    // reader that ignored `extensions` draws a different picture; and the case
+    // with no base source catches a reader that always decodes images[0].
+    //
+    // MUT:ext-webp-ignored — dropping the extension arm decodes the fallback
+    // PNG and reds the first two cases; MUT:ext-webp-always-image-zero —
+    // ignoring the source the extension names passes the first two and reds
+    // the "extension names image 1" case; MUT:ext-webp-base-source-first —
+    // preferring a written base `source` over the extension reds the
+    // both-sources case.
+    #[test]
+    fn the_webp_extension_names_the_image_the_texture_draws() {
+        let fallback = png_of(2, 2, 0, |_, _| [10, 20, 30, 255]);
+        let spec = || TexSpec {
+            images: vec![WEBP_4X4.to_vec(), fallback.clone()],
+            image_mimes: Some(vec!["image/webp", "image/png"]),
+            ..TexSpec::default()
+        };
+        let assert_webp = |texture: &Texture| {
+            assert_eq!((texture.width, texture.height), (4, 4));
+            assert_eq!(&texture.pixels[..8], &[255, 0, 0, 255, 255, 0, 0, 255]);
+            assert_eq!(&texture.pixels[8..16], &[0, 255, 0, 255, 0, 255, 0, 255]);
+        };
+        let assert_fallback = |texture: &Texture| {
+            assert_eq!((texture.width, texture.height), (2, 2));
+            assert_eq!(texture.pixels, [10u8, 20, 30, 255].repeat(4));
+        };
+        // Both sources written: the extension wins.
+        let bytes = tex_glb_with_textures(
+            &spec(),
+            r#"[{"sampler":0,"source":1,"extensions":{"EXT_texture_webp":{"source":0}}}]"#,
+        );
+        assert_webp(&read_glb(&bytes).unwrap().texture.unwrap());
+        // No base source at all: the extension is the only name.
+        let bytes = tex_glb_with_textures(
+            &spec(),
+            r#"[{"sampler":0,"extensions":{"EXT_texture_webp":{"source":0}}}]"#,
+        );
+        assert_webp(&read_glb(&bytes).unwrap().texture.unwrap());
+        // The extension names image 1 (the PNG) while the base source names
+        // the WebP: the extension still decides, so the PNG is drawn.
+        let bytes = tex_glb_with_textures(
+            &spec(),
+            r#"[{"sampler":0,"source":0,"extensions":{"EXT_texture_webp":{"source":1}}}]"#,
+        );
+        assert_fallback(&read_glb(&bytes).unwrap().texture.unwrap());
+        // No extension: the base source is the image.
+        let bytes = tex_glb_with_textures(&spec(), r#"[{"sampler":0,"source":1}]"#);
+        assert_fallback(&read_glb(&bytes).unwrap().texture.unwrap());
+        // Both extensions on one texture: EXT_texture_webp is the one this
+        // reader decodes, so it wins regardless of the object's key order
+        // (KHR_texture_basisu is written FIRST here).
+        let bytes = tex_glb_with_textures(
+            &spec(),
+            r#"[{"sampler":0,"source":1,"extensions":{"KHR_texture_basisu":{"source":1},"EXT_texture_webp":{"source":0}}}]"#,
+        );
+        assert_webp(&read_glb(&bytes).unwrap().texture.unwrap());
+        // A malformed extension is refused by name, never ignored: a value
+        // that is not an object, a source that is not an index, a missing
+        // source, and an `extensions` that is not an object.
+        for (textures, error) in [
+            (
+                r#"[{"source":0,"extensions":{"EXT_texture_webp":7}}]"#,
+                GlbError::Malformed("EXT_texture_webp"),
+            ),
+            (
+                r#"[{"source":0,"extensions":{"EXT_texture_webp":{"source":"0"}}}]"#,
+                GlbError::Malformed("EXT_texture_webp.source"),
+            ),
+            (
+                r#"[{"source":0,"extensions":{"EXT_texture_webp":{}}}]"#,
+                GlbError::ImageSource(0),
+            ),
+            (
+                r#"[{"source":0,"extensions":[]}]"#,
+                GlbError::Malformed("texture.extensions"),
+            ),
+        ] {
+            let bytes = tex_glb_with_textures(&spec(), textures);
+            assert_eq!(read_glb(&bytes).unwrap_err(), error, "{textures}");
+        }
+    }
+
+    // `KHR_texture_basisu` is refused by name, and the refusal names the image
+    // the extension points at — not the base `source` the file also wrote. The
+    // committed fixture is exactly that shape: the extension over a PNG this
+    // reader can draw, so ignoring `extensions` stays green and says nothing.
+    //
+    // MUT:basisu-extension-ignored — dropping the KHR arm decodes the PNG and
+    // reds every refusal; MUT:basisu-error-names-the-fallback — answering the
+    // base source's index (0) instead of the extension's reds the image-1 case;
+    // MUT:basisu-skipped-without-base-source — refusing only when a base
+    // `source` is written reds the no-source case.
+    #[test]
+    fn a_basisu_texture_is_refused_by_name() {
+        let error = read_glb(include_bytes!("../scenes/texture-ktx2-basisu.glb")).unwrap_err();
+        assert_eq!(error, GlbError::BasisUniversalUnsupported(0, 0));
+        assert!(error.to_string().contains("KHR_texture_basisu"), "{error}");
+        assert!(error.to_string().contains("ETC1S/UASTC"), "{error}");
+        assert!(error.to_string().contains("PNG, JPEG or WebP"), "{error}");
+        let spec = TexSpec {
+            images: vec![
+                png_of(2, 2, 0, |_, _| [0, 255, 0, 255]),
+                png_of(2, 2, 0, |_, _| [0, 0, 255, 255]),
+            ],
+            ..TexSpec::default()
+        };
+        // The refusal names the extension's image (1), not the base source (0).
+        let bytes = tex_glb_with_textures(
+            &spec,
+            r#"[{"sampler":0,"source":0,"extensions":{"KHR_texture_basisu":{"source":1}}}]"#,
+        );
+        assert_eq!(
+            read_glb(&bytes).unwrap_err(),
+            GlbError::BasisUniversalUnsupported(0, 1)
+        );
+        // With no base source at all it is still the extension's refusal.
+        let bytes = tex_glb_with_textures(
+            &spec,
+            r#"[{"sampler":0,"extensions":{"KHR_texture_basisu":{"source":0}}}]"#,
+        );
+        assert_eq!(
+            read_glb(&bytes).unwrap_err(),
+            GlbError::BasisUniversalUnsupported(0, 0)
+        );
+        // Malformed shapes are refused by name too.
+        for (textures, error) in [
+            (
+                r#"[{"source":0,"extensions":{"KHR_texture_basisu":7}}]"#,
+                GlbError::Malformed("KHR_texture_basisu"),
+            ),
+            (
+                r#"[{"source":0,"extensions":{"KHR_texture_basisu":{"source":"0"}}}]"#,
+                GlbError::Malformed("KHR_texture_basisu.source"),
+            ),
+            (
+                r#"[{"source":0,"extensions":{"KHR_texture_basisu":{}}}]"#,
+                GlbError::ImageSource(0),
+            ),
+        ] {
+            let bytes = tex_glb_with_textures(&spec, textures);
+            assert_eq!(read_glb(&bytes).unwrap_err(), error, "{textures}");
+        }
+    }
+
+    // A KTX2 image is refused by name wherever a file can say so: the embedded
+    // `mimeType`, a `uri` image that declares it (at parse time, before any
+    // fetch), and fetched bytes that start with the KTX2 identifier. The
+    // mimeType is what answers for an embedded image — a PNG wearing
+    // `image/ktx2` is the same refusal — and the committed fixture carries the
+    // real twelve-byte identifier under the mime. The refusal says why: a
+    // `.ktx2` in glTF is Basis Universal, whose ETC1S/UASTC data needs a
+    // transcoder this component does not ship.
+    //
+    // MUT:ktx2-mime-unmapped — dropping both mime branches answers
+    // UnsupportedMime and reds the three mime cases; MUT:ktx2-sniff-dropped —
+    // dropping the identifier arm in `decode_external` answers
+    // ExternalImageFormat and reds the fetched-bytes case.
+    #[test]
+    fn a_ktx2_image_is_refused_by_name() {
+        let error = read_glb(include_bytes!("../scenes/texture-ktx2.glb")).unwrap_err();
+        assert_eq!(error, GlbError::Ktx2NeedsTranscode(0));
+        assert!(error.to_string().contains("Basis Universal"), "{error}");
+        assert!(error.to_string().contains("ETC1S/UASTC"), "{error}");
+        assert!(error.to_string().contains("PNG, JPEG or WebP"), "{error}");
+        // The mimeType decides, not the bytes: a PNG wearing image/ktx2.
+        let spec = TexSpec {
+            mime: "image/ktx2",
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::Ktx2NeedsTranscode(0)
+        );
+        // A uri image that declares image/ktx2 is refused at parse time: the
+        // bytes could not change the answer.
+        let spec = TexSpec {
+            uri: Some("albedo.ktx2"),
+            mime: "image/ktx2",
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::Ktx2NeedsTranscode(0)
+        );
+        // Fetched bytes that start with the identifier, no declared mime: the
+        // bytes decide and they name the reason.
+        let mut model = read_glb(&tex_glb(&TexSpec {
+            uri: Some("albedo.ktx2"),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(model.external_images[0].mime, None);
+        assert_eq!(
+            install_external_images(&mut model, &[KTX2_IDENTIFIER.to_vec()]).unwrap_err(),
+            GlbError::Ktx2NeedsTranscode(0)
+        );
+        // The length is pinned: a shorter prefix is not the identifier and falls
+        // to the unknown-format refusal instead (the fixture never matches by
+        // accident on its first bytes alone).
+        let mut model = read_glb(&tex_glb(&TexSpec {
+            uri: Some("albedo.ktx2"),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(
+            install_external_images(&mut model, &[KTX2_IDENTIFIER[..8].to_vec()]).unwrap_err(),
+            GlbError::ExternalImageFormat(0, "albedo.ktx2".into())
+        );
     }
 
     // Adam7 interlacing is not decoded. The interlace byte is read from IHDR

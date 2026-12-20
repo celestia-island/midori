@@ -36,6 +36,15 @@ minipng = "^1"
 # MIT OR Apache-2.0 OR Zlib, all three on `deny.toml`'s allow-list. What it
 # does not read, this reader refuses by name; see `gltf::decode_jpeg_rgba8`.
 zune-jpeg = "^0.5"
+# A glb's embedded WebPs — the `image/webp` mimeType, the bytes a `uri` file
+# sniffs as, and `EXT_texture_webp`'s image — decoded to RGBA8 inside the
+# component. `image-webp` is pure Rust, MIT OR Apache-2.0 (both on
+# `deny.toml`'s allow-list), and brings two small crates of its own
+# (`byteorder-lite`, `quick-error`); it decodes the lossless (VP8L) and the
+# lossy (VP8) bitstreams and hands back RGB8 or RGBA8. It is NOT a Basis
+# Universal transcoder: a `.ktx2` texture is refused by name, and so is an
+# animated WebP. See `gltf::decode_webp_rgba8` and `GlbError::Ktx2NeedsTranscode`.
+image-webp = "^0.2"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The WIT bindings and the platform that drives them. Taken from git until the

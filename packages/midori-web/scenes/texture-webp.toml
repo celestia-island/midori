@@ -1,0 +1,46 @@
+# A textured quad whose image is a WebP: `texture-webp.glb` (written by
+# `python3 tools/make_glb.py webp`) carries the same 2-triangle quad the PNG
+# fixture does, an embedded 4x4 lossless (VP8L) WebP with `mimeType:
+# "image/webp"`, and a material whose `baseColorTexture` names it. The image
+# is four 2x2-texel quadrants — red, green, blue and white — and has no alpha
+# channel, so the reader widens it to opaque; nothing here moves the quad, and
+# `data-texture` reports `4x4` on the canvas.
+#
+# At the quad's centre (uv 0.5, 0.5, a quadrant corner) a LINEAR sample is the
+# average of the four quadrant colours, a grey no single texel is — evidence
+# the WebP reached the fragment stage and was decoded, not a colour the
+# document could have produced. The sampler asks for LINEAR_MIPMAP_LINEAR
+# minification, so the component generates a mip chain; every level of this
+# four-colour average is the same grey, so the reading does not depend on
+# which level the driver picks.
+schema = 1
+id = "texture-webp"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "quad"
+kind = "model.gltf"
+[nodes.config]
+asset = "texture-webp.glb"
