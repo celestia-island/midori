@@ -1,24 +1,51 @@
 //! The one program this renderer links: a lit PBR surface with a directional
 //! light and a flat ambient, in GLSL ES 3.00 (WebGL 2's language).
 //!
-//! Metallic-roughness: the base colour is its factor uniform times the one
-//! `sampler2D` at texture coordinates `v_uv`, and metallic and roughness are
-//! uniforms per draw. The BRDF is the same Cook-Torrance glTF names (Lambert
-//! diffuse, GGX specular, Smith visibility, Schlick fresnel); the ambient is a
-//! flat colour rather than an environment map, which is the next slice.
+//! Metallic-roughness: the base colour is its factor uniform times the
+//! `sampler2D` at texture coordinates `v_uv`, and the metallic and roughness
+//! factors are uniforms per draw. The BRDF is the same Cook-Torrance glTF names
+//! (Lambert diffuse, GGX specular, Smith visibility, Schlick fresnel); the
+//! ambient is a flat colour rather than an environment map, which is the next
+//! slice.
 //!
-//! The sampler is **unconditional**: every mesh binds a texture to unit 0 (its
-//! glb's base-colour PNG or JPEG, or `gl`'s 1×1 white fallback when the file
-//! names none), so there is no "has texture" uniform and no branch. The texture
-//! is uploaded with the `SRGB8_ALPHA8` internal format, so the sRGB bytes the
-//! file carries arrive in the fragment stage **linear**: WebGL 2 converts on
-//! sample, filtering and mip levels included (OpenGL ES 3.0 §3.8.16). The
-//! shader multiplies that linear texel by `u_base_color_factor`, which is linear
-//! too — glTF's `baseColorFactor` is a linear value, and the document's
-//! `#rrggbb` colours are converted on the CPU side before the uniform. The
-//! product is the albedo, and the fragment's alpha is the product's alpha
-//! (`baseColorFactor.a` × the texel's), which is glTF's component-wise
-//! multiply.
+//! The five samplers are **unconditional** (units 0..=4: base colour,
+//! metallic-roughness, normal, occlusion, emissive): every mesh binds a
+//! complete texture to each, its glb's image or `gl`'s 1×1 fallback, so there
+//! is no "has texture" branch for colours — white is the neutral texel for the
+//! metallic-roughness factors, occlusion and emission (1×1 white's G/B are 1.0,
+//! so factor × 1 = factor; R = 1.0 is no occlusion; the emissive factor
+//! defaults to black). The one exception is `u_has_normal_texture`: an 8-bit
+//! texel cannot encode an exact flat (0, 0, 1) tangent normal, so the normal
+//! map branch is skipped and the interpolated vertex normal stands exactly when
+//! the file names none. The colour slots (base colour, emissive) are uploaded
+//! with `SRGB8_ALPHA8` so the sRGB bytes arrive **linear** (OpenGL ES 3.0
+//! §3.8.16); the data slots (metallic-roughness, normal, occlusion) are plain
+//! `RGBA8` because glTF stores those as numbers, not colours. glTF's
+//! `baseColorFactor` and `emissiveFactor` are linear, and the document's
+//! `#rrggbb` colours are converted on the CPU side before the uniform; the
+//! fragment's alpha is the base-colour product's alpha (`baseColorFactor.a` ×
+//! the texel's), which is glTF's component-wise multiply.
+//!
+//! The PBR slots follow glTF 2.0's metallic-roughness material: the
+//! metallic-roughness map's **G** channel is roughness and its **B** channel is
+//! metallic, each multiplied by `u_metallic`/`u_roughness`; the normal map's
+//! texel is tangent-space, decoded from [0, 1] to [-1, 1], its x/y scaled by
+//! `u_normal_scale`, and turned into world space by a TBN frame taken from
+//! screen-space derivatives (`dFdx`/`dFdy`, OpenGL ES Shading Language 3.00
+//! §8.9) because the files carry no `TANGENT` attribute; the occlusion map's
+//! **R** channel becomes `1 + u_occlusion_strength * (r - 1)` and multiplies
+//! the ambient term; and the emissive map multiplies `u_emissive_factor` and
+//! is added to the lit colour before the tonemap.
+//!
+//! Uniform budget: the vertex stage's 140 vectors (`u_model` 4 +
+//! `u_view_projection` 4 + `u_morph[4]` 4 + `u_joints[32]` 128) are unchanged,
+//! inside the 256 a WebGL 2 context guarantees. The fragment stage spends 18 of
+//! the 224 vectors OpenGL ES 3.0 guarantees (`MAX_FRAGMENT_UNIFORM_VECTORS` ≥
+//! 224): the ten it had plus `u_metallic_roughness_texture`,
+//! `u_normal_texture`, `u_normal_scale`, `u_has_normal_texture`,
+//! `u_occlusion_texture`, `u_occlusion_strength`, `u_emissive_texture` and
+//! `u_emissive_factor` — four factors and four samplers. Five texture units of
+//! the sixteen guaranteed are used.
 //!
 //! Morph targets: the vertex is the base position plus each target's delta
 //! times its weight (`u_morph[i]`, one per slot, set by every draw). The
@@ -123,8 +150,24 @@ in vec2 v_uv;
 // module docs.
 uniform vec4 u_base_color_factor;
 uniform sampler2D u_base_color;
+// The per-draw metallic and roughness factors (glTF's metallicFactor and
+// roughnessFactor, or the document's metallic/roughness channels when the file
+// names neither) and the linear metallic-roughness texture on unit 1. The
+// fallback is 1×1 white (G = B = 1.0), so the product below is the factor
+// itself when the file carries no map.
 uniform float u_metallic;
 uniform float u_roughness;
+uniform sampler2D u_metallic_roughness_texture;
+// The linear tangent-space normal map on unit 2 and its scale.
+uniform sampler2D u_normal_texture;
+uniform float u_normal_scale;
+uniform int u_has_normal_texture;
+// The linear occlusion map (R channel) on unit 3 and its strength.
+uniform sampler2D u_occlusion_texture;
+uniform float u_occlusion_strength;
+// The sRGB emissive map on unit 4 and its linear factor.
+uniform sampler2D u_emissive_texture;
+uniform vec3 u_emissive_factor;
 uniform vec3 u_eye;
 uniform vec3 u_ambient;
 uniform vec3 u_sun_direction;
@@ -163,10 +206,59 @@ void main() {
     // alpha included, with both sides linear by the time they meet here.
     vec4 base_color = u_base_color_factor * texture(u_base_color, v_uv);
     vec3 albedo = base_color.rgb;
-    vec3 f0 = mix(vec3(0.04), albedo, u_metallic);
-    float alpha = u_roughness * u_roughness;
+    // glTF metallic-roughness: G is roughness, B is metallic; the map is linear
+    // data and multiplies the per-draw factors. The 1×1 white fallback gives
+    // 1.0 in both channels, so a file without the map reads the factors alone.
+    vec4 metallic_roughness = texture(u_metallic_roughness_texture, v_uv);
+    float metallic = u_metallic * metallic_roughness.b;
+    float roughness = u_roughness * metallic_roughness.g;
 
-    vec3 color = u_ambient * albedo * (1.0 - u_metallic);
+    // glTF normalTexture: the linear texel is a tangent-space normal encoded in
+    // [0,1]; decode to [-1,1], scale x/y by normalTexture.scale, and carry it
+    // into world space with a TBN frame built from screen-space derivatives of
+    // the world position and UV (dFdx/dFdy, OpenGL ES Shading Language 3.00
+    // §8.9) — the files carry no TANGENT attribute. A zero-area derivative
+    // leaves the vertex normal alone rather than normalising nothing.
+    //
+    // The green channel is flipped into the frame's -B: glTF 2.0 normal maps
+    // are OpenGL-convention (+Y up) and the file's rows run top-down with v =
+    // 0 at the image's top, so +dP/dv points DOWN the image — the negative of
+    // the +Y the texel's green means. Without the sign a bump reads as a dent
+    // (measured on a flat quad: dFdx(p)=X, dFdy(p)=Y, dFdx(uv)=(1,0),
+    // dFdy(uv)=(0,-1) gives B = -Y while glTF's +Y is +Y).
+    if (u_has_normal_texture == 1) {
+        vec3 dp1 = dFdx(v_world);
+        vec3 dp2 = dFdy(v_world);
+        vec2 duv1 = dFdx(v_uv);
+        vec2 duv2 = dFdy(v_uv);
+        vec3 dp2_perp = cross(dp2, n);
+        vec3 dp1_perp = cross(n, dp1);
+        vec3 tangent = dp2_perp * duv1.x + dp1_perp * duv2.x;
+        vec3 bitangent = dp2_perp * duv1.y + dp1_perp * duv2.y;
+        float area = max(dot(tangent, tangent), dot(bitangent, bitangent));
+        if (area > 0.0) {
+            float inv_max = inversesqrt(area);
+            mat3 tbn = mat3(tangent * inv_max, -bitangent * inv_max, n);
+            vec3 sampled = texture(u_normal_texture, v_uv).xyz * 2.0 - 1.0;
+            n = normalize(tbn * vec3(sampled.xy * u_normal_scale, sampled.z));
+        }
+    }
+
+    // glTF occlusionTexture: R is the occlusion, and strength mixes it with 1
+    // (1 + strength × (r - 1)); it multiplies only the indirect (ambient) term.
+    float occlusion = texture(u_occlusion_texture, v_uv).r;
+    float ao = mix(1.0, occlusion, u_occlusion_strength);
+
+    // glTF emissiveTexture × emissiveFactor: the sRGB texel is decoded to linear
+    // by the sampler and the linear factor scales it; added to the lit colour
+    // before the tonemap. The fallback texel is white and the default factor is
+    // black, so a material-less file adds nothing.
+    vec3 emissive = u_emissive_factor * texture(u_emissive_texture, v_uv).rgb;
+
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    float alpha = roughness * roughness;
+
+    vec3 color = u_ambient * albedo * (1.0 - metallic) * ao;
     if (u_has_sun == 1) {
         vec3 l = normalize(-u_sun_direction);
         vec3 h = normalize(v + l);
@@ -176,13 +268,14 @@ void main() {
         float v_dot_h = max(dot(v, h), 0.0);
         vec3 f = fresnel(v_dot_h, f0);
         float d = d_ggx(n_dot_h, alpha);
-        float g = g_smith(n_dot_v, n_dot_l, u_roughness);
+        float g = g_smith(n_dot_v, n_dot_l, roughness);
         vec3 specular = (d * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
-        vec3 kd = (1.0 - f) * (1.0 - u_metallic);
+        vec3 kd = (1.0 - f) * (1.0 - metallic);
         vec3 diffuse = kd * albedo / PI;
         vec3 radiance = u_sun_color * u_sun_intensity;
         color += (diffuse + specular) * radiance * n_dot_l;
     }
+    color += emissive;
 
     // A flat tonemap so a 3.0-intensity sun does not clip to white on the
     // lit face: Reinhard in linear, then the sRGB transfer the canvas expects.
@@ -316,8 +409,8 @@ mod tests {
         // the factor reds the ambient term. MUT:glsl-diffuse-untextured — using
         // the factor in diffuse reds the diffuse term.
         for term in [
-            "vec3 f0 = mix(vec3(0.04), albedo, u_metallic);",
-            "vec3 color = u_ambient * albedo * (1.0 - u_metallic);",
+            "vec3 f0 = mix(vec3(0.04), albedo, metallic);",
+            "vec3 color = u_ambient * albedo * (1.0 - metallic) * ao;",
             "vec3 diffuse = kd * albedo / PI;",
         ] {
             assert!(FRAGMENT.contains(term), "missing {term:?}");
@@ -333,6 +426,138 @@ mod tests {
         assert!(
             FRAGMENT.contains("o_color = vec4(color, base_color.a);"),
             "the fragment's alpha is the factor's times the texel's"
+        );
+    }
+
+    // The metallic-roughness texture is glTF's data map: the **G** channel is
+    // roughness and the **B** channel is metallic, and both multiply the
+    // per-draw factors. A shader that read R/G (the "obvious" mapping) draws a
+    // file's roughness as its metallic, and one that sampled the map and never
+    // multiplied the factors ignores the material's factors.
+    //
+    // MUT:glsl-mr-channels-swapped — reading `.r`/`.g` instead of `.g`/`.b`
+    // reds the two channel assertions. MUT:glsl-mr-factors-dropped — using the
+    // texel's channels alone reds the factor terms.
+    #[test]
+    fn the_metallic_roughness_map_drives_g_and_b_through_the_factors() {
+        for term in [
+            "uniform sampler2D u_metallic_roughness_texture;",
+            "vec4 metallic_roughness = texture(u_metallic_roughness_texture, v_uv);",
+            "float metallic = u_metallic * metallic_roughness.b;",
+            "float roughness = u_roughness * metallic_roughness.g;",
+        ] {
+            assert!(FRAGMENT.contains(term), "missing {term:?}");
+        }
+        // The factors reach the BRDF through the two local values, not the raw
+        // uniforms: a shader that left `u_metallic` in the f0 term would pass
+        // on a flat surface and ignore the map on a textured one.
+        for term in [
+            "vec3 f0 = mix(vec3(0.04), albedo, metallic);",
+            "float alpha = roughness * roughness;",
+            "float g = g_smith(n_dot_v, n_dot_l, roughness);",
+            "vec3 kd = (1.0 - f) * (1.0 - metallic);",
+        ] {
+            assert!(FRAGMENT.contains(term), "missing {term:?}");
+        }
+    }
+
+    // The normal map: a tangent-space texel decoded to [-1,1], x/y scaled by
+    // normalTexture.scale, and carried into world space by a TBN frame taken
+    // from dFdx/dFdy of the world position and UV. The files carry no TANGENT
+    // attribute, so the derivative frame is what makes the map apply at all; a
+    // shader that sampled it and ignored the scale drops the material's own
+    // strength.
+    //
+    // MUT:glsl-normal-derivative-frame-gone — dropping a dFdx/dFdy term reds
+    // the derivative assertions. MUT:glsl-normal-scale-dropped — decoding
+    // without `* u_normal_scale` reds the scale term.
+    // MUT:glsl-normal-always-samples — removing the `u_has_normal_texture`
+    // guard makes an untextured surface sample the fallback as a tilted normal,
+    // reds the guard assertion.
+    #[test]
+    fn the_normal_map_is_scaled_and_rotated_by_a_derivative_tbn() {
+        for term in [
+            "uniform sampler2D u_normal_texture;",
+            "uniform float u_normal_scale;",
+            "uniform int u_has_normal_texture;",
+            "if (u_has_normal_texture == 1) {",
+            "vec3 dp1 = dFdx(v_world);",
+            "vec3 dp2 = dFdy(v_world);",
+            "vec2 duv1 = dFdx(v_uv);",
+            "vec2 duv2 = dFdy(v_uv);",
+            "vec3 sampled = texture(u_normal_texture, v_uv).xyz * 2.0 - 1.0;",
+            "n = normalize(tbn * vec3(sampled.xy * u_normal_scale, sampled.z));",
+        ] {
+            assert!(FRAGMENT.contains(term), "missing {term:?}");
+        }
+        assert!(
+            FRAGMENT.contains("mat3(tangent * inv_max, -bitangent * inv_max, n)"),
+            "the TBN frame is made orthonormal, with the green channel into -dP/dv"
+        );
+        // glTF 2.0 normal maps are OpenGL-convention (+Y up) and the file's rows
+        // run top-down with v = 0 at the image top, so +dP/dv points DOWN the
+        // image: the frame's second axis must be NEGATED or a bump reads as a
+        // dent. Dropping the minus (MUT:glsl-normal-green-flipped) reds the line
+        // above.
+        assert!(
+            !FRAGMENT.contains("mat3(tangent * inv_max, bitangent * inv_max, n)"),
+            "the green channel is flipped into the frame's -B"
+        );
+        assert!(
+            FRAGMENT.contains("if (area > 0.0) {"),
+            "a zero-area UV derivative leaves the vertex normal alone"
+        );
+    }
+
+    // The occlusion map's R channel multiplies the ambient (indirect) term and
+    // nothing else, mixed with 1 by the strength: glTF's
+    // `1 + strength × (r - 1)`. A shader that multiplied the sun by it would
+    // darken direct light, which the specification does not do.
+    //
+    // MUT:glsl-occlusion-dropped — dropping `* ao` from the ambient term reds
+    // the ambient assertion. MUT:glsl-occlusion-strength-dropped — reading the
+    // texel without the strength mix reds the mix term.
+    #[test]
+    fn the_occlusion_map_scales_the_ambient_term_only() {
+        for term in [
+            "uniform sampler2D u_occlusion_texture;",
+            "uniform float u_occlusion_strength;",
+            "float occlusion = texture(u_occlusion_texture, v_uv).r;",
+            "float ao = mix(1.0, occlusion, u_occlusion_strength);",
+            "vec3 color = u_ambient * albedo * (1.0 - metallic) * ao;",
+        ] {
+            assert!(FRAGMENT.contains(term), "missing {term:?}");
+        }
+        assert!(
+            !FRAGMENT.contains("radiance * n_dot_l * ao"),
+            "the direct sun is not occluded: the spec applies occlusion to indirect light"
+        );
+    }
+
+    // Emissive: emissiveFactor × the sRGB emissive texel, added after the
+    // lighting and before the tonemap. A shader that added it before the sun
+    // term would let it light the surface, and one that never added it ignores
+    // the material's glow.
+    //
+    // MUT:glsl-emissive-dropped — deleting `color += emissive;` reds the added
+    // term. MUT:glsl-emissive-unfactored — sampling the texture alone reds the
+    // product term.
+    #[test]
+    fn the_emissive_map_is_added_to_the_lit_colour() {
+        for term in [
+            "uniform sampler2D u_emissive_texture;",
+            "uniform vec3 u_emissive_factor;",
+            "vec3 emissive = u_emissive_factor * texture(u_emissive_texture, v_uv).rgb;",
+            "color += emissive;",
+        ] {
+            assert!(FRAGMENT.contains(term), "missing {term:?}");
+        }
+        let after_lighting = FRAGMENT
+            .split_once("color += (diffuse + specular)")
+            .map(|(_, rest)| rest);
+        assert!(
+            matches!(after_lighting, Some(rest) if rest.contains("color += emissive;")),
+            "the emissive term is added after the lighting"
         );
     }
 
@@ -444,6 +669,14 @@ mod tests {
             "u_base_color",
             "u_metallic",
             "u_roughness",
+            "u_metallic_roughness_texture",
+            "u_normal_texture",
+            "u_normal_scale",
+            "u_has_normal_texture",
+            "u_occlusion_texture",
+            "u_occlusion_strength",
+            "u_emissive_texture",
+            "u_emissive_factor",
             "u_eye",
             "u_ambient",
             "u_sun_direction",

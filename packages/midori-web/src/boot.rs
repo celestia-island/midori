@@ -14,7 +14,7 @@
 
 #![deny(unsafe_code)]
 
-use crate::gl::{Gl, MeshOnGpu, Program, draw_frame};
+use crate::gl::{Gl, MeshMaterial, MeshOnGpu, Program, draw_frame};
 use crate::{gltf, host::wit::HostGl, scene};
 use std::cell::RefCell;
 use tairitsu_vdom::platform::DomOps;
@@ -153,16 +153,25 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
     // rather than drawn with the wrong clip. A name the file does not carry is
     // not an error — it plays nothing, as native does.
     let playback = crate::clip::Playback::of(document, &model.animations)?;
-    // The mesh and its base-colour texture: the glb's own PNG or JPEG when its
-    // material names one, the 1×1 white fallback otherwise. Both are uploaded
-    // once; the draw loop binds the texture to unit 0 on every frame. The
-    // material's `baseColorFactor` rides along: the draw uses it in place of the
-    // document's `color` when the file carries one (see `gl::draw_frame`).
+    // The mesh and its material: the glb's own textures when its material
+    // names them (base colour and emissive on sRGB slots, metallic-roughness,
+    // normal and occlusion on linear ones), the per-slot 1×1 fallbacks
+    // otherwise. All five are uploaded once; the draw loop binds each to its
+    // own unit on every frame. The material's factors ride along: the draw uses
+    // them in place of the document's channels when the file carries them (see
+    // `gl::draw_frame`).
     let cube = MeshOnGpu::upload(
         &gl,
         &model.mesh,
-        model.texture.as_ref(),
-        model.base_color_factor,
+        &MeshMaterial {
+            texture: model.texture.as_ref(),
+            base_color_factor: model.base_color_factor,
+            metallic_roughness: model.metallic_roughness.as_ref(),
+            normal_texture: model.normal_texture.as_ref(),
+            occlusion_texture: model.occlusion_texture.as_ref(),
+            emissive_texture: model.emissive_texture.as_ref(),
+            emissive_factor: model.emissive_factor,
+        },
     );
     let joint_keys = crate::clip::joint_keys(model.skin.as_ref());
     let skinning = crate::skin::Skinning::of(model.skin);
