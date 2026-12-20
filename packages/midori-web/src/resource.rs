@@ -409,9 +409,12 @@ thread_local! {
 /// The shared context, created with `fetch` if this is the first call.
 ///
 /// `fetch` is consulted only when the context does not exist yet — a call that
-/// finds the context already made does not run it. The seam handed to the
-/// creating call is the one the context keeps for its lifetime (`boot` and the
-/// page's hooks all pass `tairitsu_web::fetch_bytes` on the component).
+/// finds the context already made does not run it (and a `fetch` that
+/// re-entered `shared` would store a second context over the first, so the
+/// initializers in this crate must not do that). The seam handed to the
+/// creating call is the one the context keeps for its lifetime — `boot` passes
+/// `tairitsu_web::fetch_bytes`; page hooks install on the context this
+/// function already made.
 pub fn shared(fetch: impl FnOnce() -> Fetch) -> Rc<RefCell<ResourceContext>> {
     // The lookup is its own statement: an `if let` scrutinee keeps its
     // temporaries alive through the block (edition 2024 does not shorten it),
@@ -1167,17 +1170,37 @@ mod tests {
     /// never see the hooks a page installed.
     ///
     /// MUT:boot-builds-its-own-context — putting `ResourceContext::new(` back
-    /// in `boot` reds the second assertion.
+    /// in `boot` reds the second assertion. The first assertion pins the whole
+    /// call shape (the seam argument included): a type alias or a shared()
+    /// call with a different seam would still satisfy the weaker
+    /// `contains("resource::shared(")` — the seat measured a type-alias +
+    /// dead-call mutation slipping past both weaker forms — so count the
+    /// exact line and assert it exactly once.
     #[test]
     fn the_boot_takes_the_shared_context_instead_of_building_one() {
         let boot = include_str!("boot.rs");
-        assert!(
-            boot.contains("resource::shared("),
-            "the boot fetches through the shared context"
+        let shape = "crate::resource::shared(|| Box::new(tairitsu_web::fetch_bytes))";
+        assert_eq!(
+            boot.matches(shape).count(),
+            1,
+            "the boot fetches through the shared context, exactly once: {boot:?}"
         );
         assert!(
             !boot.contains("ResourceContext::new("),
             "and never builds one of its own"
+        );
+        // The alias escape: park a dead shared() call (which satisfies the
+        // count) while constructing a second context through a `type` alias —
+        // the seat measured that passing both assertions above, so the pin
+        // also demands the canonical adoption spelling and no parked call.
+        assert!(
+            !boot.contains("let _adopt = crate::resource::shared")
+                && !boot.contains("let _ = crate::resource::shared"),
+            "the shared context is adopted, not parked in a dead call"
+        );
+        assert!(
+            boot.contains("let resources = crate::resource::shared("),
+            "the adoption has the canonical spelling"
         );
     }
 }
