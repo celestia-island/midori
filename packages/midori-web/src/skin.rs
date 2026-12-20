@@ -12,23 +12,24 @@
 //! local(n)        = posed_matrix(n.translation, n.rotation, n.scale, pose_of(key))
 //! ```
 //!
-//! # What poses a joint, and what cannot yet
+//! # What poses a joint
 //!
 //! A joint is addressed by the glTF node's own **name** (`nodes[joints[k]].name`),
 //! or by `#<k>` — its slot in the skin's joint list — when the file names none.
-//! That is exactly the key `tracks::Tracks::pose_at` answers by, so `boot` hands
-//! `pose_of` straight to it and the palette moves at the clock the document's
-//! tracks run at.
+//! That is the key `tracks::Tracks::pose_at_joint` answers by and the key
+//! `gltf` gives a clip's channel, so `boot` hands `pose_of` the join of the two
+//! (`clip::joint_pose`) and the palette moves at the clock the document's tracks
+//! and clip run at.
 //!
-//! What a document cannot do **today** is name a glb node in a track: the
-//! native anim plugin refuses an `anim.track` whose `target` is not a mounted
-//! document node, and a glb joint is not a document node — the whole glb is one
-//! asset under one `model.gltf`. So no shipped scene's tracks drive a joint, and
-//! its skin is drawn at the file's bind pose (see `scenes/cube-skin.toml`). The
-//! seam is here and the tests supply the pose by hand; the slice that supplies
-//! one from a document is either a glTF clip player (`animation = "<clip>"`,
-//! the key the native model plugin reads) or a wider target rule in the anim
-//! plugin.
+//! Two things can pose a joint: the document's own tracks, through
+//! `Tracks::pose_at_joint` (a web-only capability — native's anim plugin
+//! refuses an `anim.track` whose `target` is not a mounted document node, and a
+//! glb joint is not one), and the file's own glTF clip, through
+//! `clip::Playback` when the model node writes `animation = "<clip>"` (the key
+//! native's model plugin reads). Where both speak for one part of a joint the
+//! clip wins; a part neither names leaves the joint at the file's bind pose.
+//! `scenes/cube-skin.toml` is the track shape and `scenes/clip-skin.toml` the
+//! clip shape; the tests here supply the pose by hand.
 //!
 //! # Cost
 //!

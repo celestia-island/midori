@@ -27,9 +27,25 @@
 //! transform — and no more: `skins[].skeleton` is not read (it names a root for
 //! tools, not a transform), a second joint set (`JOINTS_1`) is refused by name,
 //! a view whose `byteStride` interleaves more than one element is refused by
-//! name, and the file's own `animations` are not read at all — a joint stays
-//! where the file's node tree puts it until a pose (or the clip slice this
-//! reader is waiting on) moves it.
+//! name, and the file's own `animations` read [`Clip`]s (`clip` samples them
+//! and plays the one the document names) — a joint stays where the file's
+//! node tree puts it until a pose or a clip moves it.
+//!
+//! What the animation half reads, and what it leaves on the table: every
+//! `animations[]` entry's `name`, its `channels[]` (`target.node` resolved to
+//! the node's name — or `#<index>` for an unnamed node — and `target.path` ∈
+//! translation / rotation / scale) and the sampler each channel names
+//! (`input` = seconds, `output` = values, `interpolation` ∈ LINEAR (default)
+//! and STEP). What it refuses by name: `weights` (a morph clip is another
+//! slice), CUBICSPLINE, any other path or interpolation, a channel whose
+//! node or sampler does not exist, a sampler whose input is not SCALAR f32,
+//! whose times are empty or not strictly increasing, whose output width does
+//! not match its path (VEC3 f32 for translation and scale, VEC4 f32 for
+//! rotation), whose value count differs from its key count, and two clips
+//! with the same name. A rotation's four numbers are `(x, y, z, w)`, glTF's
+//! own order — the order [`Node`]'s `rotation`, `tracks::Pose::orientation`
+//! and `math::Mat4::trs` all use, so nothing reorders them; a VEC3 channel's
+//! stored row keeps a zero in its fourth slot.
 //!
 //! What the texture half reads, and what it leaves on the table: the
 //! primitive's material, the `pbrMetallicRoughness.baseColorTexture` index on
@@ -242,6 +258,10 @@ pub struct Model {
     /// white texture, which is what makes the shader's one sampler complete
     /// whatever the file carries.
     pub texture: Option<Texture>,
+    /// Every `animations[]` entry the file carries, in the file's order. Empty
+    /// for a file with none (or no `animations` key); `clip` chooses the one a
+    /// document's `animation = "<clip>"` names and samples it.
+    pub animations: Vec<Clip>,
 }
 
 /// One file's skin: which scene nodes are its joints, and the inverse bind
@@ -304,6 +324,70 @@ impl Local {
             Local::Matrix(matrix) => *matrix,
         }
     }
+}
+
+/// One glTF animation clip: a name (when the file gives it one) and the
+/// channels that drive nodes.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clip {
+    /// The clip's `name`. `None` for a clip the file leaves unnamed (or names
+    /// with the empty string): a document's `animation = "<clip>"` can only
+    /// choose a named one, which is what bevy_gltf's `named_animations` holds.
+    pub name: Option<String>,
+    /// The clip's channels in the file's order. Empty (or absent) means a clip
+    /// that poses nothing — kept, chosen by name, and drawing the bind pose.
+    pub channels: Vec<Channel>,
+}
+
+/// What a channel animates on its node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelPath {
+    /// `translation`: the node's own position, three numbers.
+    Translation,
+    /// `rotation`: the node's orientation, a unit quaternion `(x, y, z, w)`.
+    Rotation,
+    /// `scale`: the node's scale, three numbers.
+    Scale,
+}
+
+impl ChannelPath {
+    /// The name glTF writes for it (`target.path`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ChannelPath::Translation => "translation",
+            ChannelPath::Rotation => "rotation",
+            ChannelPath::Scale => "scale",
+        }
+    }
+}
+
+/// How a sampler reads between two keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interpolation {
+    /// A straight line between the keys; a rotation is slerped, not lerped
+    /// (glTF 2.0: LINEAR on a rotation is spherical linear interpolation).
+    Linear,
+    /// The key's value held until the next one begins — glTF's STEP.
+    Step,
+}
+
+/// One channel of a clip: a node's property, its keys and how to read between
+/// them.
+#[allow(missing_docs)] // a field or variant is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct Channel {
+    /// The key the node answers to: its glTF node name, or `#<index>` for a
+    /// node the file names with nothing (the spelling `skin` and `morph` use).
+    pub target: String,
+    pub path: ChannelPath,
+    pub interpolation: Interpolation,
+    /// The keys' times in seconds, validated non-empty and strictly
+    /// increasing.
+    pub times: Vec<f32>,
+    /// One row a key: translation and scale use the first three numbers, the
+    /// fourth being zero; rotation uses all four as `(x, y, z, w)`.
+    pub values: Vec<[f32; 4]>,
 }
 
 /// What the reader refused.
@@ -414,6 +498,42 @@ pub enum GlbError {
     UnsupportedWrap(usize, f64),
     #[error("sampler {0}'s {1} is {2}; this reader reads the glTF 2.0 filter values")]
     UnsupportedFilter(usize, &'static str, f64),
+    #[error("two animations are named {0:?}; a clip name has to pick one")]
+    DuplicateClip(String),
+    #[error("animation {0} channel {1} names sampler {2} and the clip has no such sampler")]
+    ClipSampler(usize, usize, usize),
+    #[error("animation {0} channel {1} targets node {2}; the file has {3} node(s)")]
+    ClipNode(usize, usize, usize, usize),
+    #[error(
+        "animation {0} channel {1} animates `weights` (a morph clip); this reader animates translation, rotation and scale only"
+    )]
+    MorphClip(usize, usize),
+    #[error(
+        "animation {0} channel {1} animates {2:?}; this reader animates translation, rotation and scale only"
+    )]
+    ClipPath(usize, usize, String),
+    #[error("animation {0} sampler {1} is CUBICSPLINE; this reader reads LINEAR and STEP")]
+    CubicSpline(usize, usize),
+    #[error(
+        "animation {0} sampler {1} names interpolation {2:?}; this reader reads LINEAR and STEP"
+    )]
+    ClipInterpolation(usize, usize, String),
+    #[error("animation {0} channel {1}'s input accessor is {2}; times are SCALAR f32")]
+    ClipInput(usize, usize, String),
+    #[error(
+        "animation {0} channel {1}'s times are not strictly increasing: key {2} is {3}, after {4}"
+    )]
+    ClipTimes(usize, usize, usize, f32, f32),
+    #[error("animation {0} channel {1} has no keys; a sampler's input holds at least one")]
+    ClipEmpty(usize, usize),
+    #[error("animation {0} channel {1}'s input has {2} keys; the accessor declares {3}")]
+    ClipKeyCount(usize, usize, usize, usize),
+    #[error(
+        "animation {0} channel {1} is {2} and its output accessor is {3}; this reader reads VEC3 f32 for translation and scale and VEC4 f32 for rotation"
+    )]
+    ClipOutput(usize, usize, &'static str, String),
+    #[error("animation {0} channel {1} has {2} values for {3} keys")]
+    ClipValueCount(usize, usize, usize, usize),
 }
 
 /// A JSON value, read by hand: the glb's JSON is a few hundred bytes and one
@@ -708,6 +828,8 @@ fn view<'a>(
         // UNSIGNED_INT indices: what `tools/make_glb.py` writes for its
         // fixtures, and what the GPU side already draws.
         (5125, "SCALAR") => 4,
+        // A sampler's input: the key times, in seconds.
+        (5126, "SCALAR") => 4,
         _ => {
             return Err(GlbError::UnsupportedAccessor(
                 accessor_index,
@@ -758,6 +880,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
     let mesh = read_primitive(&json, bin)?;
     let skin = read_skin(&json, bin)?;
     let texture = read_texture(&json, bin, !mesh.uvs.is_empty())?;
+    let animations = read_animations(&json, bin)?;
     let drawn = mesh_node(&json, 0);
     match (&skin, mesh.joints.is_empty()) {
         (Some(_), true) => {
@@ -790,6 +913,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
         mesh,
         skin,
         texture,
+        animations,
     })
 }
 
@@ -1374,6 +1498,205 @@ fn read_nodes(json: &Json) -> Result<Vec<Node>, GlbError> {
     Ok(out)
 }
 
+/// Read every `animations[]` entry the file carries.
+///
+/// What is read: each clip's `name` (absent or empty → unnamed, which no
+/// document can choose), its `channels[]` — `target.node` resolved to the
+/// glTF node's name (or `#<index>` for a node the file does not name) and
+/// `target.path` ∈ translation / rotation / scale — and the sampler a channel
+/// names by `channel.sampler` (`input` = seconds, `output` = values,
+/// `interpolation` = LINEAR by default or STEP). What is refused by name:
+/// `weights` (a morph clip is another slice), CUBICSPLINE, any other path or
+/// interpolation, a channel whose node or sampler does not exist, a sampler
+/// whose input is not SCALAR f32, whose times are empty or not strictly
+/// increasing, whose output width is not VEC3 f32 for translation and scale
+/// (or VEC4 f32 for rotation), or whose value count differs from its key
+/// count, and two clips with the same name — a name that picked one of two
+/// would be a coin toss.
+///
+/// A file with no `animations` key reads no clips; a clip with no `channels`
+/// (or an empty list) is kept and poses nothing. A rotation's four numbers
+/// stay in glTF's `(x, y, z, w)` order — the order `Node`'s `rotation`,
+/// `tracks::Pose::orientation` and `math::Mat4::trs` all use. A VEC3 row is
+/// stored with a zero fourth slot.
+pub fn read_animations(json: &Json, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
+    let animations = match json.get("animations") {
+        None => return Ok(Vec::new()),
+        Some(Json::Array(items)) => items,
+        Some(_) => return Err(GlbError::Malformed("animations")),
+    };
+    let nodes = read_nodes(json)?;
+    let mut clips: Vec<Clip> = Vec::with_capacity(animations.len());
+    for (animation, clip_json) in animations.iter().enumerate() {
+        let name = match clip_json.get("name") {
+            Some(Json::String(text)) if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        };
+        if let Some(name) = &name
+            && clips
+                .iter()
+                .any(|clip| clip.name.as_deref() == Some(name.as_str()))
+        {
+            return Err(GlbError::DuplicateClip(name.clone()));
+        }
+        let channels_json = match clip_json.get("channels") {
+            None => &[][..],
+            Some(Json::Array(items)) => items.as_slice(),
+            Some(_) => return Err(GlbError::Malformed("animation.channels")),
+        };
+        let mut channels = Vec::with_capacity(channels_json.len());
+        for (channel, channel_json) in channels_json.iter().enumerate() {
+            let sampler_index = index_of(channel_json, "sampler", "channel.sampler")?
+                .ok_or(GlbError::Malformed("channel.sampler"))?;
+            let target = channel_json
+                .get("target")
+                .ok_or(GlbError::Malformed("channel.target"))?;
+            let node_index = index_of(target, "node", "channel.target.node")?
+                .ok_or(GlbError::Malformed("channel.target.node"))?;
+            let Some(node) = nodes.get(node_index) else {
+                return Err(GlbError::ClipNode(
+                    animation,
+                    channel,
+                    node_index,
+                    nodes.len(),
+                ));
+            };
+            let target_key = match node.name.as_deref() {
+                Some(name) if !name.is_empty() => name.to_owned(),
+                _ => format!("#{node_index}"),
+            };
+            let path = match target.get("path") {
+                Some(Json::String(path)) if path == "translation" => ChannelPath::Translation,
+                Some(Json::String(path)) if path == "rotation" => ChannelPath::Rotation,
+                Some(Json::String(path)) if path == "scale" => ChannelPath::Scale,
+                Some(Json::String(path)) if path == "weights" => {
+                    return Err(GlbError::MorphClip(animation, channel));
+                }
+                Some(Json::String(path)) => {
+                    return Err(GlbError::ClipPath(animation, channel, path.clone()));
+                }
+                _ => return Err(GlbError::ClipPath(animation, channel, String::new())),
+            };
+            let sampler = clip_json
+                .get("samplers")
+                .and_then(|samplers| samplers.at(sampler_index))
+                .ok_or(GlbError::ClipSampler(animation, channel, sampler_index))?;
+            let interpolation = match sampler.get("interpolation") {
+                None => Interpolation::Linear,
+                Some(Json::String(name)) if name == "LINEAR" => Interpolation::Linear,
+                Some(Json::String(name)) if name == "STEP" => Interpolation::Step,
+                Some(Json::String(name)) if name == "CUBICSPLINE" => {
+                    return Err(GlbError::CubicSpline(animation, sampler_index));
+                }
+                Some(Json::String(name)) => {
+                    return Err(GlbError::ClipInterpolation(
+                        animation,
+                        sampler_index,
+                        name.clone(),
+                    ));
+                }
+                Some(_) => return Err(GlbError::Malformed("sampler.interpolation")),
+            };
+            let input = index_of(sampler, "input", "sampler.input")?
+                .ok_or(GlbError::Malformed("sampler.input"))?;
+            let output = index_of(sampler, "output", "sampler.output")?
+                .ok_or(GlbError::Malformed("sampler.output"))?;
+            let (input_component, input_kind) = declared(json, input)?;
+            if (input_component, input_kind.as_str()) != (5126, "SCALAR") {
+                return Err(GlbError::ClipInput(
+                    animation,
+                    channel,
+                    format!("{input_kind} {input_component}"),
+                ));
+            }
+            let times = read_f32(view(bin, json, input)?.0);
+            let declared_keys = accessor_count(json, input);
+            if times.len() != declared_keys {
+                return Err(GlbError::ClipKeyCount(
+                    animation,
+                    channel,
+                    times.len(),
+                    declared_keys,
+                ));
+            }
+            if times.is_empty() {
+                return Err(GlbError::ClipEmpty(animation, channel));
+            }
+            // Strictly increasing and finite: a repeated time divides by zero
+            // and a NaN compares false against everything.
+            for (key, &time) in times.iter().enumerate() {
+                let previous = key.checked_sub(1).map(|at| times[at]);
+                let out_of_order =
+                    !time.is_finite() || previous.is_some_and(|before| time <= before);
+                if out_of_order {
+                    return Err(GlbError::ClipTimes(
+                        animation,
+                        channel,
+                        key,
+                        time,
+                        previous.unwrap_or(time),
+                    ));
+                }
+            }
+            let (output_component, output_kind) = declared(json, output)?;
+            let values: Vec<[f32; 4]> = match path {
+                ChannelPath::Rotation => {
+                    if (output_component, output_kind.as_str()) != (5126, "VEC4") {
+                        return Err(GlbError::ClipOutput(
+                            animation,
+                            channel,
+                            path.name(),
+                            format!("{output_kind} {output_component}"),
+                        ));
+                    }
+                    read_f32x4(view(bin, json, output)?.0)
+                }
+                _ => {
+                    if (output_component, output_kind.as_str()) != (5126, "VEC3") {
+                        return Err(GlbError::ClipOutput(
+                            animation,
+                            channel,
+                            path.name(),
+                            format!("{output_kind} {output_component}"),
+                        ));
+                    }
+                    read_vec3(view(bin, json, output)?.0)
+                        .into_iter()
+                        .map(|value| [value[0], value[1], value[2], 0.0])
+                        .collect()
+                }
+            };
+            if values.len() != times.len() {
+                return Err(GlbError::ClipValueCount(
+                    animation,
+                    channel,
+                    values.len(),
+                    times.len(),
+                ));
+            }
+            channels.push(Channel {
+                target: target_key,
+                path,
+                interpolation,
+                times,
+                values,
+            });
+        }
+        clips.push(Clip { name, channels });
+    }
+    Ok(clips)
+}
+
+/// The key count an accessor declares, so a truncated buffer is refused
+/// rather than read as a shorter clip.
+fn accessor_count(json: &Json, accessor_index: usize) -> usize {
+    json.get("accessors")
+        .and_then(|accessors| accessors.at(accessor_index))
+        .and_then(|accessor| accessor.get("count"))
+        .and_then(Json::as_usize)
+        .unwrap_or(0)
+}
+
 /// A node's `[f32; N]` field, with the specification's default for a component
 /// it leaves out. A field that is not a list at all (a node's `matrix` checked
 /// above) reads as the default too: there is nothing to override in it.
@@ -1523,6 +1846,11 @@ fn read_vec2(bytes: &[u8]) -> Vec<[f32; 2]> {
 fn read_u32(bytes: &[u8]) -> Vec<u32> {
     let (chunks, _rest) = bytes.as_chunks::<4>();
     chunks.iter().map(|c| u32::from_le_bytes(*c)).collect()
+}
+
+fn read_f32(bytes: &[u8]) -> Vec<f32> {
+    let (chunks, _rest) = bytes.as_chunks::<4>();
+    chunks.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 
 /// `JOINTS_0` as four bytes a vertex: the form Blender and the corpus's
@@ -3693,5 +4021,461 @@ mod tests {
             read_glb(&bytes).unwrap_err(),
             GlbError::TooLargeImage(0, _, _, _)
         ));
+    }
+
+    // ----------------------------------------------------------------
+    // The animation half
+    // ----------------------------------------------------------------
+
+    /// A clip document: two named nodes (`arm-a`, `arm-b`), one channel on
+    /// node 0, LINEAR, two keys at 0 and 1 seconds. The binary holds the two
+    /// views the JSON points at; a test edits the JSON text to reach the
+    /// shape it is about, the way the texture tests do.
+    fn clip_document(kind: &str, times: &[f32], values: &[f32], path: &str) -> (String, Vec<u8>) {
+        let mut bin: Vec<u8> = times.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let time_len = bin.len();
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let value_at = bin.len();
+        let value_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        bin.extend_from_slice(&value_bytes);
+        let width = if kind == "VEC4" { 16 } else { 12 };
+        let value_count = value_bytes.len() / width;
+        let json = format!(
+            concat!(
+                r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"name":"arm-a"}},{{"name":"arm-b"}}],"#,
+                r#""animations":[{{"name":"Walk","channels":[{{"sampler":0,"target":{{"node":0,"path":"{path}"}}}}],"#,
+                r#""samplers":[{{"input":0,"output":1,"interpolation":"LINEAR"}}]}}],"#,
+                r#""accessors":[{{"bufferView":0,"componentType":5126,"count":{keys},"type":"SCALAR"}},"#,
+                r#"{{"bufferView":1,"componentType":5126,"count":{value_count},"type":"{kind}"}}],"#,
+                r#""bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{time_len}}},"#,
+                r#"{{"buffer":0,"byteOffset":{value_at},"byteLength":{value_len}}}],"#,
+                r#""buffers":[{{"byteLength":{bin_len}}}]}}"#
+            ),
+            path = path,
+            keys = times.len(),
+            value_count = value_count,
+            kind = kind,
+            time_len = time_len,
+            value_at = value_at,
+            value_len = value_bytes.len(),
+            bin_len = bin.len(),
+        );
+        (json, bin)
+    }
+
+    /// The canonical clip document: translation on node 0 from (0,0,0) to
+    /// (2,0,0) over one second, LINEAR.
+    fn clip_fixture() -> (String, Vec<u8>) {
+        clip_document(
+            "VEC3",
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            "translation",
+        )
+    }
+
+    fn read_clip(json: &str, bin: &[u8]) -> Result<Vec<Clip>, GlbError> {
+        read_animations(&parse_json(json).unwrap(), bin)
+    }
+
+    // The repository's clip fixture (`tools/make_glb.py clip`): the skin
+    // fixture's two-joint rig plus one clip `slide` whose LINEAR translation
+    // channel drives arm-b from its file value (1,0,0) to (3,0,0) over two
+    // seconds. Every number is the writer's: a reader that lost the clip, the
+    // target node, or the interpolation draws `scenes/clip-skin.toml` at the
+    // bind pose forever.
+    //
+    // MUT:gltf-clip-reads-first-node — resolving the target through node 0
+    // instead of `target.node` reds the target assertion;
+    // MUT:gltf-clip-drops-animations — answering no clips reds the length.
+    #[test]
+    fn the_clip_fixture_reads_its_one_named_channel() {
+        let model = read_glb(include_bytes!("../scenes/clip.glb")).unwrap();
+        assert_eq!(
+            model.skin.as_ref().unwrap().joints,
+            vec![1, 2],
+            "the clip fixture carries skin.glb's rig"
+        );
+        assert_eq!(model.animations.len(), 1, "one clip");
+        let clip = &model.animations[0];
+        assert_eq!(clip.name.as_deref(), Some("slide"));
+        assert_eq!(clip.channels.len(), 1, "one channel");
+        let channel = &clip.channels[0];
+        assert_eq!(
+            channel.target, "arm-b",
+            "node 2 by the name the file gives it"
+        );
+        assert_eq!(channel.path, ChannelPath::Translation);
+        assert_eq!(channel.interpolation, Interpolation::Linear);
+        assert_eq!(channel.times, vec![0.0, 2.0]);
+        assert_eq!(
+            channel.values,
+            vec![[1.0, 0.0, 0.0, 0.0], [3.0, 0.0, 0.0, 0.0]],
+            "the two VEC3 keys, the fourth slot zero"
+        );
+    }
+
+    // A rotation channel's four numbers are glTF's (x, y, z, w) — the order
+    // `Local::Trs`, `Pose::orientation` and `Mat4::trs` all use, so the reader
+    // keeps them where they are. The second key is a quarter turn about z; a
+    // reader that reordered them into (w, x, y, z) or swapped y and z would
+    // answer a different turn, which `clip`'s own turn test measures on the
+    // joint.
+    //
+    // MUT:gltf-clip-quaternion-reordered — writing [w, x, y, z] or swapping y
+    // and z reds the second values assertion.
+    #[test]
+    fn a_rotation_channel_keeps_its_quaternion_in_x_y_z_w_order() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let (json, bin) = clip_document(
+            "VEC4",
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, half, half],
+            "rotation",
+        );
+        let clips = read_clip(&json, &bin).unwrap();
+        let channel = &clips[0].channels[0];
+        assert_eq!(channel.path, ChannelPath::Rotation);
+        assert_eq!(
+            channel.values[0],
+            [0.0, 0.0, 0.0, 1.0],
+            "identity is (x,y,z,w)=(0,0,0,1)"
+        );
+        assert_eq!(
+            channel.values[1],
+            [0.0, 0.0, half, half],
+            "a quarter turn about z has y = 0 and z = w = sin 45°"
+        );
+    }
+
+    // `target.path = "weights"` animates a mesh's morph targets (its output
+    // is a scalar list, not a TRS row). Morph clips are another slice; refused
+    // by name rather than read as a translation.
+    //
+    // MUT:clip-morph-path-accepted — mapping `weights` to Translation (or
+    // skipping the channel) reds the unwrap_err() assertion.
+    #[test]
+    fn a_weights_channel_is_refused_by_name() {
+        let (json, bin) = clip_fixture();
+        let json = json.replace(r#""path":"translation""#, r#""path":"weights""#);
+        let error = read_clip(&json, &bin).unwrap_err();
+        assert_eq!(error, GlbError::MorphClip(0, 0));
+        assert!(error.to_string().contains("weights"), "{error}");
+        assert!(error.to_string().contains("morph clip"), "{error}");
+    }
+
+    // A path this reader does not know (or none at all), a channel targeting
+    // a node the file does not have, and one naming a sampler the clip does
+    // not have are each refused by name with the index or spelling it wrote.
+    //
+    // MUT:clip-path-accepted — falling back to Translation for an unknown
+    // path reds the ClipPath row; MUT:gltf-clip-node-unchecked — keeping a
+    // missing node's key instead of refusing reds the ClipNode row;
+    // MUT:clip-sampler-unchecked — a missing sampler read as the first one
+    // reds the ClipSampler row.
+    #[test]
+    fn a_channel_naming_an_unknown_path_node_or_sampler_is_refused() {
+        let (json, bin) = clip_fixture();
+        let tangent = json.replace(r#""path":"translation""#, r#""path":"tangent""#);
+        let error = read_clip(&tangent, &bin).unwrap_err();
+        assert_eq!(error, GlbError::ClipPath(0, 0, "tangent".into()));
+        assert!(error.to_string().contains("tangent"), "{error}");
+
+        let missing_path = json.replace(r#","path":"translation""#, "");
+        assert_eq!(
+            read_clip(&missing_path, &bin).unwrap_err(),
+            GlbError::ClipPath(0, 0, String::new()),
+            "a channel with no path names nothing"
+        );
+
+        let node = json.replace(r#""node":0"#, r#""node":2"#);
+        let error = read_clip(&node, &bin).unwrap_err();
+        assert_eq!(error, GlbError::ClipNode(0, 0, 2, 2), "two nodes: 0 and 1");
+        assert!(error.to_string().contains("targets node 2"), "{error}");
+
+        let sampler = json.replace(r#""sampler":0"#, r#""sampler":3"#);
+        let error = read_clip(&sampler, &bin).unwrap_err();
+        assert_eq!(error, GlbError::ClipSampler(0, 0, 3));
+        assert!(error.to_string().contains("names sampler 3"), "{error}");
+    }
+
+    // CUBICSPLINE is refused by name — its output holds three values a key
+    // (arriving tangent, value, departing tangent) and this reader reads
+    // LINEAR and STEP; a spelling neither is refused with its own string; a
+    // sampler that writes no interpolation is LINEAR (glTF's default) and STEP
+    // is read as Step.
+    //
+    // MUT:clip-cubic-accepted — treating CUBICSPLINE as LINEAR reds the
+    // CubicSpline row; MUT:clip-interpolation-default-step — defaulting an
+    // omitted interpolation to Step reds the omitted row;
+    // MUT:clip-step-read-as-linear — reading STEP as Linear reds the last row.
+    #[test]
+    fn an_interpolation_other_than_linear_or_step_is_refused() {
+        let (json, bin) = clip_fixture();
+        let cubic = json.replace(
+            r#""interpolation":"LINEAR""#,
+            r#""interpolation":"CUBICSPLINE""#,
+        );
+        let error = read_clip(&cubic, &bin).unwrap_err();
+        assert_eq!(error, GlbError::CubicSpline(0, 0));
+        assert!(error.to_string().contains("CUBICSPLINE"), "{error}");
+
+        let other = json.replace(r#""interpolation":"LINEAR""#, r#""interpolation":"CUBIC""#);
+        assert_eq!(
+            read_clip(&other, &bin).unwrap_err(),
+            GlbError::ClipInterpolation(0, 0, "CUBIC".into())
+        );
+
+        let omitted = json.replace(r#","interpolation":"LINEAR""#, "");
+        assert_eq!(
+            read_clip(&omitted, &bin).unwrap()[0].channels[0].interpolation,
+            Interpolation::Linear,
+            "an omitted interpolation is LINEAR"
+        );
+
+        let step = json.replace(r#""interpolation":"LINEAR""#, r#""interpolation":"STEP""#);
+        assert_eq!(
+            read_clip(&step, &bin).unwrap()[0].channels[0].interpolation,
+            Interpolation::Step
+        );
+    }
+
+    // Two clips with the same name: `animation = "Walk"` would pick whichever
+    // came first, so the file is refused with the name. Two clips the file
+    // leaves unnamed are not a collision — neither can be chosen anyway.
+    //
+    // MUT:clip-duplicate-names-accepted — dropping the name check reds the
+    // DuplicateClip assertion.
+    #[test]
+    fn two_clips_with_the_same_name_are_refused() {
+        let (json, bin) = clip_fixture();
+        let start = json.find(r#""animations":["#).unwrap() + r#""animations":["#.len();
+        let end = json.find(r#"],"accessors""#).unwrap() + 1;
+        let two = json.replacen(
+            &json[start..end - 1],
+            &format!("{},{}", &json[start..end - 1], &json[start..end - 1]),
+            1,
+        );
+        let error = read_clip(&two, &bin).unwrap_err();
+        assert_eq!(error, GlbError::DuplicateClip("Walk".into()));
+        assert!(error.to_string().contains("Walk"), "{error}");
+    }
+
+    // A sampler's input is SCALAR f32, non-empty and strictly increasing: a
+    // repeated time divides by zero, an unordered one reads the wrong
+    // segment, and a NaN compares false against everything. A wrong declared
+    // type and a buffer shorter than the accessor declares (fewer keys read
+    // than written) are refused too.
+    //
+    // MUT:clip-times-order-unchecked — dropping the strictly-increasing test
+    // reds the equal row (the NaN row is the same expression);
+    // MUT:clip-input-type-unchecked — dropping the declared pair reds the
+    // VEC3 row; MUT:clip-key-count-unchecked — dropping the declared count
+    // check reds the truncated row; MUT:clip-empty-keys-accepted — dropping
+    // the empty check reds the no-keys row.
+    #[test]
+    fn a_sampler_whose_times_are_not_usable_is_refused_by_name() {
+        let (json, bin) = clip_document(
+            "VEC3",
+            &[1.0, 1.0],
+            &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            "translation",
+        );
+        let error = read_clip(&json, &bin).unwrap_err();
+        assert_eq!(error, GlbError::ClipTimes(0, 0, 1, 1.0, 1.0));
+        assert!(
+            error.to_string().contains("not strictly increasing"),
+            "{error}"
+        );
+
+        let (json, bin) = clip_document(
+            "VEC3",
+            &[2.0, 1.0],
+            &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            "translation",
+        );
+        assert_eq!(
+            read_clip(&json, &bin).unwrap_err(),
+            GlbError::ClipTimes(0, 0, 1, 1.0, 2.0)
+        );
+
+        let (json, bin) = clip_document(
+            "VEC3",
+            &[0.0, f32::NAN],
+            &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            "translation",
+        );
+        let error = read_clip(&json, &bin).unwrap_err();
+        assert!(
+            matches!(error, GlbError::ClipTimes(0, 0, 1, time, _) if time.is_nan()),
+            "a NaN key is not a time: {error:?}"
+        );
+
+        let (json, bin) = clip_fixture();
+        let vec3_times = json.replace(r#""type":"SCALAR""#, r#""type":"VEC3""#);
+        assert_eq!(
+            read_clip(&vec3_times, &bin).unwrap_err(),
+            GlbError::ClipInput(0, 0, "VEC3 5126".into())
+        );
+
+        let (json, mut short) = clip_fixture();
+        short.truncate(4);
+        let error = read_clip(&json, &short).unwrap_err();
+        assert_eq!(error, GlbError::ClipKeyCount(0, 0, 1, 2));
+        assert!(error.to_string().contains("declares 2"), "{error}");
+
+        let (json, bin) = clip_document("VEC3", &[], &[], "translation");
+        let error = read_clip(&json, &bin).unwrap_err();
+        assert_eq!(error, GlbError::ClipEmpty(0, 0));
+    }
+
+    // A channel's output is the row its path wants — VEC3 f32 for translation
+    // and scale, VEC4 f32 for rotation — and there is one row a key. A VEC4
+    // translation and a VEC3 rotation are refused by name (the message names
+    // the path and the declared pair), and a value count that differs from the
+    // key count is refused with both numbers.
+    //
+    // MUT:clip-output-width-unchecked — skipping the declared pair reds the
+    // first two rows; MUT:clip-value-count-unchecked — dropping the count
+    // test reds the last row.
+    #[test]
+    fn a_channel_whose_output_does_not_match_its_path_is_refused_by_name() {
+        let (json, bin) = clip_document(
+            "VEC4",
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            "translation",
+        );
+        let error = read_clip(&json, &bin).unwrap_err();
+        assert_eq!(
+            error,
+            GlbError::ClipOutput(0, 0, "translation", "VEC4 5126".into())
+        );
+        assert!(
+            error.to_string().contains("VEC4 f32 for rotation"),
+            "{error}"
+        );
+
+        let (json, bin) = clip_document(
+            "VEC3",
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            "rotation",
+        );
+        let error = read_clip(&json, &bin).unwrap_err();
+        assert_eq!(
+            error,
+            GlbError::ClipOutput(0, 0, "rotation", "VEC3 5126".into())
+        );
+
+        let (json, bin) = clip_document("VEC3", &[0.0, 1.0], &[0.0, 0.0, 0.0], "translation");
+        let error = read_clip(&json, &bin).unwrap_err();
+        assert_eq!(error, GlbError::ClipValueCount(0, 0, 1, 2));
+        assert!(error.to_string().contains("1 values for 2 keys"), "{error}");
+    }
+
+    // The three paths each answer their own name — translation and scale
+    // read VEC3, rotation VEC4 — so a reader that folded two of them together
+    // is visible at parse.
+    //
+    // MUT:clip-path-folded — reading `scale` as Translation (or rotation as
+    // scale) reds a row.
+    #[test]
+    fn the_three_paths_each_read_their_own_name() {
+        let vec3 = [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let vec4 = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        for (path, kind, values, want) in [
+            ("translation", "VEC3", &vec3[..], ChannelPath::Translation),
+            ("scale", "VEC3", &vec3[..], ChannelPath::Scale),
+            ("rotation", "VEC4", &vec4[..], ChannelPath::Rotation),
+        ] {
+            let (json, bin) = clip_document(kind, &[0.0, 1.0], values, path);
+            let clips = read_clip(&json, &bin).unwrap();
+            assert_eq!(clips[0].channels[0].path, want, "{path}");
+            assert_eq!(clips[0].channels[0].path.name(), path, "{path}");
+        }
+    }
+
+    // What an empty file says: no `animations` key and an empty list both
+    // read no clips; a clip with no `channels` key is kept and poses nothing;
+    // a channel on a node with no name answers `#<index>` (the spelling `skin`
+    // and `morph` use); a clip with no `name` stays unnamed, so no document
+    // can choose it.
+    //
+    // MUT:gltf-clip-unnamed-node-dropped — answering the empty key for a node
+    // with no name reds the #0 assertion.
+    #[test]
+    fn an_empty_animation_list_and_an_unnamed_node_are_read_as_they_are() {
+        let none = parse_json(r#"{"asset":{"version":"2.0"}}"#).unwrap();
+        assert!(
+            read_animations(&none, &[]).unwrap().is_empty(),
+            "no animations key reads no clips"
+        );
+        let empty_list = parse_json(r#"{"animations":[]}"#).unwrap();
+        assert!(read_animations(&empty_list, &[]).unwrap().is_empty());
+        let no_channels = parse_json(r#"{"animations":[{"name":"Still"}]}"#).unwrap();
+        let clips = read_animations(&no_channels, &[]).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].name.as_deref(), Some("Still"));
+        assert!(
+            clips[0].channels.is_empty(),
+            "a clip with no channels poses nothing"
+        );
+
+        let (json, bin) = clip_fixture();
+        let unnamed_node = json.replace(r#""name":"arm-a""#, r#""name":"""#);
+        let clips = read_clip(&unnamed_node, &bin).unwrap();
+        assert_eq!(
+            clips[0].channels[0].target, "#0",
+            "a node the file gives no name answers by its index"
+        );
+
+        let unnamed_clip = json.replace(r#""name":"Walk","#, "");
+        assert_eq!(read_clip(&unnamed_clip, &bin).unwrap()[0].name, None);
+    }
+
+    // A clip field that is present and the wrong shape is refused by name,
+    // not quietly read as an empty animation list: a non-array `animations`,
+    // a non-array `channels`, a channel with no `target`, no `target.node`,
+    // no `sampler`, and a sampler with no `input` are each `Malformed` with
+    // the field that failed.
+    //
+    // MUT:clip-animations-malformed-defaulted — a non-array `animations`
+    // answered as no clips reds the first row.
+    #[test]
+    fn a_present_but_malformed_animation_field_is_refused_by_name() {
+        let cases = [
+            (r#"{"animations":{}}"#.to_owned(), "animations"),
+            (
+                r#"{"animations":[{"name":"A","channels":{}}]}"#.to_owned(),
+                "animation.channels",
+            ),
+            (
+                r#"{"animations":[{"name":"A","channels":[{"sampler":0}]}]}"#.to_owned(),
+                "channel.target",
+            ),
+            (
+                r#"{"animations":[{"name":"A","channels":[{"sampler":0,"target":{"path":"translation"}}]}]}"#.to_owned(),
+                "channel.target.node",
+            ),
+            (
+                r#"{"animations":[{"name":"A","channels":[{"target":{"node":0,"path":"translation"}}]}]}"#.to_owned(),
+                "channel.sampler",
+            ),
+            (
+                r#"{"nodes":[{"name":"a"}],"animations":[{"name":"A","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"output":1}]}]}"#.to_owned(),
+                "sampler.input",
+            ),
+        ];
+        for (json, field) in cases {
+            let error = read_clip(&json, &[]).unwrap_err();
+            assert_eq!(error, GlbError::Malformed(field), "{json}");
+            assert!(
+                error.to_string().contains(field),
+                "the message names {field}: {error}"
+            );
+        }
     }
 }
