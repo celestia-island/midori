@@ -21,6 +21,10 @@ Without `--out` a fixture means the file checked in for it:
 `sphere` is `scenes/light/metal.glb`, `dielectric` (metallic 0, roughness 0.75,
 a grey base) is `scenes/light/matte.glb`.
 
+`texture-external` is the one fixture whose glb names another file: its image
+is `{"uri": "albedo.png"}`, so the tool writes `albedo.png` beside the glb
+(and `--check` compares both).
+
 The sphere is UV-sphere geometry (no textures, so normals alone), with one
 material: `metallic = 1.0`, low roughness, a neutral base colour. That is the
 one material a `StandardMaterial` needs to show what an environment map is
@@ -61,6 +65,7 @@ FIXTURES = {
     "texture": "packages/midori-web/scenes/texture.glb",
     "texture-jpeg": "packages/midori-web/scenes/texture-jpeg.glb",
     "texture-factor": "packages/midori-web/scenes/texture-factor.glb",
+    "texture-external": "packages/midori-web/scenes/texture-external.glb",
     "pbr": "packages/midori-web/scenes/pbr.glb",
 }
 
@@ -90,9 +95,31 @@ def bytes_of(fixture: str) -> bytes:
         return build_texture_jpeg()
     if fixture == "texture-factor":
         return build_texture_factor()
+    if fixture == "texture-external":
+        return build_texture_external()
     if fixture == "pbr":
         return build_pbr()
     return build(metallic=0.0, roughness=0.75, base=0.55)
+
+
+#: The file the external-image fixture's glb names in its images[0].uri: a
+#: picture BESIDE the glb, not bytes inside it. The reader resolves it against
+#: the glb's own directory and fetches it as a separate request.
+EXTERNAL_IMAGE = "albedo.png"
+
+
+def companions(fixture: str) -> dict[str, bytes]:
+    """The files the tool writes BESIDE a fixture's glb, keyed by the name the
+    glb itself writes in images[].uri.
+
+    Only the external-image fixture has one; its JSON and this table spell the
+    same file name, so a --check compares the pair the page will actually
+    fetch. Every other fixture is a single file and answers an empty table.
+    """
+    if fixture == "texture-external":
+        return {EXTERNAL_IMAGE: png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel)}
+    return {}
+
 
 # The sphere, as a scene about a material wants it: fine enough that a
 # reflection bends across it, coarse enough to read by eye.
@@ -841,10 +868,17 @@ def png_rgba(width: int, height: int, texel) -> bytes:
 
 
 def texture_glb(
-    image: bytes, mime: str, factor: list[float] | None, material_name: str
+    image: bytes,
+    mime: str,
+    factor: list[float] | None,
+    material_name: str,
+    external: str | None = None,
 ) -> bytes:
     """The glTF binary with one base-colour texture: a quad, TEXCOORD_0, and an
-    image embedded in the BIN chunk.
+    image embedded in the BIN chunk — or, when `external` is a file name,
+    ``images[0] = {"uri": external}`` with no image bytes and no mimeType (the
+    shape external exporters write), and the image is the companion file that
+    name points at.
 
     The quad is two triangles in the XY plane wound so +Z is its front (the side
     a scene's camera looks from, as the skin fixture's is). `image` is the
@@ -868,8 +902,9 @@ def texture_glb(
         ("normals", b"".join(struct.pack("<3f", *v) for v in normals)),
         ("uvs", b"".join(struct.pack("<2f", *uv) for uv in uvs)),
         ("indices", b"".join(struct.pack("<H", i) for i in indices)),
-        ("image", image),
     ]
+    if external is None:
+        chunks.append(("image", image))
     binary = b""
     views: dict[str, dict[str, int]] = {}
     for name, payload in chunks:
@@ -926,7 +961,11 @@ def texture_glb(
         "samplers": [
             {"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}
         ],
-        "images": [{"bufferView": list(views).index("image"), "mimeType": mime}],
+        "images": (
+            [{"uri": external}]
+            if external is not None
+            else [{"bufferView": list(views).index("image"), "mimeType": mime}]
+        ),
         "accessors": [
             {
                 **accessor("positions", 5126, len(positions), "VEC3"),
@@ -947,7 +986,9 @@ def texture_glb(
                 "byteLength": views[name]["length"],
                 **({"target": target} if target is not None else {}),
             }
-            for name, target in zip(views, [34962, 34962, 34962, 34963, None])
+            for name, target in zip(
+                views, [34962, 34962, 34962, 34963] + ([None] if external is None else [])
+            )
         ],
         "buffers": [{"byteLength": len(binary)}],
     }
@@ -1005,6 +1046,25 @@ def build_texture_factor() -> bytes:
         "image/png",
         [0.5, 0.25, 0.75, 0.5],
         "textured-factor",
+    )
+
+
+def build_texture_external() -> bytes:
+    """The checker quad with its image written as a FILE BESIDE THE GLB.
+
+    `images[0]` is `{"uri": "albedo.png"}` — no `bufferView`, no `mimeType` —
+    and the BIN chunk holds the geometry alone, so a reader that only reads the
+    glb's bytes has no pixels here at all. Its companion is
+    `companions("texture-external")`, the same 8x8 checker `texture.glb`
+    embeds: a LINEAR sample at the quad's centre is still the average of two
+    red and two blue texels.
+    """
+    return texture_glb(
+        png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel),
+        "image/png",
+        None,
+        "textured-external",
+        external=EXTERNAL_IMAGE,
     )
 
 
@@ -1609,6 +1669,72 @@ def selftest() -> int:
             hashlib.sha256(build_texture_factor()).digest() == hashlib.sha256(factor_glb).digest(),
             "the factor fixture is byte for byte",
         )
+        # The external-image fixture: the same checker quad, but images[0] is
+        # `{"uri": "albedo.png"}` with no bufferView and no mimeType, so the pixel
+        # bytes live beside the glb and the reader must fetch them. The
+        # companion file is the name the uri writes, and --out writes it beside
+        # the glb it writes.
+        expect(
+            committed("texture-external")
+            == ROOT / "packages/midori-web/scenes/texture-external.glb",
+            "the external-image fixture is the web component's scenes/texture-external.glb",
+        )
+        external_glb = bytes_of("texture-external")
+        external_doc_len = struct.unpack("<I", external_glb[12:16])[0]
+        external_doc = json.loads(external_glb[20 : 20 + external_doc_len])
+        expect(
+            external_doc["images"] == [{"uri": "albedo.png"}],
+            "images[0] is the uri, with neither a bufferView nor a mimeType",
+        )
+        expect(
+            [view.get("target") for view in external_doc["bufferViews"]]
+            == [34962, 34962, 34962, 34963],
+            "the four vertex/index views and no image view",
+        )
+        external_binary = 20 + external_doc_len + 8
+        expect(
+            len(external_glb) - external_binary == external_doc["buffers"][0]["byteLength"],
+            "the BIN chunk is the geometry alone",
+        )
+        expect(
+            hashlib.sha256(build_texture_external()).digest()
+            == hashlib.sha256(external_glb).digest(),
+            "the external-image fixture is byte for byte",
+        )
+        companion = companions("texture-external")
+        expect(
+            list(companion) == ["albedo.png"],
+            "one companion, the name the glb's uri writes",
+        )
+        expect(
+            companion["albedo.png"]
+            == png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel),
+            "the companion is the checker the embedded fixture carries",
+        )
+        expect(companions("texture") == {}, "an embedded fixture has no companion")
+        written = Path(scratch) / "external.glb"
+        expect(
+            main(["texture-external", "--out", str(written)]) == EXIT_OK,
+            "the external fixture writes",
+        )
+        expect(written.read_bytes() == external_glb, "the glb is the bytes built")
+        expect(
+            (Path(scratch) / "albedo.png").read_bytes() == companion["albedo.png"],
+            "and the companion lands beside it",
+        )
+        expect(
+            main(["texture-external", "--out", str(written), "--check"]) == EXIT_OK,
+            "checking the written pair passes",
+        )
+        (Path(scratch) / "albedo.png").write_bytes(b"")
+        expect(
+            main(["texture-external", "--out", str(written), "--check"]) == EXIT_DIFFERS,
+            "a companion that differs fails the check",
+        )
+        expect(
+            main(["texture-external", "--out", str(written)]) == EXIT_OK,
+            "writing again restores both files",
+        )
         # The original texture fixture writes no baseColorFactor: it stays the
         # texture-only default the reader answers [1,1,1,1] for.
         expect(
@@ -1857,6 +1983,10 @@ def selftest() -> int:
         main(["texture-factor", "--check"]) == EXIT_OK,
         "the committed texture-factor.glb matches",
     )
+    expect(
+        main(["texture-external", "--check"]) == EXIT_OK,
+        "the committed texture-external.glb and albedo.png match",
+    )
     expect(main(["pbr", "--check"]) == EXIT_OK, "the committed pbr.glb matches")
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK
@@ -1885,7 +2015,11 @@ def write(path: Path, data: bytes, check: bool, check_mode: bool = False) -> int
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__ and __doc__.splitlines()[0])
     parser.add_argument("fixture", nargs="?", choices=sorted(FIXTURES), help="which fixture to write")
-    parser.add_argument("--out", type=Path, help="where to write it (default: the file checked in for the fixture)")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="where to write it (default: the file checked in for the fixture; companions go beside it)",
+    )
     parser.add_argument("--check", action="store_true", help="only say whether the file matches")
     parser.add_argument("--selftest", action="store_true", help="check the tool itself")
     arguments = parser.parse_args(argv)
@@ -1897,7 +2031,16 @@ def main(argv: list[str]) -> int:
     # With no `--out`, a fixture means its own checked-in file — which is how
     # `--check` audits what the tree carries.
     path = arguments.out if arguments.out is not None else committed(arguments.fixture)
-    return write(path, bytes_of(arguments.fixture), check=arguments.check)
+    outcome = write(path, bytes_of(arguments.fixture), check=arguments.check)
+    if outcome != EXIT_OK:
+        return outcome
+    # A fixture whose glb names an external file writes that file beside the
+    # glb (or checks it): one --out directory holds the pair a page fetches.
+    for name, data in companions(arguments.fixture).items():
+        outcome = write(path.parent / name, data, check=arguments.check)
+        if outcome != EXIT_OK:
+            return outcome
+    return outcome
 
 
 if __name__ == "__main__":

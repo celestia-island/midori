@@ -66,6 +66,45 @@ pub fn glb_url_of(document: &midori_scene::SceneDocument) -> Result<String, Stri
     Ok(named.first().cloned().unwrap_or_else(|| GLB_URL.to_owned()))
 }
 
+/// The URL an external image's `uri` names, resolved against the glb's own
+/// directory: the directory part of `glb_url` (everything up to and including
+/// its last `/`) followed by `uri`. A glb fetched as a bare file name
+/// (`cube.glb`) has no directory, so `uri` is already the page-relative path
+/// the glb itself is relative to.
+///
+/// `uri` is the checked relative path `gltf` recorded (no absolute path, no
+/// `..` segment, no scheme), so joining is the whole resolution: a glb at
+/// `glb/cube.glb` naming `albedo.png` fetches `glb/albedo.png`, and one at
+/// `cube.glb` fetches `albedo.png`.
+///
+/// The answer is CANONICAL, not a raw concatenation: `.`/`./` segments drop and
+/// repeated slashes fold, because a glTF may legitimately write `./albedo.png`
+/// and a page hook (`resource-rewrite`/`resource-provide`) keys on the URL it
+/// was told; two spellings of one file would otherwise be two keys. A `..`
+/// never reaches here (the glTF reader refused it by name).
+//
+// MUT:external-url-uri-only — returning `uri` alone reds the three dir cases
+// below; MUT:external-url-drops-slash — slicing up to `at` instead of past
+// it reds `glb/albedo.png` as `glbalbedo.png`; MUT:external-url-not-folded —
+// skipping the fold reds `glb/./albedo.png` and `glb//albedo.png`.
+pub fn external_url_of(glb_url: &str, uri: &str) -> String {
+    let joined = match glb_url.rfind('/') {
+        Some(at) => format!("{}{uri}", &glb_url[..=at]),
+        None => uri.to_owned(),
+    };
+    let mut folded = String::with_capacity(joined.len());
+    for segment in joined.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if !folded.is_empty() {
+            folded.push('/');
+        }
+        folded.push_str(segment);
+    }
+    folded
+}
+
 /// The crate manifest, which holds the `[package.metadata.tairitsu.assets]`
 /// table that ships the scene. Read from this crate's own manifest at compile
 /// time, so the test below pins what the packager will read, not a copy of it.
@@ -175,6 +214,77 @@ mod tests {
             "[[nodes]]\nid = \"sun\"\nkind = \"light.directional\"\n",
         ));
         assert_eq!(glb_url_of(&lamp).as_deref(), Ok(GLB_URL));
+    }
+
+    // An external image is a file beside the glb, not beside the page: its URL
+    // is the glb's directory plus its own relative `uri`, and a bare glb name
+    // leaves the uri as the page-relative path.
+    //
+    // MUT:external-url-uri-only — returning the uri alone reds every dir case;
+    // MUT:external-url-drops-slash — slicing at the last `/` instead of past
+    // it reds `glb/albedo.png` (it becomes `glbalbedo.png`).
+    #[test]
+    fn an_external_images_url_is_the_glbs_directory_plus_its_uri() {
+        assert_eq!(external_url_of("cube.glb", "albedo.png"), "albedo.png");
+        assert_eq!(
+            external_url_of("glb/cube.glb", "albedo.png"),
+            "glb/albedo.png"
+        );
+        assert_eq!(
+            external_url_of("glb/cube.glb", "textures/albedo.png"),
+            "glb/textures/albedo.png"
+        );
+        assert_eq!(external_url_of("a/b/c.glb", "x.png"), "a/b/x.png");
+        assert_eq!(
+            external_url_of("cube.glb", "textures/albedo.png"),
+            "textures/albedo.png"
+        );
+        // A glTF may spell the same file `./albedo.png` or with a doubled
+        // slash; the answer is canonical so a page hook keyed on the URL it
+        // was told matches whichever spelling the file chose.
+        assert_eq!(
+            external_url_of("glb/cube.glb", "./albedo.png"),
+            "glb/albedo.png"
+        );
+        assert_eq!(
+            external_url_of("glb/cube.glb", "textures//albedo.png"),
+            "glb/textures/albedo.png"
+        );
+        assert_eq!(external_url_of("cube.glb", "./albedo.png"), "albedo.png");
+    }
+
+    // The repository's external-image fixture: the scene names the glb, the
+    // glb's JSON names a file beside it, and both files are shipped by the same
+    // `scenes/` directory the manifest already copies. One claim in three
+    // places; a rename in any of them fails here rather than as a 404 at boot.
+    //
+    // MUT:external-fixture-uri-renamed — changing the glb's `uri` (say to
+    // `albedo2.png`) reds the JSON assertion; MUT:external-fixture-asset-moved —
+    // changing the scene's asset reds the glb assertion.
+    #[test]
+    fn the_external_fixture_names_a_glb_and_the_file_beside_it() {
+        let text = include_str!("../scenes/cube-texture-external.toml");
+        let document = midori_scene::SceneDocument::from_text(text).expect("the fixture parses");
+        assert_eq!(
+            glb_url_of(&document).as_deref(),
+            Ok("texture-external.glb"),
+            "the scene names the external-image glb"
+        );
+        assert_eq!(
+            external_url_of("texture-external.glb", "albedo.png"),
+            "albedo.png",
+            "the image is fetched beside the glb, which sits beside the page"
+        );
+        let glb = include_bytes!("../scenes/texture-external.glb");
+        let json = String::from_utf8_lossy(glb);
+        assert!(
+            json.contains(r#""images":[{"uri":"albedo.png"}]"#),
+            "the glb's images[0] is the uri the scene resolves"
+        );
+        assert!(
+            std::path::Path::new("scenes/albedo.png").is_file(),
+            "the image is in scenes/, the directory the packager copies"
+        );
     }
 
     // The two documents this component cannot draw are refused by name rather
