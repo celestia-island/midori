@@ -2302,7 +2302,7 @@ mod tests {
         let slots = [
             (1, 0x8058u32, [0u8, 64, 128, 255]),
             (2, 0x8058, [128, 128, 255, 255]),
-            (3, 0x8058, [64, 64, 64, 255]),
+            (3, 0x8058, [64, 32, 64, 255]),
             (4, 0x8c43, [0, 255, 0, 255]),
         ];
         for (slot, format, texel) in slots {
@@ -2344,6 +2344,44 @@ mod tests {
     // MUT:draw-normal-scale-defaulted / MUT:draw-occlusion-strength-defaulted
     // / MUT:draw-emissive-factor-defaulted — uploading the glTF default for
     // the scale / strength / emissive factor reds those assertions.
+
+    // A material that writes the metallic/roughness FACTORS but no map is a
+    // common glTF shape, and its pair must reach the uniforms whole. The one
+    // fixture that writes factors without a map (`texture.glb`) writes the
+    // document's own 0.0/0.8, so a gate that demanded a texture before using
+    // the pair would stay green. This test hands the uploader a pair of
+    // 1.0/0.2 with no texture and asserts the uniforms see it, not the
+    // document's values.
+    //
+    // MUT:draw-factors-need-a-texture — gating the pair on `texture.is_some()`
+    // reds the two assertions.
+    #[test]
+    fn a_gltf_material_that_writes_only_the_factors_reaches_the_uniforms() {
+        let r = recorder::Recorder::default();
+        let program = Program::link(&r).unwrap();
+        let model = crate::gltf::read_glb(include_bytes!("../scenes/pbr.glb")).unwrap();
+        let pair = crate::gltf::MetallicRoughness {
+            texture: None,
+            metallic_factor: 1.0,
+            roughness_factor: 0.2,
+        };
+        let material = MeshMaterial {
+            metallic_roughness: Some(&pair),
+            ..material_of(&model)
+        };
+        let gpu = MeshOnGpu::upload(&r, &model.mesh, &material);
+        let frame = frame_of(&std::fs::read_to_string("scenes/cube-pbr.toml").unwrap());
+        assert_eq!(frame.draws[0].metallic, 0.0, "the document writes none");
+        assert_eq!(frame.draws[0].roughness, 0.8, "the document's default");
+        draw_frame(&r, &program, &frame, &[("pbr.glb", &gpu)]);
+        assert_eq!(
+            uniform_1f_uploads(&r, program.metallic),
+            vec![1.0],
+            "the file's factor wins over the document with no map in sight"
+        );
+        assert_eq!(uniform_1f_uploads(&r, program.roughness), vec![0.2]);
+    }
+
     #[test]
     fn a_gltf_material_pbr_pair_reaches_the_uniforms() {
         let r = recorder::Recorder::default();

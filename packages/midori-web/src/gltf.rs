@@ -1,7 +1,8 @@
 //! The smallest glTF 2.0 binary reader that draws something: one mesh, one
 //! primitive, `POSITION` / `NORMAL` / `TEXCOORD_0` / u16-or-u32 indices, up to
 //! [`MAX_MORPH`] morph targets, one skin of at most [`MAX_JOINTS`] joints, and
-//! one base-colour PNG or JPEG embedded in the file.
+//! a material's five texture slots (base colour, metallic-roughness, normal,
+//! occlusion, emissive) as PNG or JPEG embedded in the file.
 //!
 //! Why not a crate: `gltf` pulls `gltf-json` and a hundred types this never
 //! names, and the whole point of this crate is a closure that compiles on
@@ -85,11 +86,14 @@
 //!   2.0's metallic-roughness section). `metallicFactor` (default 1.0) and
 //!   `roughnessFactor` (default 1.0) multiply those two channels; with no
 //!   texture they are the surface's metallic and roughness themselves. The
-//!   pair is `None` when the material names neither a texture nor a factor,
-//!   where a draw keeps the document's `metallic`/`roughness` channels — the
-//!   values a material-less glb (the component's own cube) has always drawn
-//!   with. A material with both omitted keeps glTF's defaults, which is what
-//!   `native = true` draws.
+//!   pair takes glTF's 1.0/1.0 defaults for whichever factor the file leaves
+//!   out, and is `Some` for EVERY material that exists — a material naming only
+//!   a base colour gets 1.0/1.0, as glTF says. The pair is `None` only for a
+//!   file with NO material at all, where the draw keeps the document's
+//!   `metallic`/`roughness` (0.0/0.8): the component's own cube has no
+//!   material, so every scene drawn before this slice draws the same picture,
+//!   and the fixtures that predate it write 0.0/0.8 explicitly, so they do
+//!   too.
 //! - `normalTexture` — linear tangent-space normals, with `scale` (default
 //!   1.0) multiplying the texel's x/y before the normal is renormalised.
 //! - `occlusionTexture` — linear, the R channel is the occlusion, with
@@ -1334,13 +1338,15 @@ fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, 
         )?);
     }
     // The metallic-roughness pair: glTF's 1.0 defaults for whichever factor the
-    // file leaves out, and `None` when it names neither the texture nor a
-    // factor — where the document's `metallic`/`roughness` stay the draw's
-    // (the cube has no material at all; see the module docs).
+    // file leaves out. A material that exists ALWAYS answers a pair (glTF's
+    // defaults when it writes none); the pair stays `None` only for a file
+    // with no material at all, where the document's `metallic`/`roughness`
+    // remain the draw's (the cube). Here `material_read` exists, so the pair
+    // is always Some.
     let metallic = number_of(pbr, "metallicFactor", "metallicFactor")?;
     let roughness = number_of(pbr, "roughnessFactor", "roughnessFactor")?;
     let metallic_roughness = pbr.and_then(|pbr| pbr.get("metallicRoughnessTexture"));
-    if metallic_roughness.is_some() || metallic.is_some() || roughness.is_some() {
+    {
         let texture = match metallic_roughness {
             Some(reference) => Some(read_texture_slot(
                 json,
@@ -4302,7 +4308,7 @@ mod tests {
         let occlusion = model.occlusion_texture.unwrap();
         assert_eq!(occlusion.strength, 0.75);
         assert_eq!((occlusion.texture.width, occlusion.texture.height), (1, 1));
-        assert_eq!(occlusion.texture.pixels, vec![64, 64, 64, 255]);
+        assert_eq!(occlusion.texture.pixels, vec![64, 32, 64, 255]);
         let emissive = model.emissive_texture.unwrap();
         assert_eq!((emissive.width, emissive.height), (1, 1));
         assert_eq!(emissive.pixels, vec![0, 255, 0, 255]);
@@ -4333,11 +4339,20 @@ mod tests {
                 roughness_factor: 0.8,
             })
         );
-        // Removing both factors from the material leaves the pair to the
-        // document.
+        // Removing both factors from a material that still exists answers
+        // glTF's 1.0/1.0 — not the document's pair: only a file with no
+        // material at all hands the pair to the document.
         let bytes = texture_json(r#","metallicFactor":0.0,"roughnessFactor":0.8"#, "");
         let model = read_glb(&bytes).unwrap();
-        assert_eq!(model.metallic_roughness, None);
+        assert_eq!(
+            model.metallic_roughness,
+            Some(MetallicRoughness {
+                texture: None,
+                metallic_factor: 1.0,
+                roughness_factor: 1.0,
+            }),
+            "a material with no pair takes glTF's defaults"
+        );
         assert!(model.texture.is_some(), "the base colour is still read");
         assert_eq!(model.normal_texture, None);
         assert_eq!(model.occlusion_texture, None);
@@ -4448,8 +4463,14 @@ mod tests {
             );
             let model = read_glb(&bytes).unwrap();
             assert!(model.texture.is_none(), "this file names no base colour");
+            // A material that exists always answers a metallic-roughness pair
+            // (glTF's 1.0/1.0 when it names none), so count the pair's TEXTURE
+            // — the slot the loop reached — beside the other three.
             assert_eq!(
-                model.metallic_roughness.is_some() as usize
+                model
+                    .metallic_roughness
+                    .as_ref()
+                    .is_some_and(|pair| pair.texture.is_some()) as usize
                     + model.normal_texture.is_some() as usize
                     + model.occlusion_texture.is_some() as usize
                     + model.emissive_texture.is_some() as usize,

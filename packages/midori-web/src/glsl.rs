@@ -219,6 +219,13 @@ void main() {
     // the world position and UV (dFdx/dFdy, OpenGL ES Shading Language 3.00
     // §8.9) — the files carry no TANGENT attribute. A zero-area derivative
     // leaves the vertex normal alone rather than normalising nothing.
+    //
+    // The green channel is flipped into the frame's -B: glTF 2.0 normal maps
+    // are OpenGL-convention (+Y up) and the file's rows run top-down with v =
+    // 0 at the image's top, so +dP/dv points DOWN the image — the negative of
+    // the +Y the texel's green means. Without the sign a bump reads as a dent
+    // (measured on a flat quad: dFdx(p)=X, dFdy(p)=Y, dFdx(uv)=(1,0),
+    // dFdy(uv)=(0,-1) gives B = -Y while glTF's +Y is +Y).
     if (u_has_normal_texture == 1) {
         vec3 dp1 = dFdx(v_world);
         vec3 dp2 = dFdy(v_world);
@@ -231,7 +238,7 @@ void main() {
         float area = max(dot(tangent, tangent), dot(bitangent, bitangent));
         if (area > 0.0) {
             float inv_max = inversesqrt(area);
-            mat3 tbn = mat3(tangent * inv_max, bitangent * inv_max, n);
+            mat3 tbn = mat3(tangent * inv_max, -bitangent * inv_max, n);
             vec3 sampled = texture(u_normal_texture, v_uv).xyz * 2.0 - 1.0;
             n = normalize(tbn * vec3(sampled.xy * u_normal_scale, sampled.z));
         }
@@ -484,8 +491,17 @@ mod tests {
             assert!(FRAGMENT.contains(term), "missing {term:?}");
         }
         assert!(
-            FRAGMENT.contains("mat3(tangent * inv_max, bitangent * inv_max, n)"),
-            "the TBN frame is made orthonormal before the rotation"
+            FRAGMENT.contains("mat3(tangent * inv_max, -bitangent * inv_max, n)"),
+            "the TBN frame is made orthonormal, with the green channel into -dP/dv"
+        );
+        // glTF 2.0 normal maps are OpenGL-convention (+Y up) and the file's rows
+        // run top-down with v = 0 at the image top, so +dP/dv points DOWN the
+        // image: the frame's second axis must be NEGATED or a bump reads as a
+        // dent. Dropping the minus (MUT:glsl-normal-green-flipped) reds the line
+        // above.
+        assert!(
+            !FRAGMENT.contains("mat3(tangent * inv_max, bitangent * inv_max, n)"),
+            "the green channel is flipped into the frame's -B"
         );
         assert!(
             FRAGMENT.contains("if (area > 0.0) {"),

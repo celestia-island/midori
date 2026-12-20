@@ -854,7 +854,10 @@ def texture_glb(
     The sampler asks for LINEAR_MIPMAP_LINEAR minification (so the upload has to
     generate a mip chain), CLAMP_TO_EDGE wrapping and LINEAR magnification. The
     material's metallic and roughness factors are written as a plain dielectric
-    even though this renderer reads them from the document, not from the file.
+    (0.0/0.8) — the component's own document defaults, so a file that names
+    them draws exactly what the document already said and no scene from before
+    the PBR slice drifts. The pair IS read from the file (that is the slice);
+    these values merely happen to equal the document's.
     """
     positions = [(-1.0, -1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0)]
     normals = [(0.0, 0.0, 1.0)] * 4
@@ -1012,7 +1015,10 @@ def build_texture_factor() -> bytes:
 #: carries, so the same purple lands at the quad's centre.
 PBR_METALLIC_ROUGHNESS = (0, 64, 128, 255)
 PBR_NORMAL = (128, 128, 255, 255)
-PBR_OCCLUSION = (64, 64, 64, 255)
+# The occlusion texel sums differently from the metallic-roughness one
+# (415 vs 447): the recorder tells slots apart by byte-sum, so two slots
+# sharing a sum would let their uploads be swapped unnoticed.
+PBR_OCCLUSION = (64, 32, 64, 255)
 PBR_EMISSIVE = (0, 255, 0, 255)
 
 
