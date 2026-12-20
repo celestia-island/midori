@@ -4,7 +4,7 @@ Le dépôt se vérifie lui-même en deux moitiés. La porte est la moitié rapid
 clippy, tests unitaires, la vérification de licence et l'auto-test de chaque outil
 sous `tools/`. Rien n'y exécute le binaire. La passe de vérification est la moitié
 lente :
-`tools/verify.py` tient 162 voies qui exécutent le vrai binaire, et imprime ce que
+`tools/verify.py` tient 166 voies qui exécutent le vrai binaire, et imprime ce que
 chacune a dit et combien de temps elle a pris.
 
 Le partage existe parce que les deux moitiés voient des choses différentes.

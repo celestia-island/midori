@@ -76,4 +76,7 @@ extra-public-dirs = ["scenes"]
 
 [package.metadata.tairitsu.build]
 target = "component"
-output-dir = "dist"
+# Under target/ like every other build artifact: the browser lanes in
+# tools/verify.py load the bundle from here, and `tairitsu build` resolves this
+# relative to this crate's manifest directory.
+output-dir = "../../target/web"

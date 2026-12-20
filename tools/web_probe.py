@@ -11,16 +11,29 @@ preserved, and every read from another task came back [0, 0, 0, 0] (measured).
 Background #0b1020 is about (1, 1, 4) on the canvas; a lit cube is well above
 that, and a loop that runs puts the counter up while the probe watches.
 
-Usage: python3 tools/web_probe.py --dist <dist dir> [--port 0]
+The page always fetches its scene under the fixed name `cube.toml`
+(`asset::SCENE_URL`): the packager copies the whole `scenes/` directory flat
+into the dist, so `--scene` names the file the probe serves under that name —
+one bundle, every scene, without a page-side URL parameter that tairitsu does
+not expose yet. The expectations are the facts the glb behind each scene
+carries: `--expect-texture` (the base-colour texture it uploaded, or the
+`none` fallback), `--expect-joints` (the skin's joint count), `--expect-clip`
+(the clip the document asked the file to play) and `--expect-pose` (whether
+the clip's translation channel moved between the two samples).
+
+Usage: python3 tools/web_probe.py --dist <dist dir> [--port 0] [--scene NAME]
+       python3 tools/web_probe.py --dist <dist dir> --expect-texture 8x8
        python3 tools/web_probe.py --selftest
 Exit codes: 0 the cube is on the canvas and the loop runs, 1 not, 2 could not run.
 """
 from __future__ import annotations
 
 import argparse
+import functools
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -98,6 +111,108 @@ def verdict_clock(before, after):
         return EXIT_OK, f"clock: {before:.3f} -> {after:.3f}"
     return EXIT_FAILED, f"clock did not advance: {before} -> {after}"
 
+
+# A texture size as the component publishes it: `WxH`, both positive, no spaces.
+TEXTURE_SIZE = re.compile(r"[1-9][0-9]*x[1-9][0-9]*")
+
+
+def parse_texture_want(value: str) -> str:
+    """Validate an `--expect-texture` argument: none, any or WxH."""
+    if value in ("none", "any") or TEXTURE_SIZE.fullmatch(value) is not None:
+        return value
+    raise argparse.ArgumentTypeError("expected none, any or WxH (e.g. 8x8)")
+
+
+def verdict_texture(got, want):
+    """`data-texture` against what the glb's base-colour slot must answer.
+
+    The component publishes `none` for the 1x1 white fallback a textureless glb
+    binds and `WxH` for the image it uploaded and sampled. `want` is `none`,
+    `any` (a texture arrived, at whatever size) or the exact size the fixture
+    carries. All three shapes have a red case below: a probe whose expectation
+    cannot contradict the attribute guards nothing.
+    """
+    got = (got or "").strip()
+    has_size = TEXTURE_SIZE.fullmatch(got) is not None
+    if want == "none":
+        if got == "none":
+            return EXIT_OK, "texture: none (the fallback a textureless glb binds)"
+        return EXIT_FAILED, f"texture: wanted none, the canvas reads {got!r}"
+    if want == "any":
+        if has_size:
+            return EXIT_OK, f"texture: {got} arrived"
+        return EXIT_FAILED, f"texture: wanted a texture, the canvas reads {got!r}"
+    if TEXTURE_SIZE.fullmatch(want) is None:
+        return EXIT_FAILED, f"texture: invalid expectation {want!r}"
+    if got == want:
+        return EXIT_OK, f"texture: {got}"
+    return EXIT_FAILED, f"texture: wanted {want}, the canvas reads {got!r}"
+
+
+def verdict_joints(got, want):
+    """`data-joints` against the number of joints the glb's skin has.
+
+    Zero for a file with no skin, the count for a skinned one. Reading the
+    attribute is how the lane tells "the skinned file arrived" from "the cube
+    drew" — the palette itself is what the picture proves.
+    """
+    if isinstance(want, bool) or not isinstance(want, int) or want < 0:
+        return EXIT_FAILED, f"joints: invalid expectation {want!r}"
+    try:
+        count = int(got)
+    except (TypeError, ValueError):
+        return EXIT_FAILED, f"joints: the canvas reads {got!r}, not a count"
+    if count == want:
+        return EXIT_OK, f"joints: {count}"
+    return EXIT_FAILED, f"joints: wanted {want}, the canvas reads {count}"
+
+
+def verdict_clip(got, want):
+    """`data-clip` against the clip the document asked the file to play.
+
+    `want` is `any` (some clip is playing), the exact clip name, or `-` for
+    no clip at all. An empty attribute is what all three "nothing plays" cases
+    publish: the file carries no animation, the document names none, or the
+    name it asks for is not in the file (native and the component both draw
+    the bind pose then).
+    """
+    got = (got or "").strip()
+    if want == "-":
+        if got == "":
+            return EXIT_OK, "clip: none"
+        return EXIT_FAILED, f"clip: wanted none, the canvas reads {got!r}"
+    if want == "any":
+        if got:
+            return EXIT_OK, f"clip: {got}"
+        return EXIT_FAILED, "clip: wanted a clip, the canvas reads nothing"
+    if not want:
+        return EXIT_FAILED, "clip: invalid expectation ''"
+    if got == want:
+        return EXIT_OK, f"clip: {got}"
+    return EXIT_FAILED, f"clip: wanted {want}, the canvas reads {got!r}"
+
+
+def verdict_pose(before, after, want="moves"):
+    """The clip's translation channel across two samples: moves / still / empty.
+
+    `data-pose` is the position the played clip's translation channel speaks
+    for at this instant, empty when no channel covers a translation. The call
+    the lanes make asks for movement — `verdict_pose(before, after)` — and a
+    run that must hold its last key passes `want="still"`. An empty reading is
+    never an answer to an expectation: no translation channel at all is a
+    different thing from one that held still.
+    """
+    if want not in ("moves", "still"):
+        return EXIT_FAILED, f"pose: invalid expectation {want!r}"
+    before = list(before or [])
+    after = list(after or [])
+    if not before or not after:
+        return EXIT_FAILED, f"pose: empty (before {before}, after {after})"
+    outcome = "moves" if before != after else "still"
+    if outcome == want:
+        return EXIT_OK, f"pose: {outcome} {before} -> {after}"
+    return EXIT_FAILED, f"pose: wanted {want}, the clip answered {outcome} ({before} -> {after})"
+
 def selftest() -> int:
     """The verdict negative controls, without a browser."""
     green = {"canvas": True, "gl": True, "published": [148, 148, 148], "frames": 6}
@@ -173,7 +288,110 @@ def selftest() -> int:
         if got != want:
             print(f"selftest: track count={count} {before}->{after}: wanted {want}, got {got} ({line})", file=sys.stderr)
             return EXIT_ENV
-    print(f"web_probe selftest: {len(cases) + len(loops) + len(clocks) + len(tracks)} verdicts checked")
+    # The published attribute verdicts: each expectation shape has a pass and
+    # at least one contradiction that has to come back EXIT_FAILED.
+    textures = [
+        ("none", "none", EXIT_OK),
+        ("4x4", "any", EXIT_OK),
+        ("8x8", "8x8", EXIT_OK),
+        # The fallback where a texture was asked for, a texture where the
+        # fallback was expected, the wrong size, an attribute that is neither,
+        # and an expectation that is not one of the three shapes.
+        ("none", "8x8", EXIT_FAILED),
+        ("8x8", "none", EXIT_FAILED),
+        ("8x8", "16x16", EXIT_FAILED),
+        ("none", "any", EXIT_FAILED),
+        ("", "any", EXIT_FAILED),
+        (None, "none", EXIT_FAILED),
+        ("8x8", "8X8", EXIT_FAILED),
+    ]
+    for got, want, expected in textures:
+        code, line = verdict_texture(got, want)
+        if code != expected:
+            print(f"selftest: texture {got!r} vs {want!r}: wanted {expected}, got {code} ({line})", file=sys.stderr)
+            return EXIT_ENV
+        if code == EXIT_FAILED and not line.strip():
+            print(f"selftest: texture {got!r} vs {want!r}: failed without a reason", file=sys.stderr)
+            return EXIT_ENV
+    joints = [
+        ("2", 2, EXIT_OK),
+        (0, 0, EXIT_OK),
+        # The count missing, zero where the skin should be, a count where the
+        # file has no skin, a non-count, and a negative expectation.
+        ("0", 2, EXIT_FAILED),
+        (2, 0, EXIT_FAILED),
+        ("two", 2, EXIT_FAILED),
+        (None, 0, EXIT_FAILED),
+        (2, -1, EXIT_FAILED),
+    ]
+    for got, want, expected in joints:
+        code, line = verdict_joints(got, want)
+        if code != expected:
+            print(f"selftest: joints {got!r} vs {want!r}: wanted {expected}, got {code} ({line})", file=sys.stderr)
+            return EXIT_ENV
+        if code == EXIT_FAILED and not line.strip():
+            print(f"selftest: joints {got!r} vs {want!r}: failed without a reason", file=sys.stderr)
+            return EXIT_ENV
+    clips = [
+        ("slide", "slide", EXIT_OK),
+        ("slide", "any", EXIT_OK),
+        ("", "-", EXIT_OK),
+        # No clip where a name was asked for, a clip where none was expected,
+        # nothing where "any" was asked for, another name, and an empty
+        # expectation that is not a name.
+        ("", "slide", EXIT_FAILED),
+        ("slide", "-", EXIT_FAILED),
+        ("", "any", EXIT_FAILED),
+        ("grow", "slide", EXIT_FAILED),
+        ("slide", "", EXIT_FAILED),
+    ]
+    for got, want, expected in clips:
+        code, line = verdict_clip(got, want)
+        if code != expected:
+            print(f"selftest: clip {got!r} vs {want!r}: wanted {expected}, got {code} ({line})", file=sys.stderr)
+            return EXIT_ENV
+        if code == EXIT_FAILED and not line.strip():
+            print(f"selftest: clip {got!r} vs {want!r}: failed without a reason", file=sys.stderr)
+            return EXIT_ENV
+    poses = [
+        # The two-argument call the lane makes asks for movement.
+        ([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], None, EXIT_OK),
+        ([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], "moves", EXIT_OK),
+        # Sitting still where the clip should move, nothing read on either or
+        # one side, and movement where a hold was expected: every one is red.
+        ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], "moves", EXIT_FAILED),
+        ([], [], "moves", EXIT_FAILED),
+        ([1.0, 0.0, 0.0], [], "moves", EXIT_FAILED),
+        ([], [2.0, 0.0, 0.0], "moves", EXIT_FAILED),
+        ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], "still", EXIT_OK),
+        ([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], "still", EXIT_FAILED),
+        ([], [], "still", EXIT_FAILED),
+        ([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], "bogus", EXIT_FAILED),
+    ]
+    for before, after, want, expected in poses:
+        code, line = verdict_pose(before, after) if want is None else verdict_pose(before, after, want)
+        if code != expected:
+            print(f"selftest: pose {before}->{after} want={want}: wanted {expected}, got {code} ({line})", file=sys.stderr)
+            return EXIT_ENV
+        if code == EXIT_FAILED and not line.strip():
+            print(f"selftest: pose {before}->{after} want={want}: failed without a reason", file=sys.stderr)
+            return EXIT_ENV
+    # The CLI's texture expectation parser has to refuse what it does not
+    # understand: a typo in a lane's --expect-texture must not silently become
+    # a comparison against a string no attribute ever takes.
+    bad_textures = ["", "none!", "8X8", "0x0", "8x8x8"]
+    for bad in bad_textures:
+        try:
+            parse_texture_want(bad)
+            rejected = False
+        except argparse.ArgumentTypeError:
+            rejected = True
+        if not rejected:
+            print(f"selftest: parse_texture_want accepted {bad!r}", file=sys.stderr)
+            return EXIT_ENV
+    print(
+        f"web_probe selftest: {len(cases) + len(loops) + len(clocks) + len(tracks) + len(textures) + len(joints) + len(clips) + len(poses) + len(bad_textures)} verdicts checked"
+    )
     return EXIT_OK
 
 
@@ -206,10 +424,31 @@ def wait_healthy(base: str, timeout: float) -> None:
     raise RuntimeError(f"shirabe at {base} never became healthy")
 
 
-def serve(directory: str, port: int) -> http.server.ThreadingHTTPServer:
-    def handler(*a, **k):  # noqa: ANN001, ANN002, ANN003
-        return http.server.SimpleHTTPRequestHandler(*a, directory=directory, **k)
+# The fixed URL the component fetches its scene from (asset::SCENE_URL).
+SCENE_URL = "cube.toml"
 
+
+def serve(
+    directory: str, port: int, scene: bytes | None = None
+) -> http.server.ThreadingHTTPServer:
+    """Serve the dist, answering the scene URL with `scene` when the probe chose one.
+
+    The component always asks for `cube.toml`; answering that request with the
+    chosen scene leaves the dist untouched and lets one bundle drive every
+    scene document the packager copied into it.
+    """
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - the stdlib method name
+            if scene is not None and self.path.split("?", 1)[0] == "/" + SCENE_URL:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/toml")
+                self.send_header("Content-Length", str(len(scene)))
+                self.end_headers()
+                self.wfile.write(scene)
+                return
+            super().do_GET()
+
+    handler = functools.partial(Handler, directory=directory)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -240,6 +479,22 @@ PROBE = r"""
     // How many tracks the document carries: an empty `track` means 'no
     // track' only when this is 0.
     trackCount: Number(canvas.getAttribute('data-tracks') || 0),
+    // The base-colour texture the glb carried: `WxH` or 'none' for the 1x1
+    // white fallback a textureless glb binds.
+    texture: canvas.getAttribute('data-texture'),
+    // How many joints the loaded glb's skin has: 0 for a file with no skin.
+    joints: Number(canvas.getAttribute('data-joints') || 0),
+    // The clip the document asked the file to play: empty when nothing plays.
+    clip: canvas.getAttribute('data-clip') || '',
+    // The translation the clip speaks for at this instant, empty when no
+    // channel covers a translation. An empty attribute is `[]` here, not
+    // `[0]` — `''.split(',')` would turn "nothing" into a position.
+    pose: (canvas.getAttribute('data-pose') || '').split(',').filter((s) => s !== '').map(Number),
+    // The frame the tracks read, beside the clock: a `clock = "frame"` scene
+    // answers this number, and the two tell which clock a scene is on.
+    frame: Number(canvas.getAttribute('data-frame') || 0),
+    // The state the anim machine is in: empty when the document has none.
+    state: canvas.getAttribute('data-state') || '',
     error: canvas.getAttribute('data-error'),
   };
 })()
@@ -253,6 +508,33 @@ def main() -> int:
     parser.add_argument("--shirabe-bin", default="shirabe")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument(
+        "--scene",
+        metavar="NAME",
+        help="scene TOML inside --dist to serve as cube.toml (default: the dist's own cube.toml)",
+    )
+    parser.add_argument(
+        "--expect-texture",
+        type=parse_texture_want,
+        metavar="{none,any,WxH}",
+        help="what data-texture must say: the fallback, any size, or exactly WxH",
+    )
+    parser.add_argument(
+        "--expect-joints",
+        type=int,
+        metavar="N",
+        help="what data-joints must say: the skin's joint count",
+    )
+    parser.add_argument(
+        "--expect-clip",
+        metavar="{any,NAME,-}",
+        help="what data-clip must say; - means no clip plays",
+    )
+    parser.add_argument(
+        "--expect-pose",
+        choices=("moves", "still"),
+        help="what the clip's translation channel must do between the two samples",
+    )
     # A scene with an `anim.track` slides its model, so the centre of the frame
     # is background at some instants and not at others. The clock proof is what
     # matters there; requiring a lit centre would make a moving scene look
@@ -274,8 +556,16 @@ def main() -> int:
     if not os.path.isfile(os.path.join(dist, "index.html")):
         print(f"could not run: no index.html under {dist}", file=sys.stderr)
         return EXIT_ENV
+    scene_bytes = None
+    if args.scene is not None:
+        scene_path = os.path.join(dist, args.scene)
+        if not os.path.isfile(scene_path):
+            print(f"could not run: no {args.scene} under {dist}", file=sys.stderr)
+            return EXIT_ENV
+        with open(scene_path, "rb") as handle:
+            scene_bytes = handle.read()
 
-    server = serve(dist, free_port())
+    server = serve(dist, free_port(), scene_bytes)
     page_port = server.server_address[1]
     debug_port = args.port or free_port()
     base = f"http://127.0.0.1:{debug_port}"
@@ -342,7 +632,35 @@ def main() -> int:
             int(last.get("trackCount") or 0), track_before, track_after
         )
         print(line, file=sys.stderr)
-        return EXIT_OK if code == EXIT_OK else EXIT_FAILED
+        if code != EXIT_OK:
+            return EXIT_FAILED
+        # The facts about the file that arrived, each judged only when the lane
+        # asked for it: what base-colour texture it uploaded (or the fallback),
+        # how many skin joints it carries, which clip is playing, and what the
+        # clip's translation channel read at the two samples.
+        if args.expect_texture is not None:
+            code, line = verdict_texture(last.get("texture"), args.expect_texture)
+            print(line, file=sys.stderr)
+            if code != EXIT_OK:
+                return EXIT_FAILED
+        if args.expect_joints is not None:
+            code, line = verdict_joints(last.get("joints"), args.expect_joints)
+            print(line, file=sys.stderr)
+            if code != EXIT_OK:
+                return EXIT_FAILED
+        if args.expect_clip is not None:
+            code, line = verdict_clip(last.get("clip"), args.expect_clip)
+            print(line, file=sys.stderr)
+            if code != EXIT_OK:
+                return EXIT_FAILED
+        if args.expect_pose is not None:
+            code, line = verdict_pose(
+                last.get("pose"), after_probe.get("pose"), args.expect_pose
+            )
+            print(line, file=sys.stderr)
+            if code != EXIT_OK:
+                return EXIT_FAILED
+        return EXIT_OK
     finally:
         # Reap the whole process tree: shirabe spawns Chromium, and a terminate
         # of the parent alone has left orphans behind on this host before.
