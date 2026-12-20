@@ -6149,6 +6149,41 @@ mod tests {
     // the "extension names image 1" case; MUT:ext-webp-base-source-first —
     // preferring a written base `source` over the extension reds the
     // both-sources case.
+
+    // The committed `EXT_texture_webp` fixture — not a glb built in memory —
+    // names its WebP in the extension and a PNG as the base `source`: the file
+    // a page would ship must decode through the same chain the synthetic cases
+    // above pin, and the extension's image (the four-colour WebP) must be what
+    // the draw samples, not the fallback's single colour.
+    //
+    // MUT:fixture-ext-webp-unread — pointing the fixture's extension at image 1
+    // (the PNG) reds the quadrant assertions; MUT:fixture-ext-webp-fallback —
+    // dropping the extension reds them the same way (the base source draws).
+    #[test]
+    fn the_committed_extension_fixture_draws_the_webp_not_the_fallback() {
+        let model = read_glb(include_bytes!("../scenes/texture-webp-ext.glb")).unwrap();
+        let texture = model.texture.expect("the material names a texture");
+        assert_eq!((texture.width, texture.height), (4, 4), "the WebP is 4x4");
+        let texel = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 4 + x) * 4;
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&texture.pixels[at..at + 4]);
+            out
+        };
+        assert_eq!(texel(0, 0), [255, 0, 0, 255], "top-left quadrant is red");
+        assert_eq!(texel(3, 0), [0, 255, 0, 255], "top-right is green");
+        assert_eq!(texel(0, 3), [0, 0, 255, 255], "bottom-left is blue");
+        assert_eq!(texel(3, 3), [255, 255, 255, 255], "bottom-right is white");
+        assert!(
+            !texture
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .contains(&[10, 20, 30, 255]),
+            "drawing the PNG fallback would put its single colour in every texel"
+        );
+    }
+
     #[test]
     fn the_webp_extension_names_the_image_the_texture_draws() {
         let fallback = png_of(2, 2, 0, |_, _| [10, 20, 30, 255]);

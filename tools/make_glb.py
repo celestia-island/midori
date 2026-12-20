@@ -864,6 +864,8 @@ KTX2_IDENTIFIER = bytes.fromhex("ab4b5458203230bb0d0a1a0a")
 #: `WEBP_4X4` is (those are pure red, green, blue and white), so a reader that
 #: drew the fallback cannot be mistaken for one that drew the extension's image.
 WEBP_FALLBACK_TEXEL = (10, 20, 30, 255)
+
+
 def _png_chunk(kind: bytes, data: bytes) -> bytes:
     """One PNG chunk: length, type, data, and the standard CRC."""
     crc = zlib.crc32(kind + data) & 0xFFFFFFFF
@@ -1210,6 +1212,7 @@ def build_texture_ktx2_basisu() -> bytes:
             "extensions": {"KHR_texture_basisu": {"source": 0}},
         },
     )
+
 
 #: The PBR fixture's data-slot texels, one solid image a slot with bytes no
 #: other slot shares: metallic-roughness (R unused, G roughness = 64/255, B
@@ -1589,6 +1592,7 @@ def webp_lossless_header(webp: bytes) -> tuple[int, int, bool]:
         raise ValueError("no VP8L signature")
     head = struct.unpack("<I", payload[1:5])[0]
     return (head & 0x3FFF) + 1, ((head >> 14) & 0x3FFF) + 1, bool((head >> 28) & 1)
+
 
 def selftest() -> int:
     """Exercises the writer in both directions, on files it builds itself."""
