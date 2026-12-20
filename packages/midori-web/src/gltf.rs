@@ -67,7 +67,9 @@
 //! the image itself — a `bufferView` with `mimeType: "image/png"` (decoded by
 //! [`minipng`]) or `"image/jpeg"` (decoded by [`zune_jpeg`]) — and the
 //! material's `baseColorFactor`, the linear RGBA multiplier glTF says a draw
-//! starts from. Both decoders hand back RGBA8 with the file's rows top-down, as
+//! starts from. minipng hands back RGBA8 directly and zune-jpeg hands RGB8,
+//! which `decode_jpeg_rgba8` widens with an opaque alpha — both arrive with
+//! the file's rows top-down, as
 //! [`Texture`] says. What it does not read is refused by name: an image
 //! written as a `uri` ([`GlbError::ExternalImage`] — this component reads the
 //! glb's own bytes and nothing beside them), a `mimeType` that is neither PNG
@@ -552,7 +554,7 @@ pub enum GlbError {
     ImageView(usize, usize),
     #[error("image {0}'s bufferView ends at byte {1} and the binary chunk is {2} bytes")]
     ImageBuffer(usize, usize, usize),
-    #[error("{0} is present but not a non-negative integer")]
+    #[error("{0} is present but malformed (the shape this field needs is not what the file wrote)")]
     Malformed(&'static str),
     #[error(
         "sampler {0} wraps with {1}; this reader reads REPEAT (10497) and CLAMP_TO_EDGE (33071)"
@@ -3871,8 +3873,9 @@ mod tests {
     // own error under the JPEG variant; and another format's bytes wearing
     // image/jpeg are refused by name too.
     //
-    // MUT:jpeg-size-unchecked — dropping the MAX_TEXTURE test lets decode()
-    // run and the image reports Jpeg(..) instead of TooLargeImage;
+    // MUT:jpeg-size-unchecked — dropping the MAX_TEXTURE pre-check lets
+    // decode() allocate and decode past the budget; the test pins the
+    // TooLargeImage refusal (zune's own 16384 limit names a different error);
     // MUT:jpeg-foreign-bytes-unmapped — not mapping the decoder error reds the
     // refusal.
     #[test]
