@@ -171,11 +171,12 @@ pub fn posed_matrix(
     crate::math::Mat4::trs(translation, rotation, scale)
 }
 
-/// Build the frame from the document and a clock, through three lookups the
+/// Build the frame from the document and a clock, through four lookups the
 /// caller supplies: `pose_of` for where a track puts a node, `morph_of` for
-/// the weights of its morph targets, and `joints_of` for its skin palette. The
-/// anim maths live in `midori-anim-core`; `tracks`, `morph` and `skin` answer
-/// the lookups from the document's own nodes and the glb it draws.
+/// the weights of its morph targets, `joints_of` for its skin palette and
+/// `model_of` for the glb's own contribution to the model matrix. The anim
+/// maths live in `midori-anim-core`; `tracks`, `morph`, `skin` and `clip`
+/// answer the lookups from the document's own nodes and the glb it draws.
 ///
 /// `morph_of` answers the **final** length of `Draw::morph` and `joints_of`
 /// the final length of `Draw::joints`, because they are the only lookups that
@@ -185,12 +186,22 @@ pub fn posed_matrix(
 /// number; `gl::draw_frame` weighs the slots past the morph list with an
 /// explicit 0, and uploads the identity at joint 0 for a draw with no palette,
 /// so a shorter answer is already safe.
+///
+/// `model_of` is the glb-side matrix composed AFTER the document's pose — the
+/// world transform of the node drawing the mesh in the glb's own node tree
+/// (`clip::model_matrix`), which is how a clip that drives a non-joint node
+/// reaches `u_model`. `Mat4::IDENTITY` for a skinned mesh (the palette already
+/// carries the tree) or a file whose node draws nothing.
+///
+/// MUT:frame-drops-glb-model — dropping the multiplication reds
+/// `a_clip_driven_parent_chain_reaches_the_model_matrix`.
 pub fn frame(
     doc: &SceneDocument,
     at: f64,
     pose_of: &dyn Fn(&str) -> crate::tracks::Pose,
     morph_of: &dyn Fn(&str) -> Vec<f32>,
     joints_of: &dyn Fn(&str) -> Vec<Mat4>,
+    model_of: &dyn Fn(&str) -> crate::math::Mat4,
 ) -> Frame {
     let (width, height) = doc
         .window
@@ -265,12 +276,16 @@ pub fn frame(
                 // are normalised at parse and `blend_rotations` normalises its
                 // answer.
                 let transform = node.transform.unwrap_or_default();
+                // The document's own pose, then the glb's node tree: the
+                // model node hangs the file's scene under itself, so a clip
+                // that moved a node of that scene moves the mesh here.
                 let model = posed_matrix(
                     [transform.x, transform.y, transform.z],
                     euler_xyz_to_quaternion(transform.rotate),
                     transform.scale,
                     &pose_of(&node.id),
                 )
+                .mul(&model_of(&node.id))
                 .0;
                 let morph = morph_of(&node.id);
                 let joints = joints_of(&node.id);
@@ -329,6 +344,10 @@ mod tests {
         Vec::new()
     }
 
+    fn no_model(_: &str) -> crate::math::Mat4 {
+        crate::math::Mat4::IDENTITY
+    }
+
     /// The transform tests: a frame with no skin palette. `frame` takes the
     /// palette lookup too — the skin tests below spell it out, everything here
     /// is about where a node stands.
@@ -338,7 +357,7 @@ mod tests {
         pose_of: &dyn Fn(&str) -> crate::tracks::Pose,
         morph_of: &dyn Fn(&str) -> Vec<f32>,
     ) -> Frame {
-        frame(doc, at, pose_of, morph_of, &no_joints)
+        frame(doc, at, pose_of, morph_of, &no_joints, &no_model)
     }
 
     /// The repository's morph fixture, with its two targets, as the renderer
@@ -777,10 +796,17 @@ mod tests {
         let doc = SceneDocument::from_text(&text).unwrap();
         let asked = std::cell::RefCell::new(Vec::new());
         let idle = crate::math::Mat4::IDENTITY.0;
-        let f = frame(&doc, 0.0, &no_tracks, &no_morph, &|node| {
-            asked.borrow_mut().push(node.to_owned());
-            vec![idle, idle]
-        });
+        let f = frame(
+            &doc,
+            0.0,
+            &no_tracks,
+            &no_morph,
+            &|node| {
+                asked.borrow_mut().push(node.to_owned());
+                vec![idle, idle]
+            },
+            &no_model,
+        );
         assert_eq!(
             asked.into_inner(),
             vec!["shape".to_owned()],

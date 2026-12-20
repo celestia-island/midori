@@ -45,6 +45,16 @@ struct State {
     /// The fetched mesh's morph targets: the names the weights are resolved
     /// against. (The cube has none today; the list is empty.)
     targets: Vec<crate::gltf::MorphTarget>,
+    /// The node key of every joint of the fetched skin: the names
+    /// `clip::node_poses` asks the document's tracks for. Empty for a file
+    /// with no skin.
+    joint_keys: std::collections::BTreeSet<String>,
+    /// The file's node tree, its drawing node and whether the mesh is skinned:
+    /// what `clip::model_matrix` composes for an unskinned draw's `u_model`
+    /// (identity when skinned, where the palette carries the tree).
+    nodes: Vec<crate::gltf::Node>,
+    mesh_node: Option<usize>,
+    skinned: bool,
     /// The name the uploaded mesh answers to — the `asset` the document's
     /// `model.gltf` node names. `scene::frame` looks a draw's mesh up by it, so
     /// the name fetched and the name drawn are one string.
@@ -147,7 +157,11 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
     // names one, the 1×1 white fallback otherwise. Both are uploaded once; the
     // draw loop binds the texture to unit 0 on every frame.
     let cube = MeshOnGpu::upload(&gl, &model.mesh, model.texture.as_ref());
+    let joint_keys = crate::clip::joint_keys(model.skin.as_ref());
     let skinning = crate::skin::Skinning::of(model.skin);
+    let skinned = !skinning.is_empty();
+    let nodes = model.nodes;
+    let mesh_node = model.mesh_node;
     let targets = model.mesh.morph_targets;
     let tracks = crate::tracks::Tracks::of(document);
     let morphs = crate::morph::Morphs::of(document);
@@ -161,15 +175,28 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
         seconds: 0.0,
         frame: 0.0,
     };
-    let played = playback.sample(0.0);
-    let rest = skinning.palette(&|joint| crate::clip::joint_pose(&played, joint, &tracks, clock));
-    let frame = scene::frame(
-        document,
-        0.0,
-        &|_| crate::tracks::Pose::STILL,
-        &|node| morphs.weights_at(node, 0.0, &targets),
-        &|_| rest.clone(),
-    );
+    // The first frame's lookups, in a block of their own: the pose closure
+    // borrows the tracks and the joint keys that `STATE` takes by value below.
+    let frame = {
+        let played = playback.sample(0.0);
+        let clip_weights = playback.weights(0.0);
+        let pose_of = crate::clip::node_poses(&played, &joint_keys, &tracks, clock);
+        let rest = skinning.palette(&pose_of);
+        let glb_model = crate::clip::model_matrix(&nodes, mesh_node, skinned, &pose_of);
+        scene::frame(
+            document,
+            0.0,
+            &|_| crate::tracks::Pose::STILL,
+            &|node| {
+                crate::clip::weights_of(
+                    clip_weights.as_deref(),
+                    morphs.weights_at(node, 0.0, &targets),
+                )
+            },
+            &|_| rest.clone(),
+            &|_| glb_model,
+        )
+    };
     gl.resize(frame.width, frame.height);
     gl.platform()
         .webgl_viewport(gl.context(), 0, 0, frame.width as i32, frame.height as i32);
@@ -189,6 +216,10 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
             skinning,
             playback,
             targets,
+            joint_keys,
+            nodes,
+            mesh_node,
+            skinned,
             asset,
             started: std::cell::Cell::new(None),
             clock: std::cell::Cell::new(0.0),
@@ -239,14 +270,30 @@ fn draw_now() {
             // `skin` say why).
             let skinning = &state.skinning;
             let played = state.playback.sample(at);
+            let clip_weights = state.playback.weights(at);
+            // Every node's pose: a joint's is the clip over the document's
+            // tracks, and any other glb node's is the clip alone. Both the
+            // palette and an unskinned mesh's model matrix read it, so a clip
+            // that moves a non-joint parent moves its joint children too.
+            let pose_of = crate::clip::node_poses(&played, &state.joint_keys, tracks, clock);
             let frame = scene::frame(
                 &state.document,
                 at,
                 &|node| tracks.pose_at(node, clock),
-                &|node| morphs.weights_at(node, clock, targets),
+                &|node| {
+                    crate::clip::weights_of(
+                        clip_weights.as_deref(),
+                        morphs.weights_at(node, clock, targets),
+                    )
+                },
+                &|_| skinning.palette(&pose_of),
                 &|_| {
-                    skinning
-                        .palette(&|joint| crate::clip::joint_pose(&played, joint, tracks, clock))
+                    crate::clip::model_matrix(
+                        &state.nodes,
+                        state.mesh_node,
+                        state.skinned,
+                        &pose_of,
+                    )
                 },
             );
             draw_frame(

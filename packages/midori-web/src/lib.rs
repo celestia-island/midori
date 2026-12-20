@@ -17,8 +17,8 @@
 //! `anim.vector` puts a node at. Shadows, environments, JPEG/WebP/KTX2 images,
 //! external `images[].uri` files and the interface kinds are the next slices;
 //! a textureless model binds a 1×1 white texture so the one program's sampler
-//! has no branch. `scene::frame` takes a `pose_of`, a
-//! `morph_of` and a `joints_of` lookup: `tracks::Tracks` answers the first from
+//! has no branch. `scene::frame` takes a `pose_of`, a `morph_of`, a
+//! `joints_of` and a `model_of` lookup: `tracks::Tracks` answers the first from
 //! the document's `anim.track`, `anim.vector` and `anim.rotation` nodes,
 //! `morph::Morphs` the second from its `anim.morph` nodes, and `skin::Skinning`
 //! the third from the glb's own skin, at the clock `boot` carries (the
@@ -37,6 +37,15 @@
 //! and a joint neither names keeps the file's bind pose. A clip does not loop
 //! (native's paused player holds the last key) and a name the file does not
 //! carry plays nothing (native's lookup `continue`s): both in `clip`'s docs.
+//! A clip's samplers read LINEAR, STEP and CUBICSPLINE — `clip` carries the
+//! specification's Hermite polynomial and its normalization rule for a rotation
+//! — and a `weights` channel answers the mesh's whole morph-weight array, which
+//! replaces the document's `anim.morph` answer whole. A clip may also drive
+//! nodes that are not joints: for an unskinned mesh `clip::model_matrix`
+//! composes the drawing node's world transform over the file's node tree and
+//! `scene::frame` multiplies it after the document's own pose (`model_of`); a
+//! skinned mesh ignores its drawing node's transform, as glTF says, and its
+//! palette composes the clip over the whole tree.
 
 #![deny(unsafe_code)]
 

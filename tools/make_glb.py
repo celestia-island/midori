@@ -57,6 +57,7 @@ FIXTURES = {
     "animation": "scenes/anim/animated.glb",
     "skin": "packages/midori-web/scenes/skin.glb",
     "clip": "packages/midori-web/scenes/clip.glb",
+    "clip-node": "packages/midori-web/scenes/clip-node.glb",
     "texture": "packages/midori-web/scenes/texture.glb",
 }
 
@@ -78,6 +79,8 @@ def bytes_of(fixture: str) -> bytes:
         return build_skin()
     if fixture == "clip":
         return build_clip()
+    if fixture == "clip-node":
+        return build_clip_node()
     if fixture == "texture":
         return build_texture()
     return build(metallic=0.0, roughness=0.75, base=0.55)
@@ -420,14 +423,25 @@ def build_rig(clip: bool) -> bytes:
     correct one bends it. `JOINTS_0` is written as four `u8`
     (what Blender and the corpus's Soldier write) and `WEIGHTS_0` as four `f32`.
 
-    With `clip`, the same rig also carries ONE animation clip named `slide`: a
-    LINEAR translation channel on `arm-b` (`node 2`) with two keys — the joint
-    at its file value (1, 0, 0) at 0 s and at (3, 0, 0) at 2 s. Both keys are
-    hand-computable: at 1 s the joint stands at (2, 0, 0), a +1 shift on its
-    bind, so `arm-b`'s palette is a translation of that shift; past 2 s the
-    clock clamps and the last key stands (native's paused player answers the
-    same — `clip.rs` says where). The times are SCALAR f32 (`accessor 6`) and
-    the values VEC3 f32 (`accessor 7`), the input a clip sampler's own shape.
+    With `clip`, the same rig carries three animation clips and two morph
+    targets, and both are hand-computable:
+
+    - `slide`, a LINEAR translation channel on `arm-b` (`node 2`) with two
+      keys — the joint at its file value (1, 0, 0) at 0 s and at (3, 0, 0) at
+      2 s. At 1 s the joint stands at (2, 0, 0), a +1 shift on its bind, so
+      `arm-b`'s palette is a translation of that shift; past 2 s the clock
+      clamps and the last key stands (native's paused player answers the same
+      — `clip.rs` says where). The times are SCALAR f32 (`accessor 6`) and the
+      values VEC3 f32 (`accessor 7`).
+    - `grow`, a LINEAR `weights` channel on `body` (`node 3`, the non-joint
+      node that draws the mesh) with two keys of TWO weights a key — the
+      mesh's two targets — at (0, 0) and (1, 0.5). The output is one flat
+      SCALAR f32 list (`accessor 11`), which is the shape glTF 2.0's output
+      table names for `weights`: the mesh's target count times the keys.
+    - `arc`, a CUBICSPLINE translation on `arm-a` (`node 1`): its output is
+      THREE VEC3 rows a key (in-tangent, value, out-tangent), and the first
+      key's +2 out-tangent lifts the 1 s value to x = 1.5 from the 0 -> 2
+      line's 1.0.
     """
     # Two triangles over four corners, counter-clockwise seen from +Z.
     positions = [(-1.0, -1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0)]
@@ -455,11 +469,27 @@ def build_rig(clip: bool) -> bytes:
         ("indices", b"".join(struct.pack("<H", i) for i in indices)),
         ("inverse_bind", b"".join(struct.pack("<16f", *v) for v in inverse_bind)),
     ]
+    # Two morph targets on the rig's own mesh, so a weights clip drives a real
+    # array: the top edge lifts (`tall`) and the side edges spread (`wide`).
+    tall = [(0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    wide = [(-0.5, 0.0, 0.0), (-0.5, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 0.0, 0.0)]
     if clip:
         # Two keys: (0 s, arm-b at (1,0,0)) and (2 s, arm-b at (3,0,0)).
         chunks += [
             ("times", struct.pack("<2f", 0.0, 2.0)),
             ("values", struct.pack("<6f", 1.0, 0.0, 0.0, 3.0, 0.0, 0.0)),
+            ("tall", b"".join(struct.pack("<3f", *v) for v in tall)),
+            ("wide", b"".join(struct.pack("<3f", *v) for v in wide)),
+            ("grow_times", struct.pack("<2f", 0.0, 2.0)),
+            # 2 keys x 2 targets: [0, 0] at 0 s and [1, 0.5] at 2 s.
+            ("grow_weights", struct.pack("<4f", 0.0, 0.0, 1.0, 0.5)),
+            ("arc_times", struct.pack("<2f", 0.0, 2.0)),
+            # arm-a: (in-tangent, value, out-tangent) at 0 s, then at 2 s.
+            ("arc_values", struct.pack(
+                "<18f",
+                0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+            )),
         ]
     binary = b''
     views: dict[str, dict[str, int]] = {}
@@ -503,8 +533,18 @@ def build_rig(clip: bool) -> bytes:
                             "WEIGHTS_0": 3,
                         },
                         "indices": 4,
+                        **(
+                            {"targets": [{"POSITION": 8}, {"POSITION": 9}]}
+                            if clip
+                            else {}
+                        ),
                     }
                 ],
+                **(
+                    {"weights": [0.0, 0.0], "extras": {"targetNames": ["tall", "wide"]}}
+                    if clip
+                    else {}
+                ),
             }
         ],
         "skins": [{"name": "arm", "joints": [1, 2], "inverseBindMatrices": 5}],
@@ -520,6 +560,12 @@ def build_rig(clip: bool) -> bytes:
             [
                 accessor("times", 5126, 2, "SCALAR"),
                 accessor("values", 5126, 2, "VEC3"),
+                accessor("tall", 5126, len(tall), "VEC3"),
+                accessor("wide", 5126, len(wide), "VEC3"),
+                accessor("grow_times", 5126, 2, "SCALAR"),
+                accessor("grow_weights", 5126, 4, "SCALAR"),
+                accessor("arc_times", 5126, 2, "SCALAR"),
+                accessor("arc_values", 5126, 6, "VEC3"),
             ]
             if clip
             else []
@@ -534,7 +580,25 @@ def build_rig(clip: bool) -> bytes:
                     "samplers": [
                         {"input": 6, "output": 7, "interpolation": "LINEAR"}
                     ],
-                }
+                },
+                {
+                    "name": "grow",
+                    "channels": [
+                        {"sampler": 0, "target": {"node": 3, "path": "weights"}}
+                    ],
+                    "samplers": [
+                        {"input": 10, "output": 11, "interpolation": "LINEAR"}
+                    ],
+                },
+                {
+                    "name": "arc",
+                    "channels": [
+                        {"sampler": 0, "target": {"node": 1, "path": "translation"}}
+                    ],
+                    "samplers": [
+                        {"input": 12, "output": 13, "interpolation": "CUBICSPLINE"}
+                    ],
+                },
             ]
             if clip
             else []
@@ -569,8 +633,113 @@ def build_skin() -> bytes:
 
 
 def build_clip() -> bytes:
-    """The clip fixture: the same rig plus its one `slide` clip."""
+    """The clip fixture: the same rig plus its `slide`, `grow` and `arc` clips."""
     return build_rig(clip=True)
+
+
+def build_clip_node() -> bytes:
+    """An UNSKINNED mesh under a two-level node chain, and a clip that moves
+    the ROOT.
+
+    The mesh is the animation cube; the node chain is `rig` at (1, 0, 0) ->
+    `mid` at (2, 0, 0) -> `body` (the node drawing mesh 0) at (0, 3, 0), so the
+    file's own bind pose places the mesh at (3, 3, 0) — no joint anywhere, so
+    an animated node has to reach the draw's model matrix (`clip::model_matrix`)
+    instead of the palette.
+
+    `swing` is a CUBICSPLINE translation on the root with keys at 0 s and 2 s:
+    value (1, 0, 0) and (3, 0, 0), a +2 out-tangent on the first key and a -2
+    in-tangent on the second. At 1 s the spline's midpoint is x = 0.5 * 1 +
+    0.125 * 2 * 2 + 0.5 * 3 + (-0.125) * 2 * (-2) = 3, where the straight line
+    would read 2 — and the mesh's world position is then (3 + 2, 0 + 3, 0) =
+    (5, 3, 0).
+    """
+    positions, normals, indices = animation_cube()
+    times = (0.0, 2.0)
+    # (in-tangent, value, out-tangent) a key, as glTF's CUBICSPLINE stores it.
+    values = [
+        (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0),
+        (-2.0, 0.0, 0.0), (3.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+    ]
+    chunks = [
+        ("positions", b"".join(struct.pack("<3f", *v) for v in positions)),
+        ("normals", b"".join(struct.pack("<3f", *v) for v in normals)),
+        ("indices", b"".join(struct.pack("<I", i) for i in indices)),
+        ("times", struct.pack("<2f", *times)),
+        ("values", b"".join(struct.pack("<3f", *v) for v in values)),
+    ]
+    binary = b""
+    views: dict[str, dict[str, int]] = {}
+    for name, payload in chunks:
+        views[name] = {"offset": len(binary), "length": len(payload)}
+        binary += payload
+    binary += b"\0" * ((4 - len(binary) % 4) % 4)
+
+    def accessor(name: str, component: int, count: int, kind: str) -> dict:
+        return {
+            "bufferView": list(views).index(name),
+            "componentType": component,
+            "count": count,
+            "type": kind,
+        }
+
+    gltf = {
+        "asset": {"version": "2.0", "generator": "midori tools/make_glb.py"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [
+            {"name": "rig", "translation": [1.0, 0.0, 0.0], "children": [1]},
+            {"name": "mid", "translation": [2.0, 0.0, 0.0], "children": [2]},
+            {"name": "body", "mesh": 0, "translation": [0.0, 3.0, 0.0]},
+        ],
+        "meshes": [
+            {
+                "name": "body",
+                "primitives": [
+                    {"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "mode": 4}
+                ],
+            }
+        ],
+        "accessors": [
+            accessor("positions", 5126, len(positions), "VEC3"),
+            accessor("normals", 5126, len(normals), "VEC3"),
+            accessor("indices", 5125, len(indices), "SCALAR"),
+            accessor("times", 5126, len(times), "SCALAR"),
+            accessor("values", 5126, len(values), "VEC3"),
+        ],
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": view["offset"],
+                "byteLength": view["length"],
+                **({"target": target} if target is not None else {}),
+            }
+            for (name, view), target in zip(
+                views.items(),
+                [34962, 34962, 34963, None, None],
+            )
+        ],
+        "buffers": [{"byteLength": len(binary)}],
+        "animations": [
+            {
+                "name": "swing",
+                "channels": [
+                    {"sampler": 0, "target": {"node": 0, "path": "translation"}}
+                ],
+                "samplers": [
+                    {"input": 3, "output": 4, "interpolation": "CUBICSPLINE"}
+                ],
+            }
+        ],
+    }
+    document = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    document += b" " * ((4 - len(document) % 4) % 4)
+    total = 12 + 8 + len(document) + 8 + len(binary)
+    out = bytearray()
+    out += b"glTF" + struct.pack("<II", 2, total)
+    out += struct.pack("<I", len(document)) + b"JSON" + document
+    out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
+    return bytes(out)
 
 #: The texture fixture's image: eight texels a side, two colours in 2x2-texel
 #: cells, so the quad's centre (uv 0.5, 0.5, exactly a cell corner) is the
@@ -1156,10 +1325,9 @@ def selftest() -> int:
             hashlib.sha256(build_texture()).digest() == hashlib.sha256(texture).digest(),
             "the texture is byte for byte",
         )
-        # The clip fixture: the same rig plus one LINEAR translation clip
-        # named `slide`, two keys at 0 and 2 seconds moving arm-b (node 2) from
-        # its file value (1,0,0) to (3,0,0). Every number is hand-computable,
-        # so the reader and the palette have an exact answer to answer.
+        # The clip fixture: the same rig plus three clips and two morph
+        # targets. Every number is hand-computable, so the reader, the sampler
+        # and the palette have an exact answer to answer.
         expect(
             committed("clip") == ROOT / "packages/midori-web/scenes/clip.glb",
             "the clip is the web component's scenes/clip.glb",
@@ -1168,8 +1336,51 @@ def selftest() -> int:
         clip_json_len = struct.unpack("<I", clip[12:16])[0]
         clip_doc = json.loads(clip[20 : 20 + clip_json_len])
         expect(
-            [animation["name"] for animation in clip_doc["animations"]] == ["slide"],
-            "one clip, named slide",
+            [animation["name"] for animation in clip_doc["animations"]]
+            == ["slide", "grow", "arc"],
+            "three clips: slide, grow and arc",
+        )
+        # The morph targets the weights clip drives, named where served.
+        expect(
+            clip_doc["meshes"][0]["extras"]["targetNames"] == ["tall", "wide"],
+            "two named morph targets",
+        )
+        expect(
+            clip_doc["meshes"][0]["weights"] == [0.0, 0.0],
+            "the file's own initial weights are zero",
+        )
+        expect(
+            [target["POSITION"] for target in clip_doc["meshes"][0]["primitives"][0]["targets"]]
+            == [8, 9],
+            "the primitive names the two target accessors",
+        )
+        # `grow`: a LINEAR weights channel on node 3 (body, the non-joint node
+        # drawing the mesh), two keys of two weights a key, flat SCALAR.
+        grow = clip_doc["animations"][1]
+        expect(
+            grow["channels"][0]["target"] == {"node": 3, "path": "weights"},
+            "grow drives body's weights",
+        )
+        expect(clip_doc["nodes"][3]["name"] == "body", "which is the mesh node")
+        grow_sampler = grow["samplers"][0]
+        grow_output = clip_doc["accessors"][grow_sampler["output"]]
+        expect(
+            grow_output["type"] == "SCALAR" and grow_output["count"] == 4,
+            "two keys of two targets is four SCALAR numbers",
+        )
+        # `arc`: a CUBICSPLINE translation on node 1 (arm-a), THREE VEC3 rows a
+        # key — the shape glTF writes and the reader keeps.
+        arc = clip_doc["animations"][2]
+        expect(
+            arc["channels"][0]["target"] == {"node": 1, "path": "translation"},
+            "arc drives arm-a's translation",
+        )
+        arc_sampler = arc["samplers"][0]
+        expect(arc_sampler["interpolation"] == "CUBICSPLINE", "CUBICSPLINE")
+        arc_output = clip_doc["accessors"][arc_sampler["output"]]
+        expect(
+            arc_output["type"] == "VEC3" and arc_output["count"] == 6,
+            "two keys of three VEC3 rows",
         )
         expect("animations" not in skin_doc, "the skin fixture carries no animation")
         clip_channel = clip_doc["animations"][0]["channels"][0]
@@ -1204,6 +1415,63 @@ def selftest() -> int:
             == (1.0, 0.0, 0.0, 3.0, 0.0, 0.0),
             "arm-b goes from its file value (1,0,0) to (3,0,0)",
         )
+        # The weights list, flat: [0, 0] at 0 s and [1, 0.5] at 2 s.
+        grow_view = clip_doc["bufferViews"][grow_output["bufferView"]]
+        grow_at = clip_binary + grow_view["byteOffset"]
+        expect(
+            struct.unpack("<4f", clip[grow_at : grow_at + 16])
+            == (0.0, 0.0, 1.0, 0.5),
+            "two keys, two weights each",
+        )
+        # The cubic list: key 0's (in, value, out) then key 1's.
+        arc_view = clip_doc["bufferViews"][arc_output["bufferView"]]
+        arc_at = clip_binary + arc_view["byteOffset"]
+        expect(
+            struct.unpack("<18f", clip[arc_at : arc_at + 72])
+            == (
+                0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+            ),
+            "key 0 (in, value, out) then key 1 (in, value, out)",
+        )
+
+        # The clip-node fixture: an UNSKINNED mesh under rig -> mid -> body and
+        # a CUBICSPLINE translation on the ROOT, so the clip's motion reaches
+        # the draw's model matrix instead of a palette.
+        expect(
+            committed("clip-node") == ROOT / "packages/midori-web/scenes/clip-node.glb",
+            "the clip-node is the web component's scenes/clip-node.glb",
+        )
+        node_clip = bytes_of("clip-node")
+        node_json_len = struct.unpack("<I", node_clip[12:16])[0]
+        node_doc = json.loads(node_clip[20 : 20 + node_json_len])
+        expect(
+            [node["name"] for node in node_doc["nodes"]] == ["rig", "mid", "body"],
+            "a three-node chain",
+        )
+        expect("skins" not in node_doc, "no skin: the palette cannot carry it")
+        expect(node_doc["nodes"][2]["mesh"] == 0, "the leaf draws the mesh")
+        expect(
+            node_doc["nodes"][0]["children"] == [1]
+            and node_doc["nodes"][1]["children"] == [2],
+            "rig parents mid parents body",
+        )
+        node_animation = node_doc["animations"][0]
+        expect(node_animation["name"] == "swing", "one clip, swing")
+        expect(
+            node_animation["channels"][0]["target"] == {"node": 0, "path": "translation"},
+            "it drives the ROOT's translation",
+        )
+        node_sampler = node_animation["samplers"][0]
+        expect(
+            node_sampler["interpolation"] == "CUBICSPLINE",
+            "the root's motion is CUBICSPLINE",
+        )
+        node_output = node_doc["accessors"][node_sampler["output"]]
+        expect(
+            node_output["type"] == "VEC3" and node_output["count"] == 6,
+            "three VEC3 rows a key",
+        )
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
@@ -1212,6 +1480,10 @@ def selftest() -> int:
     expect(main(["animation", "--check"]) == EXIT_OK, "the committed animated.glb matches")
     expect(main(["skin", "--check"]) == EXIT_OK, "the committed skin.glb matches")
     expect(main(["clip", "--check"]) == EXIT_OK, "the committed clip.glb matches")
+    expect(
+        main(["clip-node", "--check"]) == EXIT_OK,
+        "the committed clip-node.glb matches",
+    )
     expect(main(["texture", "--check"]) == EXIT_OK, "the committed texture.glb matches")
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK

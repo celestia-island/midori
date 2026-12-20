@@ -829,6 +829,7 @@ mod tests {
             &|_| crate::tracks::Pose::STILL,
             &|_| Vec::new(),
             &|_| Vec::new(),
+            &|_| crate::math::Mat4::IDENTITY,
         )
     }
 
@@ -1106,6 +1107,7 @@ mod tests {
             &|_| crate::tracks::Pose::STILL,
             &|_| vec![0.5, 0.25],
             &|_| Vec::new(),
+            &|_| crate::math::Mat4::IDENTITY,
         );
         assert_eq!(frame.draws.len(), 1);
         // The same mesh again, with no morph weights at all.
