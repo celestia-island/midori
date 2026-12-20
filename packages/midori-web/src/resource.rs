@@ -104,22 +104,34 @@
 //! (`tairitsu_web::fetch_bytes`), so which one created the context does not
 //! change where bytes come from.
 //!
-//! ## Where the export is, and where it is not (yet)
+//! ## Where the export is
 //!
 //! tairitsu's `browser-full` world declares the `resource-hooks` export
-//! interface (tairitsu #272), and a component built from this crate exports it
-//! — with tairitsu-web's NO-OP default implementation. `tairitsu-web`'s
-//! `BrowserComponent` owns the world's `export!`, and the interface's `Guest`
-//! impl lives in that crate; a consumer cannot override it. The type and the
-//! trait are both foreign (Rust's orphan rule refuses the impl), and defining a
-//! function with the same export name fails the wasm link outright:
-//! `rust-lld: error: duplicate symbol:
-//! tairitsu-browser:full/resource-hooks@0.2.0#resource-clear`. So the page
-//! cannot install these hooks in this slice. The next slice forwards the three
-//! exports from tairitsu's consumer seam into [`install_rewrite`] /
-//! [`install_provide`] / [`install_clear`]; this crate's half — the context
-//! they write into, its order, and its lazy creation — is done here, and every
-//! rule the hooks install already holds for every fetch.
+//! interface (tairitsu #272), and a component built from this crate exports it.
+//! The world's `export!` and the interface's `Guest` impl belong to
+//! `tairitsu-web`'s `BrowserComponent`; left alone that impl is a NO-OP, and a
+//! consumer cannot override it (the type and the trait are both foreign, so the
+//! orphan rule refuses the impl, and defining a function with the same export
+//! name fails the wasm link outright: `rust-lld: error: duplicate symbol:
+//! tairitsu-browser:full/resource-hooks@0.2.0#resource-clear`).
+//!
+//! tairitsu #273 adds the opt-in feature `consumer-resource-hooks`, which turns
+//! the NO-OP into a forwarding seam: the world's `Guest` calls three C symbols
+//! that a consuming component defines beside its `tairitsu_component_bootstrap`
+//! — `tairitsu_component_resource_rewrite`, `..._provide`, `..._clear` — with
+//! the payload's canonical ABI already lowered to `(ptr, len)` pairs. This
+//! crate enables that feature and defines the three symbols in `boot`; each
+//! hands its payload slices to [`wire_rewrite`] / [`wire_provide`] /
+//! [`wire_clear`], which install on the shared context through
+//! [`install_rewrite`] / [`install_provide`] / [`install_clear`]. The mapping
+//! is one to one: `resource-rewrite(from, to)` → `..._rewrite`,
+//! `resource-provide(url, bytes)` → `..._provide`, `resource-clear(url) ->
+//! bool` → `..._clear -> i32` (`0` = false, non-zero = true).
+//!
+//! A payload that is not UTF-8 is dropped silently — the whole call, not half
+//! a rule; `clear` answers `0` — because an `extern "C"` symbol must not panic
+//! across the component boundary. The consumer contract and the ABI table live
+//! in tairitsu's `packages/web/README.md`.
 //!
 //! ## Ordering: the first fetch happens inside `lifecycle.start`
 //!
@@ -128,10 +140,16 @@
 //! scene names) inside that call. A hook installed from the page after the boot
 //! starts therefore arrives AFTER the scene request. A page that wants hooks in
 //! place for the first fetch must drive the component from the library lane:
-//! `loadComponent → component.resourceHooks.* → call("start")`. There is no
-//! in-component lever for it — `start` is the entry point and its fetch is the
-//! first thing the component does. A later request sees whatever was installed
-//! in between.
+//! `loadComponent → component.resourceHooks.resourceRewrite/resourceProvide/
+//! resourceClear → call("start")` (the tairitsu host client's library lane; the
+//! page lane's `boot.js` runs `start` for you). There is no in-component
+//! lever for it — `start` is the entry point and its fetch is the first thing
+//! the component does; a later request sees whatever was installed in between.
+//! The hook calls work BEFORE `start` because they are plain exports on the
+//! instance and the context is made on first use: the install call creates it,
+//! `start` adopts it with the rule or copy in place (see "One context, made on
+//! first use" above), and it is the same context either way because every entry
+//! passes the same fetch seam.
 //!
 //! ## Transform
 //!
@@ -455,6 +473,59 @@ pub fn install_provide(fetch: impl FnOnce() -> Fetch, url: &str, bytes: Vec<u8>)
 /// [`shared`]).
 pub fn install_clear(fetch: impl FnOnce() -> Fetch, url: &str) -> bool {
     shared(fetch).borrow_mut().clear(url)
+}
+
+/// The pure half of the consumer symbol
+/// `tairitsu_component_resource_rewrite` (the `resource-rewrite` WIT export,
+/// through tairitsu-web's `consumer-resource-hooks` arm): validate both
+/// payloads as UTF-8 and install one rule through [`install_rewrite`].
+///
+/// The `(ptr, len)` to `&[u8]` step lives in `boot`, the only module allowed
+/// to write `unsafe`; everything after it is here, where the host can test it.
+/// A payload that is not UTF-8 drops the WHOLE call — no half rule is
+/// installed, [`shared`] is not consulted (so `fetch` does not run and no
+/// context is made), and nothing panics across the component boundary. Answers
+/// whether the rule was installed (the C symbol itself returns nothing).
+///
+/// Rule semantics are [`ResourceContext::rewrite`]'s: first match in install
+/// order wins, one pass only.
+pub fn wire_rewrite(fetch: impl FnOnce() -> Fetch, from: &[u8], to: &[u8]) -> bool {
+    let (Ok(from), Ok(to)) = (std::str::from_utf8(from), std::str::from_utf8(to)) else {
+        return false;
+    };
+    install_rewrite(fetch, from, to);
+    true
+}
+
+/// The pure half of `tairitsu_component_resource_provide` (the
+/// `resource-provide` WIT export): validate the URL as UTF-8 and store the
+/// bytes of a `list<u8>` through [`install_provide`].
+///
+/// The bytes are arbitrary binary — no UTF-8 check, no transform — and are
+/// keyed by the URL as [`ResourceContext::provide`] says. A URL that is not
+/// UTF-8 drops the call: the copy is not stored, [`shared`] is not consulted,
+/// nothing panics. Answers whether the copy was stored.
+pub fn wire_provide(fetch: impl FnOnce() -> Fetch, url: &[u8], bytes: &[u8]) -> bool {
+    let Ok(url) = std::str::from_utf8(url) else {
+        return false;
+    };
+    install_provide(fetch, url, bytes.to_vec());
+    true
+}
+
+/// The pure half of `tairitsu_component_resource_clear` (the
+/// `resource-clear` WIT export): validate the URL as UTF-8 and answer the
+/// context's [`ResourceContext::clear`] through [`install_clear`]; `boot` maps
+/// the bool to the C `i32` (`0` = false, non-zero = true).
+///
+/// A URL that is not UTF-8 drops the call and answers `false` (nothing was
+/// removed): no conforming call could have installed such a URL, [`shared`] is
+/// not consulted, and nothing panics.
+pub fn wire_clear(fetch: impl FnOnce() -> Fetch, url: &[u8]) -> bool {
+    let Ok(url) = std::str::from_utf8(url) else {
+        return false;
+    };
+    install_clear(fetch, url)
 }
 
 #[cfg(test)]
@@ -1201,6 +1272,285 @@ mod tests {
         assert!(
             boot.contains("let resources = crate::resource::shared("),
             "the adoption has the canonical spelling"
+        );
+    }
+
+    /// An initializer that records that it ran. A dropped consumer call must
+    /// not run it: nothing to install means no context to make.
+    fn counting_fetch(counter: &Rc<Cell<u32>>) -> impl FnOnce() -> Fetch {
+        let counter = Rc::clone(counter);
+        move || {
+            counter.set(counter.get() + 1);
+            fake_fetch(Vec::new()).0
+        }
+    }
+
+    // The consumer symbols' pure half: a valid pair installs the rule on the
+    // shared context; a payload that is not UTF-8 drops the WHOLE call — no
+    // half rule, and the context is not even created (the initializer does not
+    // run), because an `extern "C"` symbol must not panic across the component
+    // boundary.
+    //
+    // MUT:wire-rewrite-lossy-decodes — `String::from_utf8_lossy` on either
+    // payload reds the drop assertions (the call would succeed with U+FFFD)
+    // and the initializer-count assertion;
+    // MUT:wire-rewrite-half-a-rule — installing the valid `from` when `to` is
+    // not UTF-8 reds this test twice over: the dropped call creates the context
+    // (the initializer-count assertion) and leaves half a rule behind (the
+    // installed-no-rule assertion);
+    // MUT:wire-rewrite-does-not-install — dropping the install reds the
+    // first-match assertion;
+    // MUT:wire-rewrite-creates-the-context-on-a-dropped-call — consulting
+    // `shared` before the UTF-8 check reds the initializer-count assertion.
+    #[test]
+    fn wire_rewrite_installs_a_valid_pair_and_drops_a_non_utf8_payload() {
+        let created: Rc<Cell<u32>> = Rc::new(Cell::new(0));
+        let bad = [0xffu8, 0xfe];
+        assert!(
+            !wire_rewrite(counting_fetch(&created), b"cube.glb", &bad),
+            "a non-UTF-8 `to` drops the call"
+        );
+        assert!(
+            !wire_rewrite(counting_fetch(&created), &bad, b"https://mirror.example/"),
+            "a non-UTF-8 `from` drops the call"
+        );
+        assert_eq!(created.get(), 0, "and no dropped call makes the context");
+        let (fetch, urls) = fake_fetch(vec![("https://mirror.example/cube.glb", b"mirrored")]);
+        assert!(
+            wire_rewrite(|| fetch, b"cube.glb", b"https://mirror.example/cube.glb"),
+            "a valid pair installs"
+        );
+        let context = shared(|| -> Fetch { panic!("wire_rewrite created the shared context") });
+        let mut borrowed = context.borrow_mut();
+        assert_eq!(
+            borrowed.final_url("cube.glb"),
+            "https://mirror.example/cube.glb",
+            "the valid rule is in force"
+        );
+        assert_eq!(
+            borrowed.final_url("other.glb"),
+            "other.glb",
+            "the dropped calls installed no rule"
+        );
+        assert_eq!(
+            get(&mut borrowed, "cube.glb").as_deref(),
+            Ok(&b"mirrored"[..]),
+            "and the rule answers the fetch"
+        );
+        assert_eq!(urls.borrow().len(), 1);
+    }
+
+    // The provide forwarder stores arbitrary bytes with no UTF-8 check on them,
+    // keys the copy by the URL as the WIT function says, and drops a non-UTF-8
+    // URL without making a context. An empty payload (`len == 0` at the ABI)
+    // is an empty copy, not a failure.
+    //
+    // MUT:wire-provide-requires-utf8-bytes — adding a UTF-8 check on the bytes
+    // reds the binary-bytes assertion (the copy would not be stored);
+    // MUT:wire-provide-accepts-a-non-utf8-url — a lossy URL decode reds the
+    // dropped-call assertion and the initializer-count assertion;
+    // MUT:wire-provide-not-forwarded — dropping the install reds every
+    // bytes assertion.
+    #[test]
+    fn wire_provide_keeps_binary_bytes_and_drops_a_non_utf8_url() {
+        let created: Rc<Cell<u32>> = Rc::new(Cell::new(0));
+        assert!(
+            !wire_provide(counting_fetch(&created), &[0xffu8, 0xfe], b"junk"),
+            "a non-UTF-8 URL drops the call"
+        );
+        assert_eq!(created.get(), 0, "and does not make the context");
+        let (fetch, urls) = fake_fetch(Vec::new());
+        assert!(
+            wire_provide(|| fetch, b"scene.toml", b"schema = 1\n"),
+            "a valid URL stores the copy"
+        );
+        assert!(
+            wire_provide(
+                || -> Fetch { panic!("the context exists") },
+                b"binary.bin",
+                &[0xff, 0x00, 0xfe]
+            ),
+            "the bytes are a `list<u8>`: binary is kept, not rejected"
+        );
+        assert!(
+            wire_provide(
+                || -> Fetch { panic!("the context exists") },
+                b"empty.bin",
+                b""
+            ),
+            "an empty payload is an empty copy, not a failure"
+        );
+        let context = shared(|| -> Fetch { panic!("wire_provide created the shared context") });
+        let mut borrowed = context.borrow_mut();
+        assert_eq!(
+            get(&mut borrowed, "scene.toml").as_deref(),
+            Ok(&b"schema = 1\n"[..]),
+            "the text copy answers"
+        );
+        assert_eq!(
+            get(&mut borrowed, "binary.bin").as_deref(),
+            Ok(&[0xff, 0x00, 0xfe][..]),
+            "the binary copy arrives byte for byte"
+        );
+        assert_eq!(
+            get(&mut borrowed, "empty.bin").as_deref(),
+            Ok(&b""[..]),
+            "the empty copy arrives empty"
+        );
+        assert!(urls.borrow().is_empty(), "none of these reached the fetch");
+    }
+
+    // The clear forwarder hands the context's answer back — the C symbol maps
+    // the bool to `i32` — and drops a non-UTF-8 URL answering false without
+    // making a context.
+    //
+    // MUT:wire-clear-always-false — answering false unconditionally reds the
+    // removed assertion; MUT:wire-clear-always-true — answering true reds the
+    // nothing-to-remove and non-UTF-8 assertions; MUT:wire-clear-not-forwarded
+    // — dropping the `install_clear` call reds the nothing-to-remove assertion
+    // first;
+    // MUT:wire-clear-creates-the-context-on-a-dropped-call — consulting
+    // `shared` before the UTF-8 check reds the initializer-count assertion.
+    #[test]
+    fn wire_clear_answers_the_context_and_drops_a_non_utf8_url() {
+        let created: Rc<Cell<u32>> = Rc::new(Cell::new(0));
+        assert!(
+            !wire_clear(counting_fetch(&created), &[0xffu8, 0xfe]),
+            "a non-UTF-8 URL answers false (nothing was removed)"
+        );
+        assert_eq!(created.get(), 0, "and does not make the context");
+        let (fetch, _urls) = fake_fetch(Vec::new());
+        assert!(
+            !wire_clear(|| fetch, b"cube.toml"),
+            "nothing to remove before anything is provided"
+        );
+        let (fetch, _urls) = fake_fetch(Vec::new());
+        wire_provide(|| fetch, b"cube.toml", b"copy");
+        assert!(
+            !wire_clear(
+                || -> Fetch { panic!("the context exists") },
+                &[0xffu8, 0xfe]
+            ),
+            "a non-UTF-8 URL removes nothing even with a copy stored"
+        );
+        assert!(
+            wire_clear(|| -> Fetch { panic!("the context exists") }, b"cube.toml"),
+            "the provided copy was there to remove"
+        );
+        assert!(
+            !wire_clear(|| -> Fetch { panic!("the context exists") }, b"cube.toml"),
+            "and is gone afterwards"
+        );
+    }
+
+    /// The text of a `pub extern "C" fn <name>(…)` declaration in `source`,
+    /// from `pub` through the return type (`{` excluded), so a signature can
+    /// be compared regardless of where rustfmt breaks the lines.
+    fn declarator<'a>(source: &'a str, marker: &str) -> (usize, &'a str) {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("the export {marker} is defined"));
+        let rest = &source[start..];
+        let close = rest.find(')').expect("the parameter list closes");
+        let after = &rest[close + 1..];
+        let end = after
+            .find('{')
+            .or_else(|| after.find(';'))
+            .expect("the signature ends");
+        (start, &rest[..close + 1 + end])
+    }
+
+    /// Collapse runs of whitespace and the formatting rustfmt leaves inside a
+    /// multi-line parameter list (the space after `(`, the trailing comma
+    /// before `)`), so both spellings compare equal.
+    fn compact(signature: &str) -> String {
+        signature
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("( ", "(")
+            .replace(" )", ")")
+            .replace(",)", ")")
+    }
+
+    /// The consumer half of tairitsu's `consumer-resource-hooks` seam: the
+    /// three C symbols `tairitsu-web`'s forwarding arm declares (tairitsu
+    /// `packages/web/src/wit_platform.rs`, the `unsafe extern "C"` block under
+    /// `#[cfg(feature = "consumer-resource-hooks")]`) are defined in `boot`
+    /// with the same names and the same parameter and return types. `boot`
+    /// compiles only for wasm, so the host reads its source; the wasm build is
+    /// the ABI proof — a name tairitsu does not resolve fails the link with an
+    /// undefined reference, and exporting the three again under the world's
+    /// names fails it with `duplicate symbol`.
+    ///
+    /// The signatures compared here are spelled exactly as tairitsu's extern
+    /// block spells them (`from_ptr`/`from_len`, `to_ptr`/`to_len`;
+    /// `url_ptr`/`url_len`, `bytes_ptr`/`bytes_len`; `-> i32`), so a change
+    /// on either side has to be matched on the other.
+    ///
+    /// MUT:wire-symbol-name-typo — renaming a symbol, or defining a second
+    /// function under the tairitsu spelling, reds the exact-count and
+    /// declarator assertions (the wasm link would fail too);
+    /// MUT:wire-symbol-loses-no-mangle — dropping `#[unsafe(no_mangle)]` reds
+    /// the attribute assertion (the symbol would not carry its C name);
+    /// MUT:wire-symbol-wrong-type — `from_len: u32` or a missing `-> i32` reds
+    /// the declarator assertion.
+    #[test]
+    fn the_three_resource_symbols_match_the_tairitsu_forwarding_arm() {
+        let boot = include_str!("boot.rs");
+        let signatures = [
+            (
+                "tairitsu_component_resource_rewrite",
+                "pub extern \"C\" fn tairitsu_component_resource_rewrite(from_ptr: *const u8, from_len: usize, to_ptr: *const u8, to_len: usize)",
+            ),
+            (
+                "tairitsu_component_resource_provide",
+                "pub extern \"C\" fn tairitsu_component_resource_provide(url_ptr: *const u8, url_len: usize, bytes_ptr: *const u8, bytes_len: usize)",
+            ),
+            (
+                "tairitsu_component_resource_clear",
+                "pub extern \"C\" fn tairitsu_component_resource_clear(url_ptr: *const u8, url_len: usize) -> i32",
+            ),
+        ];
+        for (name, signature) in signatures {
+            assert_eq!(
+                boot.matches(&format!("fn {name}(")).count(),
+                1,
+                "{name} is defined exactly once"
+            );
+            let (start, declaration) = declarator(boot, &format!("pub extern \"C\" fn {name}("));
+            assert_eq!(
+                compact(declaration),
+                compact(signature),
+                "{name} keeps the tairitsu forwarding arm's ABI"
+            );
+            assert!(
+                boot[..start].trim_end().ends_with("#[unsafe(no_mangle)]"),
+                "{name} is exported under its C name"
+            );
+        }
+        // Each symbol forwards into its pure half, and every entry point of
+        // the component hands the shared context the same fetch seam.
+        //
+        // MUT:wire-seam-drifts — the count-per-helper is what stops a swap of
+        // two same-ABI helpers (rewrite <-> provide) from staying green; the
+        // seam count (4) is what keeps all four entry points on one fetch.
+        for helper in ["wire_rewrite", "wire_provide", "wire_clear"] {
+            assert_eq!(
+                boot.matches(&format!("crate::resource::{helper}(")).count(),
+                1,
+                "the {helper} forwarder is called exactly once"
+            );
+        }
+        assert_eq!(
+            boot.matches("|| Box::new(tairitsu_web::fetch_bytes)")
+                .count(),
+            4,
+            "the boot and the three hooks hand over the same fetch seam"
+        );
+        assert!(
+            boot.contains("i32::from(removed)"),
+            "the clear symbol maps wire_clear's bool to the C i32 answer"
         );
     }
 }
