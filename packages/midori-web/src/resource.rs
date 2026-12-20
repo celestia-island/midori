@@ -181,6 +181,38 @@
 //! component model runs a guest on one thread), which is why `Rc` and not
 //! `Arc`.
 //!
+//! # One thread
+//!
+//! The context and the handle [`shared`] returns are a single-threaded
+//! contract: the component model runs a guest on one thread, and the host test
+//! seam is held to the same shape. Three facts make up the contract:
+//!
+//! - The shared slot is a `thread_local!`, not a process-wide singleton. Two
+//!   threads whose first call to [`shared`] is concurrent therefore do not race
+//!   and cannot overwrite each other: each thread builds a context of its own
+//!   (its initializer runs once, on that thread), and a rule or a copy
+//!   installed on one thread is not in force on another. The host test
+//!   `the_shared_context_is_one_per_thread_never_process_wide` pins that.
+//! - Filling the slot is a check-then-set, and it is not atomic against a
+//!   re-entrant initializer: a `fetch()` that calls [`shared`] again creates
+//!   and stores an inner context, and the outer call then replaces it with its
+//!   own, so two contexts exist and the stored one is the outer's. The
+//!   initializers in this crate hand over a seam and nothing else, so the rule
+//!   is for embedders (`fetch` must not call back into [`shared`]), not a
+//!   case this crate reaches; [`shared`]'s own documentation states it beside
+//!   the signature.
+//! - The handle is `Rc<RefCell<ResourceContext>>`: `Rc` is neither `Send` nor
+//!   `Sync`, and this module forbids unsafe code, so a handle cannot cross a
+//!   thread — a `thread::spawn` closure that captures one is a compile error
+//!   (E0277), pinned by the `compile_fail` doctest on [`shared`].
+//!
+//! A host that embeds this crate on several threads and wants one context (one
+//! rule set, one cache) must serialize its work on one thread and reach the
+//! context there; it cannot share the handle, because that does not compile. A
+//! host that calls [`shared`] from whichever thread serves a request gets a
+//! context per thread instead — separate caches and separate rule sets, not
+//! one context fighting itself.
+//!
 //! # An example
 //!
 //! ```
@@ -438,6 +470,20 @@ thread_local! {
 /// creating call is the one the context keeps for its lifetime — `boot` passes
 /// `tairitsu_web::fetch_bytes`; page hooks install on the context this
 /// function already made.
+///
+/// The slot is thread-local, and the handle this returns is single-threaded:
+/// the module's "One thread" section states the contract. In short, another
+/// thread calling `shared` builds a context of its own rather than receiving
+/// this one, and a handle cannot be sent across threads — `Rc` is not `Send`,
+/// so the following does not compile (E0277):
+///
+/// ```compile_fail
+/// let fetch = Box::new(|_url: &str, on_done: Box<dyn FnOnce(Result<Vec<u8>, String>)>| {
+///     on_done(Ok(Vec::new()));
+/// });
+/// let context = midori_web::resource::shared(|| fetch);
+/// std::thread::spawn(move || drop(context));
+/// ```
 pub fn shared(fetch: impl FnOnce() -> Fetch) -> Rc<RefCell<ResourceContext>> {
     // The lookup is its own statement: an `if let` scrutinee keeps its
     // temporaries alive through the block (edition 2024 does not shorten it),
@@ -1205,6 +1251,77 @@ mod tests {
             "and it is the context that fetches"
         );
         assert_eq!(urls.borrow().len(), 1);
+    }
+
+    // The slot is thread-local, not a process-wide singleton: two host threads
+    // that call `shared` (their first call may be concurrent) build a context
+    // each, and neither can overwrite the other's. A process-wide slot (a `OnceLock` or
+    // any single cell) would hand the second thread the first thread's context
+    // instead: the second thread's "already exists" initializer would run (and
+    // panic), and the per-thread record below would hold one entry, not two.
+    // The contexts never leave their threads — the handle is `!Send`, pinned by
+    // the `compile_fail` doctest on `shared` — so the threads share only plain
+    // `Send` values.
+    //
+    // (The harness runs each #[test] on its own thread, which is also why every
+    // test in this module finds an empty slot when it calls `shared`.)
+    //
+    // The discriminating change (a process-wide slot) is not expressible as a
+    // small edit: `ResourceContext` is `!Send` by design (`Rc` fields, a
+    // `Box<dyn Fn>` fetch), so no safe `static` can hold it — that is option (b)
+    // from the residual, and it would change the handle type the rest of the
+    // crate uses. Were one introduced anyway, this test reds it
+    // twice over: the second thread's panicking initializer runs, and the
+    // per-thread record ends up with one entry instead of two.
+    #[test]
+    fn the_shared_context_is_one_per_thread_never_process_wide() {
+        use std::sync::{Arc, Mutex};
+
+        let per_thread: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let per_thread = Arc::clone(&per_thread);
+                std::thread::spawn(move || {
+                    let created = Rc::new(Cell::new(0u32));
+                    let counter = Rc::clone(&created);
+                    let (fetch, urls) = fake_fetch(vec![("cube.glb", b"bytes")]);
+                    let first = shared(|| {
+                        counter.set(counter.get() + 1);
+                        fetch
+                    });
+                    let second = shared(|| -> Fetch {
+                        panic!("this thread's context already exists; the initializer must not run again")
+                    });
+                    assert!(
+                        Rc::ptr_eq(&first, &second),
+                        "repeat calls on one thread return the same context"
+                    );
+                    assert_eq!(created.get(), 1, "the initializer ran once on this thread");
+                    // Use the context on the thread that made it.
+                    let mut borrowed = first.borrow_mut();
+                    assert_eq!(
+                        get(&mut borrowed, "cube.glb").as_deref(),
+                        Ok(&b"bytes"[..]),
+                        "the thread's own context fetches"
+                    );
+                    assert_eq!(urls.borrow().len(), 1, "and fetched once");
+                    per_thread
+                        .lock()
+                        .expect("the per-thread record is not poisoned")
+                        .push(created.get());
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("the thread ran to completion");
+        }
+        assert_eq!(
+            *per_thread
+                .lock()
+                .expect("the per-thread record is not poisoned"),
+            [1, 1],
+            "each thread built its own context exactly once"
+        );
     }
 
     // The page may install a hook before `lifecycle.start` (which is what

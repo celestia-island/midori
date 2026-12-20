@@ -24,6 +24,35 @@ clip's translation channel moved between the two samples) and `--expect-centre`
 alone cannot tell a purple textured cube from the white fallback, since both
 clear it).
 
+Browser instance discipline (workspace rule 10.6). The rule says a browser
+lane probes an already-running CDP endpoint (`/json/version`) and reuses it
+before starting an instance, and that an instance it must start gets a fixed
+persistent profile and a fixed port. Measured against shirabe 0.2.2, the
+version on PATH:
+
+- No CDP reuse. `shirabe debug --help` has only `--port`, `--url` and
+  `--proxy`; `DebugServerConfig` carries no endpoint, and the engine always
+  spawns its own Chromium with `--remote-debugging-port=<a free port>`
+  (`src/engine.rs`). `/json/version` is used by shirabe only to send
+  `Browser.close`. The debug HTTP API is shirabe's own surface, not CDP, so a
+  Chrome already listening on 9222 cannot be driven through it. Reusing an
+  existing CDP endpoint is an upstream gap in shirabe.
+- No persistent profile in the released binary. shirabe's master reads
+  `SHIRABE_PROFILE_DIR` and passes `--user-data-dir`, but npm's 0.2.2 binary
+  has neither (no such variable, no such flag), so its browsers run on a
+  scratch profile that dies with the process. A fixed persistent profile has
+  to wait for an upstream release.
+- The debug API port stays a free port unless `--port` pins it. Several
+  probes share a host and shirabe keeps a machine-wide tab lease for the same
+  reason: two probes on one fixed port would collide and turn a shared host
+  into a flaky red lane.
+
+Within those limits the probe still runs the rule's first step: before it
+starts a browser it asks the existing CDP endpoint (`--cdp-port`, default
+9222, `0` disables) and prints what it found — a live endpoint is named and
+the line says why it cannot be attached to. The browser it then starts is one
+dedicated `shirabe debug`, reaped with its process group when the probe ends.
+
 Usage: python3 tools/web_probe.py --dist <dist dir> [--port 0] [--scene NAME]
        python3 tools/web_probe.py --dist <dist dir> --expect-texture 8x8
        python3 tools/web_probe.py --dist <dist dir> --expect-centre 128,32,127
@@ -567,11 +596,85 @@ def selftest() -> int:
     serve_checks = selftest_scene_replacement()
     if serve_checks < 0:
         return EXIT_ENV
+
+    # The rule 10.6 preflight line: it must name a live endpoint, say it cannot
+    # be attached to, and never claim a reuse shirabe cannot perform; with no
+    # endpoint it says so and that a dedicated browser follows.
+    cdp_lines = [
+        (0, None, ("preflight disabled",)),
+        (9222, None, ("no endpoint at 127.0.0.1:9222", "dedicated shirabe debug")),
+        (
+            9222,
+            "Chrome/155.0.8059.39",
+            ("Chrome/155.0.8059.39", "cannot attach", "upstream gap"),
+        ),
+    ]
+    for port, browser, wants in cdp_lines:
+        line = cdp_probe_line(port, browser)
+        for want in wants:
+            if want not in line:
+                print(
+                    f"selftest: cdp line port={port} browser={browser!r}: wanted {want!r} in {line!r}",
+                    file=sys.stderr,
+                )
+                return EXIT_ENV
+        if browser and "reusing" in line:
+            print(f"selftest: cdp line claimed a reuse: {line!r}", file=sys.stderr)
+            return EXIT_ENV
+
+    # The endpoint probe itself, against loopback servers: a live
+    # /json/version answers its Browser string, an answer without one is not a
+    # CDP endpoint, a closed port answers nothing, and port 0 turns it off.
+    # Without the live server an always-None probe would pass every line case.
+    def serve_version(payload: dict) -> tuple[http.server.ThreadingHTTPServer, int]:
+        class VersionHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - the stdlib method name
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), VersionHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, server.server_address[1]
+
+    server, live_port = serve_version({"Browser": "Chrome/155.0.8059.39"})
+    try:
+        got = cdp_version(live_port)
+    finally:
+        server.shutdown()
+        server.server_close()
+    if got != "Chrome/155.0.8059.39":
+        print(f"selftest: cdp probe on a live endpoint answered {got!r}", file=sys.stderr)
+        return EXIT_ENV
+    server, empty_port = serve_version({"Protocol-Version": "1.3"})
+    try:
+        got = cdp_version(empty_port)
+    finally:
+        server.shutdown()
+        server.server_close()
+    if got is not None:
+        print(f"selftest: cdp probe accepted an answer without Browser: {got!r}", file=sys.stderr)
+        return EXIT_ENV
+    got = cdp_version(free_port(), timeout=0.2)
+    if got is not None:
+        print(f"selftest: cdp probe answered on a closed port: {got!r}", file=sys.stderr)
+        return EXIT_ENV
+    if cdp_version(0) is not None:
+        print("selftest: cdp probe ran with port 0 (disabled)", file=sys.stderr)
+        return EXIT_ENV
+
     verdicts = (
         len(cases) + len(loops) + len(clocks) + len(tracks) + len(textures)
         + len(joints) + len(clips) + len(poses) + len(centres)
         + len(bad_textures) + len(good_centres) + len(bad_centres)
         + checks
+        + len(cdp_lines) + 4
     )
     print(
         f"web_probe selftest: {verdicts} verdicts checked, {serve_checks} serve checks passed"
@@ -606,6 +709,44 @@ def wait_healthy(base: str, timeout: float) -> None:
         except Exception:  # noqa: BLE001 - probe loop
             time.sleep(0.2)
     raise RuntimeError(f"shirabe at {base} never became healthy")
+
+
+# The conventional Chrome DevTools port probed before a browser is started
+# (workspace rule 10.6); `0` turns the probe off.
+DEFAULT_CDP_PORT = 9222
+
+
+def cdp_version(port: int, timeout: float = 1.0) -> str | None:
+    """The browser string an existing CDP endpoint on `port` answers, or None.
+
+    `GET /json/version` is the rule 10.6 probe. shirabe cannot attach to that
+    endpoint (see the module doc), so the caller only reports the finding: the
+    probe exists so the rule's first step runs and its outcome is visible
+    instead of being skipped silently.
+    """
+    if port <= 0:
+        return None
+    url = f"http://127.0.0.1:{port}/json/version"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as response:
+            answer = json.loads(response.read())
+    except (OSError, ValueError):
+        return None
+    browser = answer.get("Browser") if isinstance(answer, dict) else None
+    return browser if isinstance(browser, str) and browser else None
+
+
+def cdp_probe_line(port: int, browser: str | None) -> str:
+    """One line saying what the rule 10.6 preflight found and what follows."""
+    if port <= 0:
+        return "cdp: preflight disabled (--cdp-port 0)"
+    if browser:
+        return (
+            f"cdp: 127.0.0.1:{port} answers {browser!r}; shirabe cannot attach to "
+            "an existing CDP endpoint (upstream gap) — starting a dedicated shirabe debug"
+        )
+    return f"cdp: no endpoint at 127.0.0.1:{port} — starting a dedicated shirabe debug"
 
 
 # The fixed URL the component fetches its scene from (asset::SCENE_URL).
@@ -810,6 +951,13 @@ def main() -> int:
     parser.add_argument("--dist")
     parser.add_argument("--shirabe-bin", default="shirabe")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument(
+        "--cdp-port",
+        type=int,
+        default=DEFAULT_CDP_PORT,
+        metavar="PORT",
+        help="probe an existing CDP endpoint's /json/version first (rule 10.6); 0 disables",
+    )
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument(
         "--scene",
@@ -889,6 +1037,10 @@ def main() -> int:
     page_port = server.server_address[1]
     debug_port = args.port or free_port()
     base = f"http://127.0.0.1:{debug_port}"
+    # Rule 10.6's first step, printed so the gap is visible in every run: a CDP
+    # endpoint that is already up cannot be reused by shirabe 0.2.2, so the
+    # probe records what it found and starts its own browser below.
+    print(cdp_probe_line(args.cdp_port, cdp_version(args.cdp_port)), file=sys.stderr)
     browser = subprocess.Popen(
         [args.shirabe_bin, "debug", "--port", str(debug_port)],
         stdout=subprocess.DEVNULL,
