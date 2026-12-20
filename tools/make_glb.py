@@ -25,6 +25,16 @@ a grey base) is `scenes/light/matte.glb`.
 is `{"uri": "albedo.png"}`, so the tool writes `albedo.png` beside the glb
 (and `--check` compares both).
 
+`webp` is the WebP fixture: a lossless image inside the glb with `mimeType:
+"image/webp"`. `webp-ext` carries the same image twice — once as the image a
+texture's `EXT_texture_webp` extension names, once as the PNG fallback its
+`source` names — so a reader that ignored the extension would decode the other
+image. `ktx2` and `ktx2-basisu` are the two refusal fixtures: a KTX2 identifier
+under `mimeType: "image/ktx2"` and a `KHR_texture_basisu` extension over a PNG
+the reader can decode, which is what makes the refusal, not the bytes, the
+thing under test. Neither is a real KTX2 file: a Basis Universal texture would
+need a transcoder the component does not carry.
+
 The sphere is UV-sphere geometry (no textures, so normals alone), with one
 material: `metallic = 1.0`, low roughness, a neutral base colour. That is the
 one material a `StandardMaterial` needs to show what an environment map is
@@ -67,6 +77,10 @@ FIXTURES = {
     "texture-factor": "packages/midori-web/scenes/texture-factor.glb",
     "texture-external": "packages/midori-web/scenes/texture-external.glb",
     "pbr": "packages/midori-web/scenes/pbr.glb",
+    "webp": "packages/midori-web/scenes/texture-webp.glb",
+    "webp-ext": "packages/midori-web/scenes/texture-webp-ext.glb",
+    "ktx2": "packages/midori-web/scenes/texture-ktx2.glb",
+    "ktx2-basisu": "packages/midori-web/scenes/texture-ktx2-basisu.glb",
 }
 
 
@@ -99,6 +113,14 @@ def bytes_of(fixture: str) -> bytes:
         return build_texture_external()
     if fixture == "pbr":
         return build_pbr()
+    if fixture == "webp":
+        return build_texture_webp()
+    if fixture == "webp-ext":
+        return build_texture_webp_ext()
+    if fixture == "ktx2":
+        return build_texture_ktx2()
+    if fixture == "ktx2-basisu":
+        return build_texture_ktx2_basisu()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 
@@ -817,6 +839,33 @@ JPEG_4X4 = bytes.fromhex(
     "ffd9"
 )
 
+#: A 4x4 lossless (VP8L) WebP with no alpha channel: four 2x2-texel quadrant
+#: cells, red top-left, green top-right, blue bottom-left and white
+#: bottom-right — every texel of a quadrant the same RGB, alpha absent (the
+#: decoder widens it to 255). Embedded as bytes rather than encoded here: the
+#: standard library has no WebP encoder, and a committed fixture has to be byte
+#: for byte whatever libwebp is installed. Generated once with Pillow 12.3.0
+#: (`Image.save(buf, "WEBP", lossless=True, exact=True, quality=100, method=0)`,
+#: libwebp's lossless encoder) and frozen; the Rust reader's tests carry the
+#: same bytes as `gltf::tests::WEBP_4X4` and decode them independently.
+WEBP_4X4 = bytes.fromhex(
+    "524946462c000000574542505650384c1f0000002f03c000001f201048de1f3a8df9171014fc1fddfc47640fe05af011fd0f"
+    "0600"
+)
+
+#: The KTX2 identifier, the twelve bytes a `.ktx2` file starts with
+#: (`«KTX 20»\r\n\x1a\n`). The two KTX2 fixtures carry it — or an image a
+#: `KHR_texture_basisu` extension names — and nothing else: they are the
+#: smallest files that make the reader refuse a Basis Universal texture by name
+#: (no transcoder in the component), not KTX2 files any decoder could draw.
+KTX2_IDENTIFIER = bytes.fromhex("ab4b5458203230bb0d0a1a0a")
+
+#: The `EXT_texture_webp` fixture's fallback texel: a colour no quadrant of
+#: `WEBP_4X4` is (those are pure red, green, blue and white), so a reader that
+#: drew the fallback cannot be mistaken for one that drew the extension's image.
+WEBP_FALLBACK_TEXEL = (10, 20, 30, 255)
+
+
 def _png_chunk(kind: bytes, data: bytes) -> bytes:
     """One PNG chunk: length, type, data, and the standard CRC."""
     crc = zlib.crc32(kind + data) & 0xFFFFFFFF
@@ -873,6 +922,8 @@ def texture_glb(
     factor: list[float] | None,
     material_name: str,
     external: str | None = None,
+    extra_images: list[tuple[bytes, str]] | None = None,
+    texture_object: dict | None = None,
 ) -> bytes:
     """The glTF binary with one base-colour texture: a quad, TEXCOORD_0, and an
     image embedded in the BIN chunk — or, when `external` is a file name,
@@ -884,6 +935,12 @@ def texture_glb(
     a scene's camera looks from, as the skin fixture's is). `image` is the
     encoded file, `mime` its mimeType, and `factor` the material's
     `baseColorFactor` — `None` leaves it out, glTF's default of [1,1,1,1].
+
+    `extra_images` adds more images AFTER `image` (each its own bufferView and
+    its own mimeType), and `texture_object` replaces the whole `textures[0]`
+    object — the one switch that writes `extensions` on a texture, whether
+    `EXT_texture_webp` (which names one image while `source` names another) or
+    `KHR_texture_basisu` (which the component refuses).
 
     The sampler asks for LINEAR_MIPMAP_LINEAR minification (so the upload has to
     generate a mip chain), CLAMP_TO_EDGE wrapping and LINEAR magnification. The
@@ -905,6 +962,8 @@ def texture_glb(
     ]
     if external is None:
         chunks.append(("image", image))
+        for index, (extra, _) in enumerate(extra_images or [], start=1):
+            chunks.append((f"image{index}", extra))
     binary = b""
     views: dict[str, dict[str, int]] = {}
     for name, payload in chunks:
@@ -957,14 +1016,23 @@ def texture_glb(
                 },
             }
         ],
-        "textures": [{"sampler": 0, "source": 0}],
+        "textures": [texture_object or {"sampler": 0, "source": 0}],
         "samplers": [
             {"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}
         ],
         "images": (
             [{"uri": external}]
             if external is not None
-            else [{"bufferView": list(views).index("image"), "mimeType": mime}]
+            else [
+                {"bufferView": list(views).index("image"), "mimeType": mime},
+                *(
+                    {
+                        "bufferView": list(views).index(f"image{index}"),
+                        "mimeType": extra_mime,
+                    }
+                    for index, (_, extra_mime) in enumerate(extra_images or [], start=1)
+                ),
+            ]
         ),
         "accessors": [
             {
@@ -987,7 +1055,7 @@ def texture_glb(
                 **({"target": target} if target is not None else {}),
             }
             for name, target in zip(
-                views, [34962, 34962, 34962, 34963] + ([None] if external is None else [])
+                views, [34962, 34962, 34962, 34963] + [None] * (len(views) - 4)
             )
         ],
         "buffers": [{"byteLength": len(binary)}],
@@ -1065,6 +1133,84 @@ def build_texture_external() -> bytes:
         None,
         "textured-external",
         external=EXTERNAL_IMAGE,
+    )
+
+
+def build_texture_webp() -> bytes:
+    """The WebP fixture: the 4x4 lossless WebP `WEBP_4X4` embedded in the BIN
+    chunk with `mimeType: "image/webp"`, and a material naming it.
+
+    It is the same quad the PNG, JPEG and external fixtures draw, so the image
+    is the only difference between them: a reader that only read PNG or JPEG
+    would refuse this file by name, and the Rust test decodes it to the four
+    quadrant colours.
+    """
+    return texture_glb(WEBP_4X4, "image/webp", None, "textured-webp")
+
+
+def build_texture_webp_ext() -> bytes:
+    """The `EXT_texture_webp` fixture: a texture that names TWO images.
+
+    `textures[0]` is `{"sampler": 0, "source": 1,
+    "extensions": {"EXT_texture_webp": {"source": 0}}}` — the extension names
+    the WebP `images[0]` and the base `source` names `images[1]`, a PNG of a
+    different colour. The extension is what a reader has to read: the fallback
+    is a picture a PNG decoder is happy to draw, so a reader that ignored
+    `extensions` would draw the wrong image and nothing would say so. The
+    document declares no `extensionsUsed` on purpose: the extension is honoured
+    without it (glTF asks a writer to declare what it used, and a file that
+    forgot the declaration still means the same image).
+    """
+    fallback = png_rgba(2, 2, lambda x, y: WEBP_FALLBACK_TEXEL)
+    return texture_glb(
+        WEBP_4X4,
+        "image/webp",
+        None,
+        "textured-webp-ext",
+        extra_images=[(fallback, "image/png")],
+        texture_object={
+            "sampler": 0,
+            "source": 1,
+            "extensions": {"EXT_texture_webp": {"source": 0}},
+        },
+    )
+
+
+def build_texture_ktx2() -> bytes:
+    """The KTX2-mime refusal fixture: `mimeType: "image/ktx2"` on an image whose
+    bufferView holds the KTX2 identifier and nothing else.
+
+    The bytes are not a KTX2 file a transcoder could read; the reader refuses
+    at the mimeType, before it looks at them, which is the order the Rust tests
+    pin. The identifier is still what a real file would start with, so a reader
+    that sniffed the bytes would answer the same refusal.
+    """
+    return texture_glb(KTX2_IDENTIFIER, "image/ktx2", None, "textured-ktx2")
+
+
+def build_texture_ktx2_basisu() -> bytes:
+    """The `KHR_texture_basisu` refusal fixture: a texture whose `extensions`
+    carry `{"KHR_texture_basisu": {"source": 0}}` over an image a PNG decoder
+    CAN read.
+
+    That is the point: the image is a plain PNG, so a reader that ignored the
+    extension would draw it and stay green. The extension is what says the
+    texture is Basis Universal, and the component refuses it by name because it
+    carries no ETC1S/UASTC transcoder. The base `source` is written too: it is
+    the fallback for a loader that does not know the extension, and the
+    component refuses rather than silently drawing the smaller picture.
+    """
+    image = png_rgba(2, 2, lambda x, y: [0, 255, 0, 255])
+    return texture_glb(
+        image,
+        "image/png",
+        None,
+        "textured-ktx2-basisu",
+        texture_object={
+            "sampler": 0,
+            "source": 0,
+            "extensions": {"KHR_texture_basisu": {"source": 0}},
+        },
     )
 
 
@@ -1406,6 +1552,46 @@ def build(metallic: float = 1.0, roughness: float = 0.12, base: float = 0.92) ->
     out += struct.pack("<I", len(document)) + b"JSON" + document
     out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
     return bytes(out)
+
+
+def embedded_image(glb: bytes, index: int = 0) -> bytes:
+    """The bytes behind `images[index]`'s bufferView, out of the glb's BIN
+    chunk. The selftest reads the fixtures' images back with it, so a view
+    offset and length that do not cover the bytes fail here rather than on a
+    page.
+    """
+    json_length = struct.unpack("<I", glb[12:16])[0]
+    document = json.loads(glb[20 : 20 + json_length])
+    image = document["images"][index]
+    view = document["bufferViews"][image["bufferView"]]
+    at = 20 + json_length + 8 + view["byteOffset"]
+    return glb[at : at + view["byteLength"]]
+
+
+def webp_lossless_header(webp: bytes) -> tuple[int, int, bool]:
+    """The (width, height, alpha) a lossless WebP's own header states.
+
+    This tool carries no WebP decoder — the standard library has none, and
+    `tools/` stays stdlib-only so `just gate` runs anywhere — so the RIFF
+    wrapper and the VP8L header bits are all `--selftest` can assert about the
+    frozen constant. The Rust reader decodes the same bytes and asserts the
+    texels the constant documents; the two together are what pins the fixture.
+
+    Raises `ValueError` for anything that is not a RIFF/WEBP file with a VP8L
+    chunk, which is itself asserted by the selftest (a PNG is not a WebP).
+    """
+    if webp[:4] != b"RIFF" or webp[8:12] != b"WEBP":
+        raise ValueError("not a RIFF/WEBP file")
+    if webp[12:16] != b"VP8L":
+        raise ValueError(f"not a lossless bitstream: {webp[12:16]!r}")
+    size = struct.unpack("<I", webp[16:20])[0]
+    if 20 + size > len(webp):
+        raise ValueError("the VP8L chunk runs past the file")
+    payload = webp[20 : 20 + size]
+    if not payload or payload[0] != 0x2F:
+        raise ValueError("no VP8L signature")
+    head = struct.unpack("<I", payload[1:5])[0]
+    return (head & 0x3FFF) + 1, ((head >> 14) & 0x3FFF) + 1, bool((head >> 28) & 1)
 
 
 def selftest() -> int:
@@ -1962,6 +2148,158 @@ def selftest() -> int:
             node_output["type"] == "VEC3" and node_output["count"] == 6,
             "three VEC3 rows a key",
         )
+        # The WebP fixtures. The tool has no WebP decoder (the standard library
+        # has none), so it pins the container and the VP8L header — the
+        # RIFF/WEBP wrapper, 4x4, "no alpha channel" — plus the frozen bytes;
+        # the Rust reader's test decodes the image and asserts the four
+        # quadrant colours the constant documents.
+        expect(
+            committed("webp") == ROOT / "packages/midori-web/scenes/texture-webp.glb",
+            "the WebP fixture is the web component's scenes/texture-webp.glb",
+        )
+        webp_glb = bytes_of("webp")
+        webp_json_length = struct.unpack("<I", webp_glb[12:16])[0]
+        webp_doc = json.loads(webp_glb[20 : 20 + webp_json_length])
+        expect(
+            webp_doc["images"] == [{"bufferView": 4, "mimeType": "image/webp"}],
+            "one image, embedded, with mimeType image/webp",
+        )
+        expect(
+            webp_doc["textures"][0] == {"sampler": 0, "source": 0},
+            "the texture names it",
+        )
+        webp_bytes = embedded_image(webp_glb)
+        expect(webp_bytes == WEBP_4X4, "the embedded image is the frozen WebP")
+        expect(
+            webp_bytes[:4] == b"RIFF" and webp_bytes[8:12] == b"WEBP",
+            "it starts RIFF....WEBP, which is what a uri file sniffs by",
+        )
+        expect(
+            webp_lossless_header(webp_bytes) == (4, 4, False),
+            "four texels a side in a lossless bitstream, no alpha channel",
+        )
+        expect(
+            len(WEBP_4X4) == 52,
+            "the frozen constant is fifty-two bytes: the file, no padding",
+        )
+
+        def raises_value_error(action) -> bool:
+            try:
+                action()
+            except ValueError:
+                return True
+            return False
+
+        expect(
+            raises_value_error(lambda: webp_lossless_header(png_rgba(2, 2, lambda x, y: WEBP_FALLBACK_TEXEL))),
+            "a PNG is not a lossless WebP",
+        )
+        expect(
+            hashlib.sha256(build_texture_webp()).digest() == hashlib.sha256(webp_glb).digest(),
+            "the WebP fixture is byte for byte",
+        )
+        # The extension fixture: one texture, two images. The extension names
+        # the WebP and the base source names a PNG of another colour, so a
+        # reader that ignored `extensions` draws a picture that is not this
+        # file's. No `extensionsUsed` either: the reader is lenient about it.
+        expect(
+            committed("webp-ext") == ROOT / "packages/midori-web/scenes/texture-webp-ext.glb",
+            "the extension fixture is the web component's scenes/texture-webp-ext.glb",
+        )
+        ext_glb = bytes_of("webp-ext")
+        ext_json_length = struct.unpack("<I", ext_glb[12:16])[0]
+        ext_doc = json.loads(ext_glb[20 : 20 + ext_json_length])
+        expect(
+            [image["mimeType"] for image in ext_doc["images"]]
+            == ["image/webp", "image/png"],
+            "the extension's image first, then the fallback",
+        )
+        expect(
+            ext_doc["textures"][0]
+            == {
+                "sampler": 0,
+                "source": 1,
+                "extensions": {"EXT_texture_webp": {"source": 0}},
+            },
+            "the extension names image 0 and the base source names image 1",
+        )
+        expect(
+            embedded_image(ext_glb, 0) == WEBP_4X4,
+            "image 0 is the WebP",
+        )
+        expect(
+            embedded_image(ext_glb, 1)
+            == png_rgba(2, 2, lambda x, y: WEBP_FALLBACK_TEXEL),
+            "image 1 is a PNG a decoder can draw",
+        )
+        expect(
+            [view.get("target") for view in ext_doc["bufferViews"]]
+            == [34962, 34962, 34962, 34963, None, None],
+            "two image views, neither carrying a target",
+        )
+        expect(
+            "extensionsUsed" not in ext_doc,
+            "the extension is honoured without an extensionsUsed declaration",
+        )
+        expect(
+            hashlib.sha256(build_texture_webp_ext()).digest() == hashlib.sha256(ext_glb).digest(),
+            "the extension fixture is byte for byte",
+        )
+        # The two KTX2 refusal fixtures: not KTX2 files a transcoder could
+        # read, the smallest documents that make the reader refuse by name.
+        expect(
+            committed("ktx2") == ROOT / "packages/midori-web/scenes/texture-ktx2.glb",
+            "the KTX2 fixture is the web component's scenes/texture-ktx2.glb",
+        )
+        ktx2_glb = bytes_of("ktx2")
+        ktx2_json_length = struct.unpack("<I", ktx2_glb[12:16])[0]
+        ktx2_doc = json.loads(ktx2_glb[20 : 20 + ktx2_json_length])
+        expect(
+            ktx2_doc["images"][0]["mimeType"] == "image/ktx2",
+            "the image declares image/ktx2",
+        )
+        expect(
+            embedded_image(ktx2_glb) == KTX2_IDENTIFIER,
+            "the bytes are the KTX2 identifier and nothing else",
+        )
+        expect(
+            len(KTX2_IDENTIFIER) == 12 and KTX2_IDENTIFIER[:4] == b"\xabKTX",
+            "the identifier is KTX2's own twelve bytes",
+        )
+        expect(
+            hashlib.sha256(build_texture_ktx2()).digest() == hashlib.sha256(ktx2_glb).digest(),
+            "the KTX2 fixture is byte for byte",
+        )
+        expect(
+            committed("ktx2-basisu")
+            == ROOT / "packages/midori-web/scenes/texture-ktx2-basisu.glb",
+            "the basisu fixture is the web component's scenes/texture-ktx2-basisu.glb",
+        )
+        basisu_glb = bytes_of("ktx2-basisu")
+        basisu_json_length = struct.unpack("<I", basisu_glb[12:16])[0]
+        basisu_doc = json.loads(basisu_glb[20 : 20 + basisu_json_length])
+        expect(
+            basisu_doc["textures"][0]
+            == {
+                "sampler": 0,
+                "source": 0,
+                "extensions": {"KHR_texture_basisu": {"source": 0}},
+            },
+            "the texture carries the extension over a base source",
+        )
+        expect(
+            basisu_doc["images"][0]["mimeType"] == "image/png",
+            "the image itself is a PNG: the extension is what is refused",
+        )
+        expect(
+            embedded_image(basisu_glb)[:8] == bytes([137, 80, 78, 71, 13, 10, 26, 10]),
+            "and it really is a PNG",
+        )
+        expect(
+            hashlib.sha256(build_texture_ktx2_basisu()).digest()
+            == hashlib.sha256(basisu_glb).digest(),
+            "the basisu fixture is byte for byte",
+        )
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
@@ -1988,6 +2326,16 @@ def selftest() -> int:
         "the committed texture-external.glb and albedo.png match",
     )
     expect(main(["pbr", "--check"]) == EXIT_OK, "the committed pbr.glb matches")
+    expect(main(["webp", "--check"]) == EXIT_OK, "the committed texture-webp.glb matches")
+    expect(
+        main(["webp-ext", "--check"]) == EXIT_OK,
+        "the committed texture-webp-ext.glb matches",
+    )
+    expect(main(["ktx2", "--check"]) == EXIT_OK, "the committed texture-ktx2.glb matches")
+    expect(
+        main(["ktx2-basisu", "--check"]) == EXIT_OK,
+        "the committed texture-ktx2-basisu.glb matches",
+    )
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK
 

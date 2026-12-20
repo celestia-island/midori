@@ -8,8 +8,8 @@
 //! canvas, which is what `tools/wasip2_closure.py` holds it to.
 //!
 //! What it draws in this cut: one `model.gltf` (a single primitive, PBR
-//! metallic-roughness with the material's base-colour PNG or JPEG decoded to
-//! RGBA8 and sampled at `TEXCOORD_0` through an `SRGB8_ALPHA8` texture so the
+//! metallic-roughness with the material's base-colour PNG, JPEG or WebP decoded
+//! to RGBA8 and sampled at `TEXCOORD_0` through an `SRGB8_ALPHA8` texture so the
 //! texels arrive linear, multiplied by the material's linear `baseColorFactor`
 //! when the file names a texture or factor — a material-less file keeps the
 //! document's `color`; its `metallicRoughnessTexture` (linear: G roughness, B
@@ -28,8 +28,10 @@
 //! (`gltf::Model::external_images`), `load` fetches each one through the same
 //! `ResourceContext` as the scene and the glb, and
 //! `gltf::install_external_images` decodes it into its slot before the mesh is
-//! uploaded. Shadows, environments, WebP/KTX2 images, `data:` image URIs
-//! and the interface kinds are the next slices;
+//! uploaded. Shadows, environments, `data:` image URIs and the interface kinds
+//! are the next slices; a KTX2 image is refused by name instead (a `.ktx2` in
+//! glTF is Basis Universal, whose ETC1S/UASTC transcoder is not in this
+//! component's wasm footprint), as is an image `mimeType` no decoder here reads;
 //! a textureless model binds a 1×1 white texture so the one program's sampler
 //! has no branch. `scene::frame` takes a `pose_of`, a `morph_of`, a
 //! `joints_of` and a `model_of` lookup: `tracks::Tracks` answers the first from
