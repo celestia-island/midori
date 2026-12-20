@@ -29,10 +29,11 @@ pub mod consts {
     pub const FRAGMENT_SHADER: u32 = 0x8B30;
     pub const COMPILE_STATUS: u32 = 0x8B81;
     pub const LINK_STATUS: u32 = 0x8B82;
-    // -- textures: the one base-colour sampler this program reads.
+    // -- textures: the five sampler slots this program reads (units 0..=4).
     pub const TEXTURE_2D: u32 = 0x0DE1;
     /// `TEXTURE0` — the registry value `activeTexture` takes, not the unit
-    /// index: the WIT op hands its argument straight to GL.
+    /// index: the WIT op hands its argument straight to GL. The other four
+    /// units are `TEXTURE0 + n` (`texture_unit`).
     pub const TEXTURE0: u32 = 0x84C0;
     pub const TEXTURE_MIN_FILTER: u32 = 0x2801;
     pub const TEXTURE_MAG_FILTER: u32 = 0x2800;
@@ -92,6 +93,25 @@ pub const WEIGHTS_LOCATION: u32 = JOINTS_LOCATION + 1;
 /// WebGL 2 context guarantees sixteen attribute slots, so seven (9..=15) remain
 /// for tangents and colours.
 pub const UV_LOCATION: u32 = WEIGHTS_LOCATION + 1;
+
+/// The texture unit of the base-colour sampler, which every draw has bound
+/// since the first texture slice; the four PBR slots take the next four units
+/// in order. WebGL 2 guarantees sixteen fragment texture units (OpenGL ES 3.0
+/// §6.2, `MAX_TEXTURE_IMAGE_UNITS` ≥ 16), so five are inside the budget.
+pub const BASE_COLOR_UNIT: u32 = 0;
+/// Unit 1: `metallicRoughnessTexture` — linear data (G roughness, B metallic).
+pub const METALLIC_ROUGHNESS_UNIT: u32 = BASE_COLOR_UNIT + 1;
+/// Unit 2: `normalTexture` — linear tangent-space normals.
+pub const NORMAL_UNIT: u32 = METALLIC_ROUGHNESS_UNIT + 1;
+/// Unit 3: `occlusionTexture` — linear, R channel.
+pub const OCCLUSION_UNIT: u32 = NORMAL_UNIT + 1;
+/// Unit 4: `emissiveTexture` — sRGB.
+pub const EMISSIVE_UNIT: u32 = OCCLUSION_UNIT + 1;
+
+/// `TEXTURE0 + unit`: the registry value `activeTexture` takes for a unit.
+pub const fn texture_unit(unit: u32) -> u32 {
+    consts::TEXTURE0 + unit
+}
 
 /// One `vertexAttribPointer` call's arguments: the location the shader reads,
 /// how many components a vertex has there, whether they are normalised (never
@@ -215,9 +235,11 @@ pub trait Gl {
 }
 
 /// A texture uploaded once: RGBA8 texels, the sampler's parameters applied, and
-/// whether a mip chain was generated. Every texture this crate uploads is a
-/// base-colour one, so its internal format is `SRGB8_ALPHA8`: the file's bytes
-/// are sRGB-encoded and the sampler hands the fragment stage linear values.
+/// whether a mip chain was generated. Colour slots (the base colour and the
+/// emissive map) use `SRGB8_ALPHA8`, so the sampler hands the fragment stage
+/// linear values; data slots (metallic-roughness, normal, occlusion) keep plain
+/// `RGBA8`, because their bytes are linear numbers and decoding them as sRGB
+/// would draw the data too dark.
 #[allow(missing_docs)] // a field or variant is its own name
 pub struct TextureOnGpu {
     pub handle: Handle,
@@ -262,6 +284,36 @@ impl TextureOnGpu {
         texture
     }
 
+    /// The 1×1 opaque white texture the linear data slots bind when the file
+    /// fills none: clamp wrapping, LINEAR both ways, no mip chain, plain
+    /// `RGBA8`.
+    ///
+    /// White is the neutral texel for every one of them and is what lets the
+    /// shader sample unconditionally: the metallic-roughness map's G/B are
+    /// multiplied by the factors (1 × factor = factor), the occlusion map's R
+    /// scales nothing (1 is no occlusion), and the emissive map multiplies a
+    /// factor that defaults to black. The normal slot binds it too, but its
+    /// `u_has_normal_texture` flag keeps it unsampled — an 8-bit texel cannot
+    /// encode an exact flat (0,0,1) tangent normal, so that branch is the only
+    /// way an untextured surface's normal stays exactly the vertex normal.
+    pub fn white_linear(gl: &dyn Gl) -> TextureOnGpu {
+        let mut texture = TextureOnGpu::upload_rgba(
+            gl,
+            1,
+            1,
+            &[255, 255, 255, 255],
+            crate::gltf::Sampler {
+                wrap_s: crate::gltf::Wrap::ClampToEdge,
+                wrap_t: crate::gltf::Wrap::ClampToEdge,
+                min_filter: crate::gltf::MinFilter::Linear,
+                mag_filter: crate::gltf::Filter::Linear,
+            },
+            false,
+        );
+        texture.fallback = true;
+        texture
+    }
+
     /// Upload a decoded base-colour texture: one `texImage2D` of RGBA8 bytes at
     /// level 0 with an `SRGB8_ALPHA8` internal format, its four `texParameteri`
     /// values, and `generateMipmap` when the min filter asks for a mip chain.
@@ -288,6 +340,21 @@ impl TextureOnGpu {
         )
     }
 
+    /// Upload a decoded linear data texture (metallic-roughness, normal,
+    /// occlusion): the same call as [`TextureOnGpu::upload`] with the plain
+    /// `RGBA8` internal format, because glTF stores those maps as numbers, not
+    /// colours, and an sRGB decode would change them.
+    pub fn upload_linear(gl: &dyn Gl, texture: &crate::gltf::Texture) -> TextureOnGpu {
+        TextureOnGpu::upload_rgba(
+            gl,
+            texture.width,
+            texture.height,
+            &texture.pixels,
+            texture.sampler,
+            false,
+        )
+    }
+
     fn upload_rgba(
         gl: &dyn Gl,
         width: u32,
@@ -296,15 +363,16 @@ impl TextureOnGpu {
         sampler: crate::gltf::Sampler,
         srgb: bool,
     ) -> TextureOnGpu {
-        // Unit 0 is the one unit this program samples, and the texture is bound
-        // there while its parameters are set: `texParameteri` and
-        // `generateMipmap` both act on the texture bound to the ACTIVE unit.
+        // The texture is bound to unit 0 while its parameters are set:
+        // `texParameteri` and `generateMipmap` both act on the texture bound to
+        // the ACTIVE unit, and every draw re-binds every slot to its own unit,
+        // so an upload's choice of unit cannot leak into a frame.
         gl.active_texture(consts::TEXTURE0);
         let handle = gl.create_texture();
         gl.bind_texture(consts::TEXTURE_2D, handle);
-        // The base-colour slot is sRGB; a future linear slot (a
-        // metallic-roughness map, say) passes `false` and keeps the plain
-        // RGBA8 format, because its bytes are already linear data.
+        // The colour slots are sRGB; the data slots (metallic-roughness,
+        // normal, occlusion) pass `false` and keep the plain RGBA8 format,
+        // because their bytes are already linear data.
         let internal_format = if srgb {
             consts::SRGB8_ALPHA8
         } else {
@@ -377,6 +445,26 @@ fn min_filter_of(filter: crate::gltf::MinFilter) -> u32 {
     }
 }
 
+/// Everything [`MeshOnGpu::upload`] needs to know about a material: the five
+/// sampler slots — each `None` uploads that slot's 1×1 fallback — and the
+/// factors that multiply them.
+///
+/// The base-colour and emissive textures are sRGB (glTF's colour slots); the
+/// metallic-roughness, normal and occlusion maps are linear data and keep
+/// plain `RGBA8`. `Default` is the material-less case: no texture, no factors,
+/// white fallbacks and no emission — the cube the component is built with.
+#[allow(missing_docs)] // a field is its own name
+#[derive(Default)]
+pub struct MeshMaterial<'a> {
+    pub texture: Option<&'a crate::gltf::Texture>,
+    pub base_color_factor: Option<[f32; 4]>,
+    pub metallic_roughness: Option<&'a crate::gltf::MetallicRoughness>,
+    pub normal_texture: Option<&'a crate::gltf::NormalTexture>,
+    pub occlusion_texture: Option<&'a crate::gltf::OcclusionTexture>,
+    pub emissive_texture: Option<&'a crate::gltf::Texture>,
+    pub emissive_factor: [f32; 3],
+}
+
 /// A mesh uploaded once and drawn many times.
 #[allow(missing_docs)] // a field or variant is its own name
 pub struct MeshOnGpu {
@@ -398,6 +486,31 @@ pub struct MeshOnGpu {
     /// flat-colour switch, so a file's material wins when the file carries one,
     /// and a material-less file keeps the document's `color`.
     pub base_color_factor: Option<[f32; 4]>,
+    /// The file's `[metallic, roughness]` factors, or `None` when the material
+    /// names no `metallicRoughnessTexture` and writes neither factor — where a
+    /// draw keeps the document's `metallic`/`roughness` channels, the values a
+    /// material-less file (the cube) has always drawn with. `Some` carries
+    /// glTF's 1.0 default for whichever factor the file left out.
+    pub metallic_roughness: Option<[f32; 2]>,
+    /// The metallic-roughness texture on unit 1: the file's (linear) or the
+    /// 1×1 white fallback, whose G/B are 1.0 — the product of the shader is
+    /// factor × 1 = factor, which is glTF's "no texture" answer.
+    pub metallic_roughness_texture: TextureOnGpu,
+    /// The normal map on unit 2: the file's (linear) or a 1×1 fallback that
+    /// `u_has_normal_texture` keeps unsampled.
+    pub normal_texture: TextureOnGpu,
+    /// The normal map's `scale`, glTF's default 1.0.
+    pub normal_scale: f32,
+    /// The occlusion map on unit 3: the file's (linear) or a 1×1 white
+    /// fallback — R = 1.0 is no occlusion.
+    pub occlusion_texture: TextureOnGpu,
+    /// The occlusion map's `strength`, glTF's default 1.0.
+    pub occlusion_strength: f32,
+    /// The emissive map on unit 4: the file's (sRGB) or a 1×1 white fallback,
+    /// which multiplies the factor to itself (and the default factor is zero).
+    pub emissive_texture: TextureOnGpu,
+    /// The linear `emissiveFactor`, glTF's default `[0,0,0]`.
+    pub emissive_factor: [f32; 3],
     /// Every buffer the VAO reads: position, normal, indices, the morph deltas,
     /// the skin's two when present, and the UV pair when present.
     _buffers: Vec<Handle>,
@@ -408,15 +521,10 @@ impl MeshOnGpu {
     /// (at most `MAX_MORPH`; `read_mesh` refuses more by name, so a longer
     /// list can only be a hand-built `Mesh`, and the shader has no slot for
     /// it), an index buffer, the skin's and UV attributes when the mesh carries
-    /// them, and a VAO binding them. `texture` is the file's base-colour image;
-    /// `None` uploads the 1×1 white fallback so the program's sampler is always
-    /// complete.
-    pub fn upload(
-        gl: &dyn Gl,
-        mesh: &crate::Mesh,
-        texture: Option<&crate::gltf::Texture>,
-        base_color_factor: Option<[f32; 4]>,
-    ) -> MeshOnGpu {
+    /// them, and a VAO binding them. `material` carries the five sampler slots
+    /// — each `None` uploads that slot's 1×1 fallback, so every sampler is
+    /// always complete — and the factors a draw uploads with them.
+    pub fn upload(gl: &dyn Gl, mesh: &crate::Mesh, material: &MeshMaterial<'_>) -> MeshOnGpu {
         let positions: Vec<f32> = mesh
             .positions
             .iter()
@@ -509,10 +617,38 @@ impl MeshOnGpu {
             Some(gl.buffer(consts::ARRAY_BUFFER, &bytes, consts::STATIC_DRAW))
         };
         let vertex_array = gl.vertex_array(p, n, i, &morphs, skin, uv);
-        let texture = match texture {
+        // The textures in slot order — base colour (unit 0), then the four PBR
+        // slots — so the upload log is the unit order and a test that counts
+        // them reads the same sequence the draws bind.
+        let texture = match material.texture {
             Some(texture) => TextureOnGpu::upload(gl, texture),
             None => TextureOnGpu::white(gl),
         };
+        let metallic_roughness_texture = match material
+            .metallic_roughness
+            .and_then(|metallic_roughness| metallic_roughness.texture.as_ref())
+        {
+            Some(texture) => TextureOnGpu::upload_linear(gl, texture),
+            None => TextureOnGpu::white_linear(gl),
+        };
+        let normal_texture = match material.normal_texture {
+            Some(normal) => TextureOnGpu::upload_linear(gl, &normal.texture),
+            None => TextureOnGpu::white_linear(gl),
+        };
+        let occlusion_texture = match material.occlusion_texture {
+            Some(occlusion) => TextureOnGpu::upload_linear(gl, &occlusion.texture),
+            None => TextureOnGpu::white_linear(gl),
+        };
+        let emissive_texture = match material.emissive_texture {
+            Some(texture) => TextureOnGpu::upload(gl, texture),
+            None => TextureOnGpu::white(gl),
+        };
+        let metallic_roughness = material.metallic_roughness.map(|metallic_roughness| {
+            [
+                metallic_roughness.metallic_factor,
+                metallic_roughness.roughness_factor,
+            ]
+        });
         let mut buffers = vec![p, n, i];
         buffers.extend(morphs);
         if let Some((joints, weights)) = skin {
@@ -528,7 +664,21 @@ impl MeshOnGpu {
             index_type,
             morph_count,
             texture,
-            base_color_factor,
+            base_color_factor: material.base_color_factor,
+            metallic_roughness,
+            metallic_roughness_texture,
+            normal_texture,
+            normal_scale: material
+                .normal_texture
+                .map(|normal| normal.scale)
+                .unwrap_or(1.0),
+            occlusion_texture,
+            occlusion_strength: material
+                .occlusion_texture
+                .map(|occlusion| occlusion.strength)
+                .unwrap_or(1.0),
+            emissive_texture,
+            emissive_factor: material.emissive_factor,
             _buffers: buffers,
         }
     }
@@ -546,8 +696,32 @@ pub struct Program {
     pub base_color_factor: Handle,
     /// `u_base_color`: the `sampler2D` on texture unit 0 every draw binds.
     pub base_color: Handle,
+    /// `u_metallic`: the per-draw metallic factor — the file's
+    /// `metallicFactor` when the mesh carries one, otherwise the document's
+    /// `metallic` channel. The shader multiplies it by the metallic-roughness
+    /// texture's B channel (1.0 on the fallback, so the factor stands alone).
     pub metallic: Handle,
+    /// `u_roughness`: the per-draw roughness factor, the same rule on the G
+    /// channel.
     pub roughness: Handle,
+    /// `u_metallic_roughness_texture`: the linear `sampler2D` on unit 1.
+    pub metallic_roughness_texture: Handle,
+    /// `u_normal_texture`: the linear normal map on unit 2.
+    pub normal_texture: Handle,
+    /// `u_normal_scale`: `normalTexture.scale`.
+    pub normal_scale: Handle,
+    /// `u_has_normal_texture`: 1 when the mesh carries a normal map, 0 when the
+    /// slot is the fallback — the shader then keeps the vertex normal exactly
+    /// (an 8-bit texel cannot encode an exact flat tangent normal).
+    pub has_normal_texture: Handle,
+    /// `u_occlusion_texture`: the linear occlusion map (R channel) on unit 3.
+    pub occlusion_texture: Handle,
+    /// `u_occlusion_strength`: `occlusionTexture.strength`.
+    pub occlusion_strength: Handle,
+    /// `u_emissive_texture`: the sRGB emissive map on unit 4.
+    pub emissive_texture: Handle,
+    /// `u_emissive_factor`: the linear `emissiveFactor`.
+    pub emissive_factor: Handle,
     pub eye: Handle,
     pub ambient: Handle,
     pub sun_direction: Handle,
@@ -587,6 +761,14 @@ impl Program {
             base_color: at("u_base_color")?,
             metallic: at("u_metallic")?,
             roughness: at("u_roughness")?,
+            metallic_roughness_texture: at("u_metallic_roughness_texture")?,
+            normal_texture: at("u_normal_texture")?,
+            normal_scale: at("u_normal_scale")?,
+            has_normal_texture: at("u_has_normal_texture")?,
+            occlusion_texture: at("u_occlusion_texture")?,
+            occlusion_strength: at("u_occlusion_strength")?,
+            emissive_texture: at("u_emissive_texture")?,
+            emissive_factor: at("u_emissive_factor")?,
             eye: at("u_eye")?,
             ambient: at("u_ambient")?,
             sun_direction: at("u_sun_direction")?,
@@ -635,8 +817,27 @@ pub fn draw_frame(
         // multiplies two linear values.
         let factor = mesh.base_color_factor.unwrap_or(draw.base_color);
         gl.uniform_4f(program.base_color_factor, factor);
-        gl.uniform_1f(program.metallic, draw.metallic);
-        gl.uniform_1f(program.roughness, draw.roughness);
+        // The metallic and roughness factors: the glb material's own pair when
+        // it names a metallic-roughness texture or writes either factor, and
+        // the document's `metallic`/`roughness` channels otherwise — the same
+        // file-wins-else-document rule the base colour follows. A file that
+        // names nothing (the cube) therefore draws with exactly the values it
+        // drew with before this slice, and the shader's `factor × texel`
+        // against the 1×1 white fallback is the factor itself.
+        let [metallic, roughness] = mesh
+            .metallic_roughness
+            .unwrap_or([draw.metallic, draw.roughness]);
+        gl.uniform_1f(program.metallic, metallic);
+        gl.uniform_1f(program.roughness, roughness);
+        gl.uniform_1f(program.normal_scale, mesh.normal_scale);
+        // Not for the default: the sampler is always declared, and the flag is
+        // what keeps an untextured surface's normal exactly the vertex normal.
+        gl.uniform_1i(
+            program.has_normal_texture,
+            i32::from(!mesh.normal_texture.fallback),
+        );
+        gl.uniform_1f(program.occlusion_strength, mesh.occlusion_strength);
+        gl.uniform_3f(program.emissive_factor, mesh.emissive_factor);
         gl.bind_vertex_array(mesh.vertex_array);
         // Every draw sets all four morph weights, the ones past the draw's
         // list to an explicit 0. Not for the GL default: the uniform is zero
@@ -668,18 +869,44 @@ pub fn draw_frame(
                 .unwrap_or(crate::math::Mat4::IDENTITY.0);
             gl.uniform_matrix(*location, &crate::math::Mat4(columns).to_columns());
         }
-        // The base-colour texture on unit 0, and its unit number in every
-        // draw: the program is shared, so a draw that skipped this would sample
-        // whatever the previous one left bound (or unit 0 before any draw,
-        // which is the incomplete texture — opaque black). Every mesh carries
-        // one, the file's own or the 1×1 white fallback, so the fragment stage
-        // has no branch and no "is there a texture" uniform. The UV slot of a
-        // mesh with no TEXCOORD_0 reads GL's disabled-attribute constant
-        // `(0,0,0,1)`, i.e. coordinate `(0,0)`, which on the 1×1 white texture
-        // is white.
-        gl.active_texture(consts::TEXTURE0);
-        gl.bind_texture(consts::TEXTURE_2D, mesh.texture.handle);
-        gl.uniform_1i(program.base_color, 0);
+        // Every sampler on its own unit (base colour 0, then metallic-roughness
+        // 1, normal 2, occlusion 3, emissive 4), and its unit number uploaded in
+        // every draw: the program is shared, so a draw that skipped this would
+        // sample whatever the previous one left bound (or, before any draw, the
+        // incomplete texture — opaque black). Every mesh carries a complete
+        // texture for each slot, the file's own or that slot's 1×1 fallback, so
+        // the fragment stage has no "is there a texture" branch; the one flag,
+        // `u_has_normal_texture`, exists only because an 8-bit texel cannot
+        // encode an exact flat tangent normal. The UV slot of a mesh with no
+        // TEXCOORD_0 reads GL's disabled-attribute constant `(0,0,0,1)`, i.e.
+        // coordinate `(0,0)`, which on a 1×1 fallback is the same texel.
+        for (unit, handle, sampler) in [
+            (BASE_COLOR_UNIT, mesh.texture.handle, program.base_color),
+            (
+                METALLIC_ROUGHNESS_UNIT,
+                mesh.metallic_roughness_texture.handle,
+                program.metallic_roughness_texture,
+            ),
+            (
+                NORMAL_UNIT,
+                mesh.normal_texture.handle,
+                program.normal_texture,
+            ),
+            (
+                OCCLUSION_UNIT,
+                mesh.occlusion_texture.handle,
+                program.occlusion_texture,
+            ),
+            (
+                EMISSIVE_UNIT,
+                mesh.emissive_texture.handle,
+                program.emissive_texture,
+            ),
+        ] {
+            gl.active_texture(texture_unit(unit));
+            gl.bind_texture(consts::TEXTURE_2D, handle);
+            gl.uniform_1i(sampler, unit as i32);
+        }
         gl.draw_elements(mesh.index_count, mesh.index_type);
     }
 }
@@ -903,6 +1130,33 @@ mod tests {
             .collect()
     }
 
+    /// The material a glb model hands the GPU: every slot the reader filled,
+    /// and the fallback for the rest. The tests that read one of the committed
+    /// fixtures and draw it use this so a slot the reader grew reaches the
+    /// upload without a test forgetting it.
+    fn material_of(model: &crate::gltf::Model) -> MeshMaterial<'_> {
+        MeshMaterial {
+            texture: model.texture.as_ref(),
+            base_color_factor: model.base_color_factor,
+            metallic_roughness: model.metallic_roughness.as_ref(),
+            normal_texture: model.normal_texture.as_ref(),
+            occlusion_texture: model.occlusion_texture.as_ref(),
+            emissive_texture: model.emissive_texture.as_ref(),
+            emissive_factor: model.emissive_factor,
+        }
+    }
+
+    /// The `texParameteri` lines one upload slot set: four lines at `slot * 4`,
+    /// because the five uploads run in slot order and each sets wrap S, wrap T,
+    /// the min filter and the mag filter.
+    fn slot_parameters(r: &recorder::Recorder, slot: usize) -> Vec<String> {
+        lines_starting(r, "texParameteri")
+            .into_iter()
+            .skip(slot * 4)
+            .take(4)
+            .collect()
+    }
+
     /// One `vertexAttribPointer` line as the recorder writes it: the location,
     /// the component count, `normalized = false`, the stride, `offset = 0`, and
     /// the buffer handle.
@@ -949,7 +1203,7 @@ mod tests {
             joints: vec![],
             weights: vec![],
         };
-        let gpu = MeshOnGpu::upload(&r, &mesh, None, None);
+        let gpu = MeshOnGpu::upload(&r, &mesh, &MeshMaterial::default());
         let frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
         draw_frame(&r, &program, &frame, &[("morph.glb", &gpu)]);
         assert_eq!(r.draws(), 1, "one model, one draw");
@@ -1018,7 +1272,7 @@ mod tests {
     fn a_morph_buffer_carries_the_target_s_delta_not_the_base_positions() {
         let r = recorder::Recorder::default();
         let mesh = morph_mesh();
-        MeshOnGpu::upload(&r, &mesh, None, None);
+        MeshOnGpu::upload(&r, &mesh, &MeshMaterial::default());
         let buffers = lines_starting(&r, "buffer");
         // position, normal, indices, tall, wide
         assert_eq!(buffers.len(), 5, "{buffers:?}");
@@ -1063,7 +1317,7 @@ mod tests {
         let r = recorder::Recorder::default();
         let mut wide = morph_mesh();
         wide.indices = vec![0, 1, 70_000];
-        let gpu = MeshOnGpu::upload(&r, &wide, None, None);
+        let gpu = MeshOnGpu::upload(&r, &wide, &MeshMaterial::default());
         assert_eq!(gpu.index_type, consts::UNSIGNED_INT, "u32 index type");
         assert_eq!(gpu.index_count, 3);
         let buffers = lines_starting(&r, "buffer");
@@ -1076,7 +1330,7 @@ mod tests {
         let r = recorder::Recorder::default();
         let narrow = morph_mesh();
         assert!(narrow.indices.iter().all(|&i| i <= u16::MAX as u32));
-        let gpu = MeshOnGpu::upload(&r, &narrow, None, None);
+        let gpu = MeshOnGpu::upload(&r, &narrow, &MeshMaterial::default());
         assert_eq!(gpu.index_type, consts::UNSIGNED_SHORT);
         assert!(
             lines_starting(&r, "buffer")[2].contains(&format!("{} ", narrow.indices.len() * 2)),
@@ -1098,7 +1352,7 @@ mod tests {
         let r = recorder::Recorder::default();
         let mesh = morph_mesh();
         assert_eq!(mesh.morph_targets.len(), 2, "the fixture has two targets");
-        let gpu = MeshOnGpu::upload(&r, &mesh, None, None);
+        let gpu = MeshOnGpu::upload(&r, &mesh, &MeshMaterial::default());
         assert_eq!(gpu.morph_count, 2);
         // position, normal, indices, tall, wide: three buffers would be a
         // mesh whose deltas were never uploaded.
@@ -1124,7 +1378,7 @@ mod tests {
             ..morph_mesh()
         };
         let plain_r = recorder::Recorder::default();
-        MeshOnGpu::upload(&plain_r, &plain, None, None);
+        MeshOnGpu::upload(&plain_r, &plain, &MeshMaterial::default());
         assert_eq!(
             lines_starting(&plain_r, "attrib"),
             vec![attrib_line(0, 3, 12, 1), attrib_line(1, 3, 12, 2)],
@@ -1144,7 +1398,7 @@ mod tests {
     fn every_draw_sets_all_four_morph_uniforms_even_the_zeros() {
         let r = recorder::Recorder::default();
         let program = Program::link(&r).unwrap();
-        let gpu = MeshOnGpu::upload(&r, &morph_mesh(), None, None);
+        let gpu = MeshOnGpu::upload(&r, &morph_mesh(), &MeshMaterial::default());
         // Link looks the four locations up by the names the shader spells.
         for slot in 0..crate::gltf::MAX_MORPH {
             assert!(
@@ -1204,7 +1458,7 @@ mod tests {
             joints: vec![],
             weights: vec![],
         };
-        let gpu = MeshOnGpu::upload(&r, &mesh, None, None);
+        let gpu = MeshOnGpu::upload(&r, &mesh, &MeshMaterial::default());
         assert_eq!(gpu.morph_count, crate::gltf::MAX_MORPH);
         assert_eq!(
             lines_starting(&r, "attrib"),
@@ -1275,7 +1529,7 @@ mod tests {
         let mesh = skinned_mesh();
         assert_eq!(mesh.joints.len(), mesh.weights.len(), "one row a vertex");
         assert_eq!(mesh.joints.len(), 4);
-        MeshOnGpu::upload(&r, &mesh, None, None);
+        MeshOnGpu::upload(&r, &mesh, &MeshMaterial::default());
         assert_eq!(
             lines_starting(&r, "attrib"),
             vec![
@@ -1317,7 +1571,7 @@ mod tests {
         // And a mesh with no skin binds neither slot (it does bind its morph
         // slots, so this is not a VAO that enabled nothing at all).
         let r = recorder::Recorder::default();
-        MeshOnGpu::upload(&r, &morph_mesh(), None, None);
+        MeshOnGpu::upload(&r, &morph_mesh(), &MeshMaterial::default());
         let attribs = lines_starting(&r, "attrib");
         assert_eq!(
             attribs,
@@ -1370,7 +1624,7 @@ mod tests {
             joints: vec![[0, 1, 0, 0]; 3],
             weights: vec![[0.5, 0.5, 0.0, 0.0]; 3],
         };
-        MeshOnGpu::upload(&r, &mesh, None, None);
+        MeshOnGpu::upload(&r, &mesh, &MeshMaterial::default());
         assert_eq!(
             lines_starting(&r, "attrib"),
             vec![
@@ -1401,7 +1655,7 @@ mod tests {
     fn every_draw_sets_the_whole_palette_and_the_identity_past_it() {
         let r = recorder::Recorder::default();
         let program = Program::link(&r).unwrap();
-        let gpu = MeshOnGpu::upload(&r, &skinned_mesh(), None, None);
+        let gpu = MeshOnGpu::upload(&r, &skinned_mesh(), &MeshMaterial::default());
         let mut frame = frame_of(&std::fs::read_to_string("../../scenes/anim/morph.toml").unwrap());
         assert_eq!(frame.draws.len(), 1);
         let first = crate::math::Mat4::trs([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]).0;
@@ -1435,12 +1689,13 @@ mod tests {
     }
 
     // A textured mesh uploads a fourth vertex buffer for TEXCOORD_0 (bound at
-    // slot 8), then the texture itself: one createTexture, activeTexture on
-    // TEXTURE0, bindTexture, one texImage2D of the file's decoded RGBA8 bytes
-    // at level 0 with an SRGB8_ALPHA8 internal format (0x8c43 — the sampler
-    // decodes the sRGB texels to linear), the sampler's four
-    // texParameteri values, and generateMipmap because the file's min filter is
-    // LINEAR_MIPMAP_LINEAR.
+    // slot 8), then the five textures in slot order: one createTexture,
+    // activeTexture on TEXTURE0, bindTexture and a texImage2D each — the file's
+    // decoded RGBA8 bytes at level 0 with an SRGB8_ALPHA8 internal format
+    // (0x8c43 — the sampler decodes the sRGB texels to linear) for the base
+    // colour, a 1×1 RGBA8 white fallback (0x8058) for the four slots the file
+    // names none — then four texParameteri values a slot, and generateMipmap
+    // because the file's min filter is LINEAR_MIPMAP_LINEAR.
     //
     // MUT:upload-skips-uv-buffer — passing None to vertex_array reds the attrib
     // line. MUT:active-texture-uses-unit-index — activeTexture with a unit index
@@ -1452,7 +1707,7 @@ mod tests {
         let r = recorder::Recorder::default();
         let model = crate::gltf::read_glb(include_bytes!("../scenes/texture.glb")).unwrap();
         let texture = model.texture.clone().unwrap();
-        let gpu = MeshOnGpu::upload(&r, &model.mesh, Some(&texture), model.base_color_factor);
+        let gpu = MeshOnGpu::upload(&r, &model.mesh, &material_of(&model));
         assert!(!gpu.texture.fallback, "the file's own texture");
         assert_eq!((gpu.texture.width, gpu.texture.height), (8, 8));
         assert!(gpu.texture.mipmapped);
@@ -1474,25 +1729,72 @@ mod tests {
             ],
             "position and normal, then the UV attribute at slot 8 (two floats a vertex)"
         );
-        assert_eq!(lines_starting(&r, "createTexture").len(), 1);
+        // Five textures, created and bound in slot order: the file's base
+        // colour, then the four slots this file names none of, each its 1×1
+        // fallback. All five handles are distinct — one slot bound to another
+        // slot's texture would sample the wrong image.
+        assert_eq!(
+            lines_starting(&r, "createTexture").len(),
+            5,
+            "{:?}",
+            lines_starting(&r, "createTexture")
+        );
         assert_eq!(
             lines_starting(&r, "activeTexture"),
-            vec!["activeTexture 0x84c0".to_owned()]
+            vec!["activeTexture 0x84c0".to_owned(); 5],
+            "TEXTURE0 is the registry value, not a unit index"
         );
-        assert_eq!(
-            lines_starting(&r, "bindTexture"),
-            vec![format!("bindTexture 0xde1 {:?}", gpu.texture.handle)]
-        );
+        let handles = [
+            gpu.texture.handle,
+            gpu.metallic_roughness_texture.handle,
+            gpu.normal_texture.handle,
+            gpu.occlusion_texture.handle,
+            gpu.emissive_texture.handle,
+        ];
+        let binds = lines_starting(&r, "bindTexture");
+        assert_eq!(binds.len(), 5, "{binds:?}");
+        for (slot, handle) in handles.iter().enumerate() {
+            assert_eq!(
+                binds[slot],
+                format!("bindTexture 0xde1 {handle:?}"),
+                "slot {slot} binds its own texture"
+            );
+        }
+        let mut distinct = handles.to_vec();
+        distinct.sort_by_key(|handle| handle.0);
+        distinct.dedup();
+        assert_eq!(distinct.len(), 5, "five distinct textures");
+        let uploads = lines_starting(&r, "texImage2D");
+        assert_eq!(uploads.len(), 5, "{uploads:?}");
         let sum: u64 = texture.pixels.iter().map(|byte| u64::from(*byte)).sum();
         assert_eq!(
-            lines_starting(&r, "texImage2D"),
-            vec![format!(
+            uploads[0],
+            format!(
                 "texImage2D 0xde1 level=0 internal=0x8c43 8x8 border=0 format=0x1908 kind=0x1401 len=256 sum={sum}"
-            )],
+            ),
             "one SRGB8_ALPHA8 upload of the decoded bytes"
         );
+        for (slot, upload) in uploads.iter().enumerate().skip(1) {
+            let format = if slot == EMISSIVE_UNIT as usize {
+                0x8c43
+            } else {
+                0x8058
+            };
+            assert_eq!(
+                *upload,
+                format!(
+                    "texImage2D 0xde1 level=0 internal={format:#x} 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum=1020"
+                ),
+                "slot {slot} is the white fallback in its slot's format"
+            );
+        }
         assert_eq!(
-            lines_starting(&r, "texParameteri"),
+            lines_starting(&r, "texParameteri").len(),
+            20,
+            "four parameters a slot, five slots"
+        );
+        assert_eq!(
+            slot_parameters(&r, 0),
             vec![
                 "texParameteri 0xde1 0x2802 33071".to_owned(),
                 "texParameteri 0xde1 0x2803 33071".to_owned(),
@@ -1501,10 +1803,22 @@ mod tests {
             ],
             "wrap S, wrap T, min filter, mag filter — each its own value"
         );
+        for slot in 1..5 {
+            assert_eq!(
+                slot_parameters(&r, slot),
+                vec![
+                    "texParameteri 0xde1 0x2802 33071".to_owned(),
+                    "texParameteri 0xde1 0x2803 33071".to_owned(),
+                    "texParameteri 0xde1 0x2801 9729".to_owned(),
+                    "texParameteri 0xde1 0x2800 9729".to_owned(),
+                ],
+                "slot {slot}'s fallback is clamp + linear, no mip chain"
+            );
+        }
         assert_eq!(
             lines_starting(&r, "generateMipmap"),
             vec!["generateMipmap 0xde1".to_owned()],
-            "a mipmapped min filter generates the chain"
+            "only the file's mipmapped min filter generates a chain (the fallbacks are Linear)"
         );
     }
 
@@ -1538,7 +1852,14 @@ mod tests {
                 mag_filter: crate::gltf::Filter::Nearest,
             },
         };
-        let gpu = MeshOnGpu::upload(&r, &mesh, Some(&texture), None);
+        let gpu = MeshOnGpu::upload(
+            &r,
+            &mesh,
+            &MeshMaterial {
+                texture: Some(&texture),
+                ..Default::default()
+            },
+        );
         assert!(!gpu.texture.mipmapped);
         assert!(
             lines_starting(&r, "generateMipmap").is_empty(),
@@ -1546,7 +1867,7 @@ mod tests {
             lines_starting(&r, "generateMipmap")
         );
         assert_eq!(
-            lines_starting(&r, "texParameteri"),
+            slot_parameters(&r, 0),
             vec![
                 "texParameteri 0xde1 0x2802 10497".to_owned(),
                 "texParameteri 0xde1 0x2803 10497".to_owned(),
@@ -1556,38 +1877,69 @@ mod tests {
         );
     }
 
-    // A mesh whose glb names no base-colour texture gets the 1×1 white fallback:
-    // SRGB8_ALPHA8 255,255,255,255 (white is 1.0 either way), clamp + LINEAR
-    // both ways, no mip chain (a min
-    // filter of LINEAR_MIPMAP_LINEAR with no chain is an incomplete texture and
-    // samples black). The fallback flag is what boot publishes as "none".
+    // A mesh whose glb names no texture gets the 1×1 fallbacks of all five
+    // slots: base colour and emissive are SRGB8_ALPHA8 255,255,255,255 (white is
+    // 1.0 either way), the three linear data slots are plain RGBA8 255,255,255,255
+    // (the neutral factor/occlusion/emissive texel), clamp + LINEAR both ways, no
+    // mip chain (a min filter of LINEAR_MIPMAP_LINEAR with no chain is an
+    // incomplete texture and samples black). The fallback flag is what boot
+    // publishes as "none" for the base colour.
     //
-    // MUT:fallback-not-white — uploading [0,0,0,255] reds the sum (1020) assertion,
-    // and a black fallback would darken every untextured scene.
+    // MUT:fallback-not-white — uploading [0,0,0,255] reds the sum (1020)
+    // assertions; MUT:linear-fallback-srgb — uploading the data slots' fallback
+    // with the sRGB format reds their 0x8058 format; MUT:emissive-fallback-srgb
+    // is the other direction on unit 4.
     #[test]
     fn a_mesh_with_no_texture_gets_the_white_fallback() {
         let r = recorder::Recorder::default();
         let mesh = skinned_mesh();
-        let gpu = MeshOnGpu::upload(&r, &mesh, None, None);
-        assert!(gpu.texture.fallback);
-        assert_eq!((gpu.texture.width, gpu.texture.height), (1, 1));
-        assert!(!gpu.texture.mipmapped);
+        let gpu = MeshOnGpu::upload(&r, &mesh, &MeshMaterial::default());
+        for (slot, texture) in [
+            ("base colour", &gpu.texture),
+            ("metallic-roughness", &gpu.metallic_roughness_texture),
+            ("normal", &gpu.normal_texture),
+            ("occlusion", &gpu.occlusion_texture),
+            ("emissive", &gpu.emissive_texture),
+        ] {
+            assert!(texture.fallback, "{slot} is the fallback");
+            assert_eq!(
+                (texture.width, texture.height),
+                (1, 1),
+                "{slot} is one texel"
+            );
+            assert!(!texture.mipmapped, "{slot} has no mip chain");
+        }
+        assert_eq!(gpu.normal_scale, 1.0, "glTF's default normal scale");
+        assert_eq!(
+            gpu.occlusion_strength, 1.0,
+            "glTF's default occlusion strength"
+        );
+        assert_eq!(gpu.emissive_factor, [0.0, 0.0, 0.0], "no emission");
+        assert_eq!(gpu.metallic_roughness, None, "no file factors");
         assert_eq!(
             lines_starting(&r, "texImage2D"),
             vec![
-                "texImage2D 0xde1 level=0 internal=0x8c43 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum=1020".to_owned()
+                "texImage2D 0xde1 level=0 internal=0x8c43 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum=1020".to_owned(),
+                "texImage2D 0xde1 level=0 internal=0x8058 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum=1020".to_owned(),
+                "texImage2D 0xde1 level=0 internal=0x8058 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum=1020".to_owned(),
+                "texImage2D 0xde1 level=0 internal=0x8058 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum=1020".to_owned(),
+                "texImage2D 0xde1 level=0 internal=0x8c43 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum=1020".to_owned(),
             ],
-            "one opaque white texel"
+            "five opaque white texels: sRGB on the colour slots, RGBA8 on the data slots"
         );
-        assert_eq!(
-            lines_starting(&r, "texParameteri"),
-            vec![
-                "texParameteri 0xde1 0x2802 33071".to_owned(),
-                "texParameteri 0xde1 0x2803 33071".to_owned(),
-                "texParameteri 0xde1 0x2801 9729".to_owned(),
-                "texParameteri 0xde1 0x2800 9729".to_owned(),
-            ]
-        );
+        assert_eq!(lines_starting(&r, "texParameteri").len(), 20);
+        for slot in 0..5 {
+            assert_eq!(
+                slot_parameters(&r, slot),
+                vec![
+                    "texParameteri 0xde1 0x2802 33071".to_owned(),
+                    "texParameteri 0xde1 0x2803 33071".to_owned(),
+                    "texParameteri 0xde1 0x2801 9729".to_owned(),
+                    "texParameteri 0xde1 0x2800 9729".to_owned(),
+                ],
+                "slot {slot} is clamp + linear both ways"
+            );
+        }
     }
 
     // The two wrap axes are separate parameters: clamp on S (33071) and repeat
@@ -1674,24 +2026,23 @@ mod tests {
         }
     }
 
-    // Every draw binds a texture to unit 0 and sets the sampler's unit to 0:
-    // the program is shared, so a draw that skipped the bind would sample
-    // whatever the previous one left bound (or the incomplete texture before any
-    // draw, which reads opaque black). The draw's colour goes to the factor
-    // uniform, never to the sampler.
+    // Every draw binds all five slots to their own units (base colour 0, then
+    // metallic-roughness 1, normal 2, occlusion 3, emissive 4) and uploads each
+    // sampler's unit number: the program is shared, so a draw that skipped a
+    // bind would sample whatever the previous one left bound (or the incomplete
+    // texture before any draw, which reads opaque black). Five distinct units
+    // are what make the five samplers independent; two draws on the same mesh
+    // show the block runs every draw.
     //
     // MUT:draw-skips-texture-bind — removing the bind block reds both the bind
-    // count and the sampler-uniform count.
+    // count and the sampler-uniform count. MUT:draw-binds-every-slot-to-zero —
+    // hardcoding the unit to TEXTURE0 reds the activeTexture sequence and the
+    // per-sampler unit uploads.
     #[test]
-    fn every_draw_binds_the_texture_to_unit_zero_and_its_sampler() {
+    fn every_draw_binds_every_slot_to_its_own_unit() {
         let uploads = recorder::Recorder::default();
         let model = crate::gltf::read_glb(include_bytes!("../scenes/texture.glb")).unwrap();
-        let gpu = MeshOnGpu::upload(
-            &uploads,
-            &model.mesh,
-            model.texture.as_ref(),
-            model.base_color_factor,
-        );
+        let gpu = MeshOnGpu::upload(&uploads, &model.mesh, &material_of(&model));
         let r = recorder::Recorder::default();
         let program = Program::link(&r).unwrap();
         let mut frame = frame_of(&std::fs::read_to_string("scenes/cube-texture.toml").unwrap());
@@ -1704,28 +2055,67 @@ mod tests {
         frame.draws.push(frame.draws[0].clone());
         draw_frame(&r, &program, &frame, &[("texture.glb", &gpu)]);
         assert_eq!(r.draws(), 2);
-        assert_eq!(
-            lines_starting(&r, "bindTexture"),
-            vec![
-                format!("bindTexture 0xde1 {:?}", gpu.texture.handle),
-                format!("bindTexture 0xde1 {:?}", gpu.texture.handle),
-            ]
-        );
-        assert_eq!(
-            lines_starting(&r, "activeTexture"),
-            vec!["activeTexture 0x84c0".to_owned(); 2],
-            "TEXTURE0 is the registry value, not a unit index"
-        );
-        let sampler: Vec<String> = r
-            .log()
-            .into_iter()
-            .filter(|line| line.starts_with(&format!("uniform1i {:?} ", program.base_color)))
-            .collect();
-        assert_eq!(sampler.len(), 2, "one sampler upload a draw: {sampler:?}");
-        assert!(
-            sampler.iter().all(|line| line.ends_with(" 0")),
-            "the sampler reads unit 0: {sampler:?}"
-        );
+        let slots = [
+            (BASE_COLOR_UNIT, gpu.texture.handle, program.base_color),
+            (
+                METALLIC_ROUGHNESS_UNIT,
+                gpu.metallic_roughness_texture.handle,
+                program.metallic_roughness_texture,
+            ),
+            (
+                NORMAL_UNIT,
+                gpu.normal_texture.handle,
+                program.normal_texture,
+            ),
+            (
+                OCCLUSION_UNIT,
+                gpu.occlusion_texture.handle,
+                program.occlusion_texture,
+            ),
+            (
+                EMISSIVE_UNIT,
+                gpu.emissive_texture.handle,
+                program.emissive_texture,
+            ),
+        ];
+        // The registry values, spelled: `activeTexture` takes `TEXTURE0 + n`,
+        // not the unit index. Literals, not `texture_unit` — an expectation
+        // computed by the function under test moves with the mutation
+        // (MUT:active-texture-uses-unit-index survived exactly that way once).
+        let mut want_units = vec![
+            "activeTexture 0x84c0".to_owned(),
+            "activeTexture 0x84c1".to_owned(),
+            "activeTexture 0x84c2".to_owned(),
+            "activeTexture 0x84c3".to_owned(),
+            "activeTexture 0x84c4".to_owned(),
+        ];
+        want_units.extend(want_units.clone());
+        let mut want_binds = Vec::new();
+        for _ in 0..2 {
+            for (_, handle, _) in slots {
+                want_binds.push(format!("bindTexture 0xde1 {handle:?}"));
+            }
+        }
+        assert_eq!(lines_starting(&r, "activeTexture"), want_units);
+        assert_eq!(lines_starting(&r, "bindTexture"), want_binds);
+        for (unit, _, sampler) in slots {
+            let uploads: Vec<String> = r
+                .log()
+                .into_iter()
+                .filter(|line| line.starts_with(&format!("uniform1i {sampler:?} ")))
+                .collect();
+            assert_eq!(
+                uploads.len(),
+                2,
+                "one upload a draw for unit {unit}: {uploads:?}"
+            );
+            assert!(
+                uploads
+                    .iter()
+                    .all(|line| line.ends_with(&format!(" {unit}"))),
+                "the slot's sampler reads unit {unit}: {uploads:?}"
+            );
+        }
         assert_eq!(
             r.log()
                 .iter()
@@ -1745,11 +2135,12 @@ mod tests {
     }
 
     // The internal format follows the texture slot, not the renderer: the
-    // base-colour upload is SRGB8_ALPHA8, and the same upload path with
-    // `srgb = false` keeps RGBA8 for a future linear slot (metallic-roughness
-    // data is linear bytes already). Hardcoding SRGB8_ALPHA8 for every slot
-    // would make such a slot encode its data as sRGB and draw too dark; the
-    // hardcoded RGBA8 this slice removes is the other direction.
+    // colour slots (base colour, emissive) upload SRGB8_ALPHA8, and the same
+    // upload path with `srgb = false` (`upload_linear`, which
+    // `the_pbr_fixture_uploads_every_slot_with_its_own_format` pins for the data
+    // slots) keeps RGBA8. Hardcoding SRGB8_ALPHA8 for every slot would decode
+    // the metallic-roughness, normal and occlusion maps as sRGB and draw them
+    // too dark; hardcoding RGBA8 for every slot is the other direction.
     //
     // MUT:linear-slot-uploaded-as-srgb — passing true in place of the `srgb`
     // argument reds the 0x8058 assertion.
@@ -1788,12 +2179,7 @@ mod tests {
         let program = Program::link(&r).unwrap();
         let model = crate::gltf::read_glb(include_bytes!("../scenes/texture-factor.glb")).unwrap();
         assert_eq!(model.base_color_factor, Some([0.5, 0.25, 0.75, 0.5]));
-        let gpu = MeshOnGpu::upload(
-            &r,
-            &model.mesh,
-            model.texture.as_ref(),
-            model.base_color_factor,
-        );
+        let gpu = MeshOnGpu::upload(&r, &model.mesh, &material_of(&model));
         let scene = concat!(
             "schema = 1\nid = \"factor\"\n\n",
             "[[nodes]]\nid = \"quad\"\nkind = \"model.gltf\"\n[nodes.config]\n",
@@ -1838,7 +2224,7 @@ mod tests {
             joints: vec![],
             weights: vec![],
         };
-        let gpu = MeshOnGpu::upload(&r, &mesh, None, None);
+        let gpu = MeshOnGpu::upload(&r, &mesh, &MeshMaterial::default());
         let scene = concat!(
             "schema = 1\nid = \"tinted\"\n\n",
             "[[nodes]]\nid = \"tri\"\nkind = \"model.gltf\"\n[nodes.config]\n",
@@ -1854,6 +2240,226 @@ mod tests {
             lines[0].ends_with(" [1.0, 0.0, 0.0, 1.0]"),
             "the document's #ff0000 reaches the uniform as linear red: {:?}",
             lines[0]
+        );
+    }
+
+    /// Every value uploaded to one `uniform1f` location, in order.
+    fn uniform_1f_uploads(r: &recorder::Recorder, location: Handle) -> Vec<f32> {
+        r.log()
+            .iter()
+            .filter(|line| line.starts_with(&format!("uniform1f {location:?} ")))
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<f32>().unwrap())
+            .collect()
+    }
+
+    // The five PBR slots upload in slot order with the formats glTF gives them:
+    // base colour sRGB, metallic-roughness / normal / occlusion linear RGBA8,
+    // emissive sRGB — and every slot its own image bytes, which the fixture
+    // makes different per slot. A reader that dropped a slot, decoded
+    // images[0] for all of them, or uploaded the data slots as sRGB draws the
+    // wrong data.
+    //
+    // MUT:upload-drops-pbr-slots — answering the four new slots' fallbacks reds
+    // the fallback assertions; MUT:pbr-linear-slots-srgb — uploading the data
+    // slots with `srgb = true` reds their 0x8058 format lines;
+    // MUT:pbr-emissive-linear — uploading the emissive map as RGBA8 reds its
+    // 0x8c43 line.
+    #[test]
+    fn the_pbr_fixture_uploads_every_slot_with_its_own_format() {
+        let r = recorder::Recorder::default();
+        let model = crate::gltf::read_glb(include_bytes!("../scenes/pbr.glb")).unwrap();
+        let gpu = MeshOnGpu::upload(&r, &model.mesh, &material_of(&model));
+        for (slot, texture) in [
+            ("base colour", &gpu.texture),
+            ("metallic-roughness", &gpu.metallic_roughness_texture),
+            ("normal", &gpu.normal_texture),
+            ("occlusion", &gpu.occlusion_texture),
+            ("emissive", &gpu.emissive_texture),
+        ] {
+            assert!(!texture.fallback, "{slot} is the file's own texture");
+        }
+        assert_eq!(gpu.metallic_roughness, Some([0.5, 0.25]));
+        assert_eq!(gpu.normal_scale, 0.5);
+        assert_eq!(gpu.occlusion_strength, 0.75);
+        assert_eq!(gpu.emissive_factor, [0.5, 0.25, 0.125]);
+        let uploads = lines_starting(&r, "texImage2D");
+        assert_eq!(uploads.len(), 5, "{uploads:?}");
+        let base = model.texture.as_ref().unwrap();
+        let base_sum: u64 = base.pixels.iter().map(|byte| u64::from(*byte)).sum();
+        assert_eq!(
+            uploads[0],
+            format!(
+                "texImage2D 0xde1 level=0 internal=0x8c43 {}x{} border=0 format=0x1908 kind=0x1401 len={} sum={base_sum}",
+                base.width,
+                base.height,
+                base.pixels.len()
+            ),
+            "the base colour is the sRGB slot"
+        );
+        // One texel a data slot, with the internal format that slot needs: a
+        // data map decoded as sRGB would arrive darker than the numbers it
+        // stores; the colour slots keep SRGB8_ALPHA8.
+        let slots = [
+            (1, 0x8058u32, [0u8, 64, 128, 255]),
+            (2, 0x8058, [128, 128, 255, 255]),
+            (3, 0x8058, [64, 64, 64, 255]),
+            (4, 0x8c43, [0, 255, 0, 255]),
+        ];
+        for (slot, format, texel) in slots {
+            let sum: u64 = texel.iter().map(|byte| u64::from(*byte)).sum();
+            assert_eq!(
+                uploads[slot],
+                format!(
+                    "texImage2D 0xde1 level=0 internal={format:#x} 1x1 border=0 format=0x1908 kind=0x1401 len=4 sum={sum}"
+                ),
+                "slot {slot}"
+            );
+        }
+        assert_eq!(
+            lines_starting(&r, "generateMipmap").len(),
+            5,
+            "the fixture's sampler asks for mipmaps on every slot"
+        );
+        let mut handles = vec![
+            gpu.texture.handle,
+            gpu.metallic_roughness_texture.handle,
+            gpu.normal_texture.handle,
+            gpu.occlusion_texture.handle,
+            gpu.emissive_texture.handle,
+        ];
+        handles.sort_by_key(|handle| handle.0);
+        handles.dedup();
+        assert_eq!(handles.len(), 5, "five distinct textures");
+    }
+
+    // The glTF material's metallic-roughness pair reaches the per-draw
+    // uniforms, and the normal scale, occlusion strength, emissive factor and
+    // has-normal flag with it. The document writes none of those, so the file's
+    // numbers are what the shader reads — and they are not the document's
+    // defaults (0.0 / 0.8 / 1.0 / 1.0 / [0,0,0]).
+    //
+    // MUT:draw-ignores-file-metallic-roughness — uploading the document's
+    // channels unconditionally reds the pair; MUT:draw-normal-flag-always-zero
+    // — uploading 0 for has_normal_texture reds the flag;
+    // MUT:draw-normal-scale-defaulted / MUT:draw-occlusion-strength-defaulted
+    // / MUT:draw-emissive-factor-defaulted — uploading the glTF default for
+    // the scale / strength / emissive factor reds those assertions.
+    #[test]
+    fn a_gltf_material_pbr_pair_reaches_the_uniforms() {
+        let r = recorder::Recorder::default();
+        let program = Program::link(&r).unwrap();
+        let model = crate::gltf::read_glb(include_bytes!("../scenes/pbr.glb")).unwrap();
+        let gpu = MeshOnGpu::upload(&r, &model.mesh, &material_of(&model));
+        let frame = frame_of(&std::fs::read_to_string("scenes/cube-pbr.toml").unwrap());
+        assert_eq!(frame.draws.len(), 1);
+        assert_eq!(frame.draws[0].metallic, 0.0, "the document writes none");
+        assert_eq!(frame.draws[0].roughness, 0.8, "the document's default");
+        draw_frame(&r, &program, &frame, &[("pbr.glb", &gpu)]);
+        assert_eq!(uniform_1f_uploads(&r, program.metallic), vec![0.5]);
+        assert_eq!(uniform_1f_uploads(&r, program.roughness), vec![0.25]);
+        assert_eq!(uniform_1f_uploads(&r, program.normal_scale), vec![0.5]);
+        assert_eq!(
+            uniform_1f_uploads(&r, program.occlusion_strength),
+            vec![0.75]
+        );
+        assert_eq!(
+            lines_starting(&r, &format!("uniform1i {:?} ", program.has_normal_texture)),
+            vec![format!("uniform1i {:?} 1", program.has_normal_texture)],
+            "the file's normal map is sampled"
+        );
+        assert_eq!(
+            lines_starting(&r, &format!("uniform3f {:?} ", program.emissive_factor)),
+            vec![format!(
+                "uniform3f {:?} [0.5, 0.25, 0.125]",
+                program.emissive_factor
+            )]
+        );
+    }
+
+    // The no-drift pin: a material-less file (the component's cube) draws with
+    // the document's metallic/roughness channels exactly as before this slice,
+    // and the document's default channels (0.0 / 0.8) are what the shipped
+    // scenes write. The five fallbacks are white, the normal flag is 0, and the
+    // scale/strength/emissive uniforms keep glTF's defaults — an untextured
+    // surface samples nothing that tilts its normal or adds light. The texture
+    // fixture, whose material writes 0.0 / 0.8, draws the same pair the
+    // document defaults gave it before.
+    //
+    // MUT:draw-drops-document-metallic — uploading the document values only
+    // when the file has none is the rule; answering glTF's 1.0 defaults for a
+    // material-less file reds the document pair (the cube would turn metal).
+    // MUT:draw-normal-flag-always-one — a material-less surface sampling the
+    // white fallback as a normal reds the flag assertion.
+    #[test]
+    fn a_material_less_file_keeps_the_document_metallic_and_roughness() {
+        let r = recorder::Recorder::default();
+        let program = Program::link(&r).unwrap();
+        let model = crate::gltf::read_glb(include_bytes!("../scenes/cube.glb")).unwrap();
+        assert_eq!(model.metallic_roughness, None, "the cube has no material");
+        assert_eq!(model.normal_texture, None);
+        assert_eq!(model.emissive_factor, [0.0, 0.0, 0.0]);
+        let gpu = MeshOnGpu::upload(&r, &model.mesh, &material_of(&model));
+        assert_eq!(gpu.metallic_roughness, None);
+        let scene = concat!(
+            "schema = 1\nid = \"plain\"\n\n",
+            "[[nodes]]\nid = \"cube\"\nkind = \"model.gltf\"\n[nodes.config]\n",
+            "asset = \"cube.glb\"\nmetallic = 0.9\nroughness = 0.2\n",
+        );
+        let frame = frame_of(scene);
+        draw_frame(&r, &program, &frame, &[("cube.glb", &gpu)]);
+        assert_eq!(
+            uniform_1f_uploads(&r, program.metallic),
+            vec![0.9],
+            "the document's metallic reaches the uniform"
+        );
+        assert_eq!(
+            uniform_1f_uploads(&r, program.roughness),
+            vec![0.2],
+            "the document's roughness reaches the uniform"
+        );
+        assert_eq!(uniform_1f_uploads(&r, program.normal_scale), vec![1.0]);
+        assert_eq!(
+            uniform_1f_uploads(&r, program.occlusion_strength),
+            vec![1.0]
+        );
+        assert_eq!(
+            lines_starting(&r, &format!("uniform1i {:?} ", program.has_normal_texture)),
+            vec![format!("uniform1i {:?} 0", program.has_normal_texture)],
+            "an untextured surface keeps its vertex normal"
+        );
+        assert_eq!(
+            lines_starting(&r, &format!("uniform3f {:?} ", program.emissive_factor)),
+            vec![format!(
+                "uniform3f {:?} [0.0, 0.0, 0.0]",
+                program.emissive_factor
+            )],
+            "no emission"
+        );
+
+        let texture_r = recorder::Recorder::default();
+        let texture_program = Program::link(&texture_r).unwrap();
+        let model = crate::gltf::read_glb(include_bytes!("../scenes/texture.glb")).unwrap();
+        let gpu = MeshOnGpu::upload(&texture_r, &model.mesh, &material_of(&model));
+        let frame = frame_of(&std::fs::read_to_string("scenes/cube-texture.toml").unwrap());
+        assert_eq!(frame.draws.len(), 1);
+        assert_eq!(
+            (frame.draws[0].metallic, frame.draws[0].roughness),
+            (0.0, 0.8),
+            "the document's defaults are the fixture's own factors"
+        );
+        draw_frame(
+            &texture_r,
+            &texture_program,
+            &frame,
+            &[("texture.glb", &gpu)],
+        );
+        assert_eq!(
+            uniform_1f_uploads(&texture_r, texture_program.metallic),
+            vec![0.0]
+        );
+        assert_eq!(
+            uniform_1f_uploads(&texture_r, texture_program.roughness),
+            vec![0.8]
         );
     }
 }

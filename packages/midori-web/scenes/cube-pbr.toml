@@ -1,0 +1,50 @@
+# A quad with every PBR texture slot filled: `pbr.glb` (written by
+# `python3 tools/make_glb.py pbr`) carries a 2-triangle quad with TEXCOORD_0
+# and one material that names all five textures — the 8x8 checker
+# `baseColorTexture` `texture.glb` also carries, a 1x1
+# `metallicRoughnessTexture` (linear: G roughness 64/255, B metallic 128/255),
+# a 1x1 flat `normalTexture`, a 1x1 `occlusionTexture` (R 64/255) and a 1x1
+# sRGB `emissiveTexture` (green) — each with a written factor:
+# metallicFactor 0.5, roughnessFactor 0.25, normalTexture.scale 0.5,
+# occlusionTexture.strength 0.75 and emissiveFactor [0.5, 0.25, 0.125].
+#
+# What to look for: the picture is the checker's purple (the base colour is the
+# same image `cube-texture.toml` draws), lit more specular than the plain quad
+# because metallic 0.5 scales the map's B channel, with a green glow added on
+# top. The GL recorder's tests pin the five units and the upload formats; a
+# browser probe reads the centre pixel and `data-texture` as before.
+#
+# The component fetches the glb THIS document names; the page's SCENE_URL is
+# still `cube.toml`, so this document is reachable by serving it under that
+# name (the same note the other web scenes carry).
+schema = 1
+id = "cube-pbr"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "quad"
+kind = "model.gltf"
+[nodes.config]
+asset = "pbr.glb"

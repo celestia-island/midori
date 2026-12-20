@@ -8,11 +8,17 @@
 //! canvas, which is what `tools/wasip2_closure.py` holds it to.
 //!
 //! What it draws in this cut: one `model.gltf` (a single primitive, PBR
-//! metallic-roughness with its material's one base-colour PNG or JPEG decoded
-//! to RGBA8 and sampled at `TEXCOORD_0` through an `SRGB8_ALPHA8` texture so
-//! the texels arrive linear, multiplied by the material's linear
-//! `baseColorFactor` when the file names a texture or factor — a material-less
-//! file keeps the document's `color` — up to four morph targets with their POSITION
+//! metallic-roughness with the material's base-colour PNG or JPEG decoded to
+//! RGBA8 and sampled at `TEXCOORD_0` through an `SRGB8_ALPHA8` texture so the
+//! texels arrive linear, multiplied by the material's linear `baseColorFactor`
+//! when the file names a texture or factor — a material-less file keeps the
+//! document's `color`; its `metallicRoughnessTexture` (linear: G roughness, B
+//! metallic) times `metallicFactor`/`roughnessFactor` — a material that names
+//! neither keeps the document's `metallic`/`roughness`; its linear
+//! `normalTexture` with `scale`, rotated into world space by a TBN frame from
+//! screen-space derivatives; its linear `occlusionTexture` (R) with `strength`
+//! on the ambient term; and its sRGB `emissiveTexture` with `emissiveFactor` —
+//! up to four morph targets with their POSITION
 //! deltas applied and their NORMAL deltas read but not applied, and a skin of at
 //! most `gltf::MAX_JOINTS` joints whose four-slot vertex weights the vertex
 //! stage applies), `light.directional`, `light.ambient`, a perspective

@@ -61,6 +61,7 @@ FIXTURES = {
     "texture": "packages/midori-web/scenes/texture.glb",
     "texture-jpeg": "packages/midori-web/scenes/texture-jpeg.glb",
     "texture-factor": "packages/midori-web/scenes/texture-factor.glb",
+    "pbr": "packages/midori-web/scenes/pbr.glb",
 }
 
 
@@ -89,6 +90,8 @@ def bytes_of(fixture: str) -> bytes:
         return build_texture_jpeg()
     if fixture == "texture-factor":
         return build_texture_factor()
+    if fixture == "pbr":
+        return build_pbr()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 # The sphere, as a scene about a material wants it: fine enough that a
@@ -1002,6 +1005,148 @@ def build_texture_factor() -> bytes:
     )
 
 
+#: The PBR fixture's data-slot texels, one solid image a slot with bytes no
+#: other slot shares: metallic-roughness (R unused, G roughness = 64/255, B
+#: metallic = 128/255), a flat tangent-space normal, occlusion (R = 64/255) and
+#: an sRGB emissive green. The base colour is the checkerboard `texture.glb`
+#: carries, so the same purple lands at the quad's centre.
+PBR_METALLIC_ROUGHNESS = (0, 64, 128, 255)
+PBR_NORMAL = (128, 128, 255, 255)
+PBR_OCCLUSION = (64, 64, 64, 255)
+PBR_EMISSIVE = (0, 255, 0, 255)
+
+
+def build_pbr() -> bytes:
+    """The web component's PBR fixture: a quad whose material fills all five
+    texture slots — base colour, metallic-roughness (linear: G roughness, B
+    metallic), normal (linear, tangent space), occlusion (linear: R) and
+    emissive (sRGB) — each with a factor no default produces.
+
+    Every slot is its own PNG with distinct bytes, so a reader that bound one
+    slot's image to another slot, or decoded images[0] for every slot, draws
+    different data and the tests can tell. The factors are written:
+    metallicFactor 0.5, roughnessFactor 0.25, normalTexture.scale 0.5,
+    occlusionTexture.strength 0.75 and emissiveFactor [0.5, 0.25, 0.125] —
+    all exact in binary f32, and none of them glTF's default.
+    """
+    positions = [(-1.0, -1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0)]
+    normals = [(0.0, 0.0, 1.0)] * 4
+    uvs = [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
+    indices = (0, 2, 1, 1, 2, 3)
+    images = [
+        png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel),
+        png_rgba(1, 1, lambda x, y: PBR_METALLIC_ROUGHNESS),
+        png_rgba(1, 1, lambda x, y: PBR_NORMAL),
+        png_rgba(1, 1, lambda x, y: PBR_OCCLUSION),
+        png_rgba(1, 1, lambda x, y: PBR_EMISSIVE),
+    ]
+    chunks = [
+        ("positions", b"".join(struct.pack("<3f", *v) for v in positions)),
+        ("normals", b"".join(struct.pack("<3f", *v) for v in normals)),
+        ("uvs", b"".join(struct.pack("<2f", *uv) for uv in uvs)),
+        ("indices", b"".join(struct.pack("<H", i) for i in indices)),
+        ("baseColor", images[0]),
+        ("metallicRoughness", images[1]),
+        ("normal", images[2]),
+        ("occlusion", images[3]),
+        ("emissive", images[4]),
+    ]
+    binary = b""
+    views: dict[str, dict[str, int]] = {}
+    for name, payload in chunks:
+        binary += bytes((4 - len(binary) % 4) % 4)
+        views[name] = {"offset": len(binary), "length": len(payload)}
+        binary += payload
+    binary += bytes((4 - len(binary) % 4) % 4)
+
+    def accessor(name: str, component: int, count: int, kind: str) -> dict:
+        return {
+            "bufferView": list(views).index(name),
+            "componentType": component,
+            "count": count,
+            "type": kind,
+        }
+
+    image_names = ["baseColor", "metallicRoughness", "normal", "occlusion", "emissive"]
+    gltf = {
+        "asset": {"version": "2.0", "generator": "midori tools/make_glb.py"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "pbr-slots", "mesh": 0}],
+        "meshes": [
+            {
+                "name": "pbr-slots",
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                        "indices": 3,
+                        "material": 0,
+                        "mode": 4,
+                    }
+                ],
+            }
+        ],
+        "materials": [
+            {
+                "name": "pbr-slots",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 0},
+                    "baseColorFactor": [0.5, 0.5, 0.5, 1.0],
+                    "metallicRoughnessTexture": {"index": 1},
+                    "metallicFactor": 0.5,
+                    "roughnessFactor": 0.25,
+                },
+                "normalTexture": {"index": 2, "scale": 0.5},
+                "occlusionTexture": {"index": 3, "strength": 0.75},
+                "emissiveTexture": {"index": 4},
+                "emissiveFactor": [0.5, 0.25, 0.125],
+            }
+        ],
+        "textures": [
+            {"sampler": 0, "source": index} for index in range(len(image_names))
+        ],
+        "samplers": [
+            {"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}
+        ],
+        "images": [
+            {"bufferView": list(views).index(name), "mimeType": "image/png"}
+            for name in image_names
+        ],
+        "accessors": [
+            {
+                **accessor("positions", 5126, len(positions), "VEC3"),
+                "min": [min(v[i] for v in positions) for i in range(3)],
+                "max": [max(v[i] for v in positions) for i in range(3)],
+            },
+            accessor("normals", 5126, len(normals), "VEC3"),
+            accessor("uvs", 5126, len(uvs), "VEC2"),
+            accessor("indices", 5123, len(indices), "SCALAR"),
+        ],
+        # Every vertex and index view carries a target; the five images' views
+        # do not (glTF 2.0: the field is for vertex and index buffers).
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": views[name]["offset"],
+                "byteLength": views[name]["length"],
+                **({"target": target} if target is not None else {}),
+            }
+            for name, target in zip(
+                views, [34962, 34962, 34962, 34963, None, None, None, None, None]
+            )
+        ],
+        "buffers": [{"byteLength": len(binary)}],
+    }
+    document = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    document += b" " * ((4 - len(document) % 4) % 4)
+    total = 12 + 8 + len(document) + 8 + len(binary)
+    out = bytearray()
+    out += b"glTF" + struct.pack("<II", 2, total)
+    out += struct.pack("<I", len(document)) + b"JSON" + document
+    out += struct.pack("<I", len(binary)) + b"BIN\0" + binary
+    return bytes(out)
+
+
 def build_morph() -> bytes:
     """The glTF binary with two morph targets, named `tall` and `wide`.
 
@@ -1464,6 +1609,80 @@ def selftest() -> int:
             "baseColorFactor" not in texture_doc["materials"][0]["pbrMetallicRoughness"],
             "the texture fixture writes no factor",
         )
+        # The PBR fixture: one quad whose material fills all five texture
+        # slots, each its own image and each with a written factor — values no
+        # default produces, so a reader that ignored a slot's field can be told
+        # from one that read it.
+        expect(
+            committed("pbr") == ROOT / "packages/midori-web/scenes/pbr.glb",
+            "the PBR fixture is the web component's scenes/pbr.glb",
+        )
+        pbr = bytes_of("pbr")
+        pbr_json_len = struct.unpack("<I", pbr[12:16])[0]
+        pbr_doc = json.loads(pbr[20 : 20 + pbr_json_len])
+        pbr_material = pbr_doc["materials"][0]
+        expect(
+            pbr_material["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"]
+            == 1,
+            "the material names the metallic-roughness texture",
+        )
+        expect(
+            pbr_material["pbrMetallicRoughness"]["metallicFactor"] == 0.5
+            and pbr_material["pbrMetallicRoughness"]["roughnessFactor"] == 0.25,
+            "with its two factors",
+        )
+        expect(
+            pbr_material["normalTexture"] == {"index": 2, "scale": 0.5},
+            "the normal map names its scale",
+        )
+        expect(
+            pbr_material["occlusionTexture"] == {"index": 3, "strength": 0.75},
+            "the occlusion map names its strength",
+        )
+        expect(
+            pbr_material["emissiveTexture"]["index"] == 4
+            and pbr_material["emissiveFactor"] == [0.5, 0.25, 0.125],
+            "the emissive slot keeps both the texture and the factor",
+        )
+        expect(
+            [texture["source"] for texture in pbr_doc["textures"]] == [0, 1, 2, 3, 4],
+            "five textures, one image each",
+        )
+        expect(
+            [image["mimeType"] for image in pbr_doc["images"]]
+            == ["image/png"] * 5,
+            "and five PNGs",
+        )
+        pbr_binary = 20 + pbr_json_len + 8
+
+        def pbr_texel(index: int) -> tuple[int, ...]:
+            image = pbr_doc["images"][index]
+            view = pbr_doc["bufferViews"][image["bufferView"]]
+            at = pbr_binary + view["byteOffset"]
+            png = pbr[at : at + view["byteLength"]]
+            expect(
+                png[:8] == bytes([137, 80, 78, 71, 13, 10, 26, 10]),
+                f"image {index} is a PNG",
+            )
+            idat = struct.unpack(">I", png[33:37])[0]
+            rows = zlib.decompress(png[41 : 41 + idat])
+            return tuple(rows[1:5])
+
+        expect(
+            pbr_texel(0) == TEXTURE_RED,
+            "the base colour is the checker's first texel",
+        )
+        expect(
+            pbr_texel(1) == PBR_METALLIC_ROUGHNESS,
+            "metallic-roughness: G roughness, B metallic",
+        )
+        expect(pbr_texel(2) == PBR_NORMAL, "a flat tangent-space normal")
+        expect(pbr_texel(3) == PBR_OCCLUSION, "the occlusion in R")
+        expect(pbr_texel(4) == PBR_EMISSIVE, "an sRGB emissive green")
+        expect(
+            hashlib.sha256(build_pbr()).digest() == hashlib.sha256(pbr).digest(),
+            "the PBR fixture is byte for byte",
+        )
         # The clip fixture: the same rig plus three clips and two morph
         # targets. Every number is hand-computable, so the reader, the sampler
         # and the palette have an exact answer to answer.
@@ -1632,6 +1851,7 @@ def selftest() -> int:
         main(["texture-factor", "--check"]) == EXIT_OK,
         "the committed texture-factor.glb matches",
     )
+    expect(main(["pbr", "--check"]) == EXIT_OK, "the committed pbr.glb matches")
     print(f"make-glb selftest: {checks} checks, both directions", file=sys.stderr)
     return EXIT_OK
 

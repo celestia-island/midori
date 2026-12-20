@@ -78,13 +78,38 @@
 //! [`MAX_TEXTURE`], and a `baseColorTexture.texCoord` other than 0 (this
 //! reader carries one UV set).
 //!
-//! The factor is `Some` when the material names a `baseColorTexture` or writes
-//! a `baseColorFactor` — glTF's default `[1,1,1,1]` for a material that names
-//! only the texture — and `None` when it names neither, where a draw keeps the
-//! document's `color` channel. `metallicFactor` and `roughnessFactor` are
-//! still left to the document, and so is the document-native distinction
-//! between a file's materials and a flat colour (native's `native = true`;
-//! see `gl` for the rule this component draws by).
+//! The same chain serves the material slots layered over the base colour:
+//!
+//! - `pbrMetallicRoughness.metallicRoughnessTexture` — linear data, not
+//!   colour: the G channel is roughness and the B channel is metallic (glTF
+//!   2.0's metallic-roughness section). `metallicFactor` (default 1.0) and
+//!   `roughnessFactor` (default 1.0) multiply those two channels; with no
+//!   texture they are the surface's metallic and roughness themselves. The
+//!   pair is `None` when the material names neither a texture nor a factor,
+//!   where a draw keeps the document's `metallic`/`roughness` channels — the
+//!   values a material-less glb (the component's own cube) has always drawn
+//!   with. A material with both omitted keeps glTF's defaults, which is what
+//!   `native = true` draws.
+//! - `normalTexture` — linear tangent-space normals, with `scale` (default
+//!   1.0) multiplying the texel's x/y before the normal is renormalised.
+//! - `occlusionTexture` — linear, the R channel is the occlusion, with
+//!   `strength` (default 1.0): `1 + strength * (r - 1)`.
+//! - `emissiveTexture` — **sRGB** (the specification says its RGB components
+//!   are sRGB-encoded, unlike the three data textures above) — and
+//!   `emissiveFactor` (default `[0,0,0]`), which multiplies it.
+//!
+//! Every slot needs `TEXCOORD_0` and refuses any other `texCoord` set, like
+//! the base colour. An image that several slots share is decoded once per
+//! slot; the samplers are independent (each `texture.sampler`).
+//!
+//! The base-colour factor is `Some` when the material names a
+//! `baseColorTexture` or writes a `baseColorFactor` — glTF's default
+//! `[1,1,1,1]` for a material that names only the texture — and `None` when it
+//! names neither, where a draw keeps the document's `color` channel. The
+//! document-native distinction between a file's materials and a flat colour
+//! (native's `native = true`; see `gl` for the rule this component draws by)
+//! is still not a switch here: the file's material wins whenever it names one
+//! of these, and the document is the fallback.
 
 #![forbid(unsafe_code)]
 
@@ -266,6 +291,39 @@ pub struct Texture {
     pub sampler: Sampler,
 }
 
+/// glTF's metallic-roughness pair: the linear texture whose G channel is
+/// roughness and whose B channel is metallic, and the two factors that
+/// multiply it. `Model::metallic_roughness` is `Some` when the material names
+/// the texture or writes either factor, with glTF's 1.0 default for whichever
+/// the file leaves out; `None` when it names neither, where a draw keeps the
+/// document's `metallic`/`roughness`.
+#[allow(missing_docs)] // a field is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetallicRoughness {
+    pub texture: Option<Texture>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+}
+
+/// A material's `normalTexture`: the decoded linear tangent-space normal map
+/// and its `scale` (glTF's default 1.0, multiplying the texel's x and y).
+#[allow(missing_docs)] // a field is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct NormalTexture {
+    pub texture: Texture,
+    pub scale: f32,
+}
+
+/// A material's `occlusionTexture`: the decoded linear image whose R channel
+/// is the occlusion, and its `strength` (glTF's default 1.0: the shader reads
+/// `1 + strength * (r - 1)`).
+#[allow(missing_docs)] // a field is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcclusionTexture {
+    pub texture: Texture,
+    pub strength: f32,
+}
+
 /// A glb as this renderer reads it: the one mesh the primitive draws, and the
 /// skin that poses its vertices when the file carries one.
 #[allow(missing_docs)] // a field or variant is its own name
@@ -293,6 +351,24 @@ pub struct Model {
     /// the material names neither — a draw then keeps the document's `color`
     /// channel, which is the flat colour a material-less glb has always used.
     pub base_color_factor: Option<[f32; 4]>,
+    /// The material's metallic-roughness texture and factors; `None` when the
+    /// material names neither a `metallicRoughnessTexture` nor either factor,
+    /// where a draw keeps the document's `metallic`/`roughness` channels.
+    pub metallic_roughness: Option<MetallicRoughness>,
+    /// The material's normal map and its scale; `None` when the material
+    /// names no `normalTexture` (a draw then keeps the interpolated vertex
+    /// normal).
+    pub normal_texture: Option<NormalTexture>,
+    /// The material's occlusion map and its strength; `None` when the
+    /// material names no `occlusionTexture` (no occlusion).
+    pub occlusion_texture: Option<OcclusionTexture>,
+    /// The material's **sRGB** emissive texture; `None` when the material
+    /// names no `emissiveTexture`.
+    pub emissive_texture: Option<Texture>,
+    /// The material's linear `emissiveFactor`, glTF's default `[0,0,0]` — no
+    /// emission — when the file leaves it out or the primitive has no
+    /// material.
+    pub emissive_factor: [f32; 3],
     /// Every `animations[]` entry the file carries, in the file's order. Empty
     /// for a file with none (or no `animations` key); `clip` chooses the one a
     /// document's `animation = "<clip>"` names and samples it.
@@ -510,18 +586,18 @@ pub enum GlbError {
     WeightNotFinite(usize),
     #[error("vertex {0} has a negative skin weight ({1}); glTF's weights are not negative")]
     WeightNegative(usize, f32),
-    #[error("the primitive carries a baseColorTexture and no TEXCOORD_0")]
+    #[error("the primitive names a texture and carries no TEXCOORD_0")]
     TextureWithoutUv,
     #[error("TEXCOORD_0 has {0} vertices; the mesh has {1}")]
     UvVertexCount(usize, usize),
     #[error("material {0} does not exist")]
     MaterialMissing(usize),
-    #[error("material {0}'s baseColorTexture names no texture index")]
-    TextureIndex(usize),
+    #[error("material {0}'s {1} names no texture index")]
+    TextureIndex(usize, &'static str),
     #[error("material {0} names texture {1} and the file has no such texture")]
     TextureMissing(usize, usize),
-    #[error("material {0}'s baseColorTexture names TEXCOORD_{1}; this reader reads TEXCOORD_0")]
-    TexCoordSet(usize, usize),
+    #[error("material {0}'s {1} names TEXCOORD_{2}; this reader reads TEXCOORD_0")]
+    TexCoordSet(usize, &'static str, usize),
     #[error("texture {0} names no image source")]
     ImageSource(usize),
     #[error("texture {0} names image {1} and the file has no such image")]
@@ -955,7 +1031,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
     let (json, bin) = chunks(bytes)?;
     let mesh = read_primitive(&json, bin)?;
     let skin = read_skin(&json, bin)?;
-    let (texture, base_color_factor) = read_texture(&json, bin, !mesh.uvs.is_empty())?;
+    let material = read_material(&json, bin, !mesh.uvs.is_empty())?;
     let animations = read_animations(&json, bin)?;
     let drawn = mesh_node(&json, 0);
     match (&skin, mesh.joints.is_empty()) {
@@ -990,8 +1066,13 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
     Ok(Model {
         mesh,
         skin,
-        texture,
-        base_color_factor,
+        texture: material.texture,
+        base_color_factor: material.base_color_factor,
+        metallic_roughness: material.metallic_roughness,
+        normal_texture: material.normal_texture,
+        occlusion_texture: material.occlusion_texture,
+        emissive_texture: material.emissive_texture,
+        emissive_factor: material.emissive_factor,
         animations,
         nodes,
         mesh_node,
@@ -1175,41 +1256,56 @@ fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
     })
 }
 
-/// The primitive's base colour: the image its material names, decoded to
-/// RGBA8, and the linear `baseColorFactor` the material starts from.
+/// What the primitive's material says, as this reader reads it — every slot
+/// is `None`/`0`/`1` as glTF's own defaults leave it when the primitive
+/// has no material.
+#[derive(Default)]
+struct MaterialRead {
+    texture: Option<Texture>,
+    base_color_factor: Option<[f32; 4]>,
+    metallic_roughness: Option<MetallicRoughness>,
+    normal_texture: Option<NormalTexture>,
+    occlusion_texture: Option<OcclusionTexture>,
+    emissive_texture: Option<Texture>,
+    emissive_factor: [f32; 3],
+}
+
+/// The primitive's material: the base-colour image and factor, the
+/// metallic-roughness texture and factors, the normal map and its scale, the
+/// occlusion map and its strength, and the emissive texture and factor.
 ///
-/// The factor is `Some` when the material names a `baseColorTexture` or
-/// writes a `baseColorFactor` — glTF's default `[1,1,1,1]` for a material
-/// that names only the texture — and `None` when it names neither, where a
-/// draw keeps the document's `color` channel (`gl::draw_frame` chooses).
+/// Nothing is read when the primitive has no material, and every slot is
+/// `None` when the material does not name it. The base-colour factor is
+/// `Some` when the material names a `baseColorTexture` or writes a
+/// `baseColorFactor` — glTF's default `[1,1,1,1]` for a material that
+/// names only the texture — and `None` when it names neither, where a draw
+/// keeps the document's `color` channel (`gl::draw_frame` chooses). The
+/// metallic-roughness pair follows the same rule with glTF's 1.0 defaults:
+/// `Some` when the file names the texture or writes either factor.
 ///
-/// The texture is `None` when the primitive has no material, or its material
-/// names no `baseColorTexture`. Everything else the chain could get wrong is
-/// refused by name before a pixel is decoded: a field that is present but not a
-/// non-negative integer (`Malformed`), a material or texture or image index
-/// that names nothing, a texture with no `source`, an image written as a `uri`,
-/// a `mimeType` that is neither PNG nor JPEG, a missing `bufferView`, a
-/// `baseColorFactor` that is not four finite numbers (`Malformed`), and (in
-/// the decoders) an interlaced PNG or a side past [`MAX_TEXTURE`].
+/// Everything else the chain could get wrong is refused by name before a
+/// pixel is decoded: a field that is present but not the shape it needs
+/// (`Malformed`), a material or texture or image index that names nothing, a
+/// texture with no `source`, an image written as a `uri`, a `mimeType` that
+/// is neither PNG nor JPEG, a missing `bufferView`, a factor that is not the
+/// numbers glTF's schema calls for (`Malformed`), and (in the decoders) an
+/// interlaced PNG or a side past [`MAX_TEXTURE`].
 ///
 /// `has_uv` is whether the primitive carries `TEXCOORD_0`: a texture with no
 /// coordinates samples one texel at every vertex, so the pair is refused
 /// together rather than drawn as a flat colour.
-fn read_texture(
-    json: &Json,
-    bin: &[u8],
-    has_uv: bool,
-) -> Result<(Option<Texture>, Option<[f32; 4]>), GlbError> {
+fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, GlbError> {
+    let mut material_read = MaterialRead::default();
     let Some(primitive) = json
         .get("meshes")
         .and_then(|meshes| meshes.at(0))
         .and_then(|mesh| mesh.get("primitives"))
         .and_then(|primitives| primitives.at(0))
     else {
-        return Ok((None, None));
+        return Ok(material_read);
     };
     let Some(material_index) = index_of(primitive, "material", "material")? else {
-        return Ok((None, None));
+        return Ok(material_read);
     };
     let material = json
         .get("materials")
@@ -1221,33 +1317,126 @@ fn read_texture(
     // texture still starts from it. A material that names neither a texture nor
     // a factor leaves the base colour to the document, which is the flat colour
     // a material-less glb has always used (see the module docs).
-    let factor = match pbr.and_then(|pbr| pbr.get("baseColorFactor")) {
-        Some(value) => Some(read_base_color_factor(value)?),
+    material_read.base_color_factor = match pbr.and_then(|pbr| pbr.get("baseColorFactor")) {
+        Some(value) => Some(read_factor_array::<4>(value, "baseColorFactor")?),
         None if base_color.is_some() => Some([1.0, 1.0, 1.0, 1.0]),
         None => None,
     };
-    let Some(base_color) = base_color else {
-        return Ok((None, factor));
+    if let Some(base_color) = base_color {
+        material_read.texture = Some(read_texture_slot(
+            json,
+            bin,
+            base_color,
+            material_index,
+            "baseColorTexture",
+            "baseColorTexture.texCoord",
+            has_uv,
+        )?);
+    }
+    // The metallic-roughness pair: glTF's 1.0 defaults for whichever factor the
+    // file leaves out, and `None` when it names neither the texture nor a
+    // factor — where the document's `metallic`/`roughness` stay the draw's
+    // (the cube has no material at all; see the module docs).
+    let metallic = number_of(pbr, "metallicFactor", "metallicFactor")?;
+    let roughness = number_of(pbr, "roughnessFactor", "roughnessFactor")?;
+    let metallic_roughness = pbr.and_then(|pbr| pbr.get("metallicRoughnessTexture"));
+    if metallic_roughness.is_some() || metallic.is_some() || roughness.is_some() {
+        let texture = match metallic_roughness {
+            Some(reference) => Some(read_texture_slot(
+                json,
+                bin,
+                reference,
+                material_index,
+                "metallicRoughnessTexture",
+                "metallicRoughnessTexture.texCoord",
+                has_uv,
+            )?),
+            None => None,
+        };
+        material_read.metallic_roughness = Some(MetallicRoughness {
+            texture,
+            metallic_factor: metallic.unwrap_or(1.0),
+            roughness_factor: roughness.unwrap_or(1.0),
+        });
+    }
+    if let Some(reference) = material.get("normalTexture") {
+        let texture = read_texture_slot(
+            json,
+            bin,
+            reference,
+            material_index,
+            "normalTexture",
+            "normalTexture.texCoord",
+            has_uv,
+        )?;
+        let scale = number_of(Some(reference), "scale", "normalTexture.scale")?.unwrap_or(1.0);
+        material_read.normal_texture = Some(NormalTexture { texture, scale });
+    }
+    if let Some(reference) = material.get("occlusionTexture") {
+        let texture = read_texture_slot(
+            json,
+            bin,
+            reference,
+            material_index,
+            "occlusionTexture",
+            "occlusionTexture.texCoord",
+            has_uv,
+        )?;
+        let strength =
+            number_of(Some(reference), "strength", "occlusionTexture.strength")?.unwrap_or(1.0);
+        material_read.occlusion_texture = Some(OcclusionTexture { texture, strength });
+    }
+    material_read.emissive_factor = match material.get("emissiveFactor") {
+        Some(value) => read_factor_array::<3>(value, "emissiveFactor")?,
+        None => [0.0, 0.0, 0.0],
     };
-    let texture_index = base_color
+    if let Some(reference) = material.get("emissiveTexture") {
+        material_read.emissive_texture = Some(read_texture_slot(
+            json,
+            bin,
+            reference,
+            material_index,
+            "emissiveTexture",
+            "emissiveTexture.texCoord",
+            has_uv,
+        )?);
+    }
+    Ok(material_read)
+}
+
+/// One texture reference of the material: its `index`, its `texCoord` (only 0
+/// is read), the `textures[i].source` image decoded to RGBA8, and the sampler
+/// that reads it. `slot` names the field in the refusals — every slot goes
+/// through this one chain, so a file that breaks it is refused with the field
+/// that named it.
+fn read_texture_slot(
+    json: &Json,
+    bin: &[u8],
+    reference: &Json,
+    material: usize,
+    slot: &'static str,
+    tex_coord_name: &'static str,
+    has_uv: bool,
+) -> Result<Texture, GlbError> {
+    let texture_index = reference
         .get("index")
         .and_then(Json::as_usize)
-        .ok_or(GlbError::TextureIndex(material_index))?;
+        .ok_or(GlbError::TextureIndex(material, slot))?;
     if !has_uv {
         return Err(GlbError::TextureWithoutUv);
     }
     // glTF lets a texture name a UV set; this reader carries TEXCOORD_0 only,
     // so a material asking for another one is refused rather than sampled from
     // the wrong coordinates.
-    if let Some(set) = index_of(base_color, "texCoord", "baseColorTexture.texCoord")?
+    if let Some(set) = index_of(reference, "texCoord", tex_coord_name)?
         && set != 0
     {
-        return Err(GlbError::TexCoordSet(material_index, set));
+        return Err(GlbError::TexCoordSet(material, slot, set));
     }
     let texture = json
         .get("textures")
         .and_then(|textures| textures.at(texture_index))
-        .ok_or(GlbError::TextureMissing(material_index, texture_index))?;
+        .ok_or(GlbError::TextureMissing(material, texture_index))?;
     let image_index = index_of(texture, "source", "texture.source")?
         .ok_or(GlbError::ImageSource(texture_index))?;
     let image = json
@@ -1278,45 +1467,68 @@ fn read_texture(
         _ => return Err(GlbError::UnsupportedMime(image_index, mime.to_owned())),
     };
     let sampler = read_sampler(json, texture_index, texture)?;
-    Ok((
-        Some(Texture {
-            width,
-            height,
-            pixels,
-            sampler,
-        }),
-        factor,
-    ))
+    Ok(Texture {
+        width,
+        height,
+        pixels,
+        sampler,
+    })
 }
 
-/// `pbrMetallicRoughness.baseColorFactor`: four finite numbers, in glTF's
-/// linear RGBA.
+/// A factor array of `N` finite numbers: `baseColorFactor` (four, glTF's
+/// linear RGBA), `emissiveFactor` (three, glTF's linear RGB).
 ///
-/// A field that is present but is not a four-number array is `Malformed`
+/// A field that is present but is not an `N`-number array is `Malformed`
 /// rather than read as the default: a typo in the file would then draw white
 /// where the file meant a colour, and nothing would say so. The numbers are
 /// taken as written — glTF's schema says each lies in `0..=1`, and this reader
-/// passes the four values to the shader the way the reference loaders do
-/// instead of clamping a file that says otherwise.
-fn read_base_color_factor(value: &Json) -> Result<[f32; 4], GlbError> {
+/// passes the values to the shader the way the reference loaders do instead
+/// of clamping a file that says otherwise.
+fn read_factor_array<const N: usize>(
+    value: &Json,
+    name: &'static str,
+) -> Result<[f32; N], GlbError> {
     let Json::Array(items) = value else {
-        return Err(GlbError::Malformed("baseColorFactor"));
+        return Err(GlbError::Malformed(name));
     };
-    if items.len() != 4 {
-        return Err(GlbError::Malformed("baseColorFactor"));
+    if items.len() != N {
+        return Err(GlbError::Malformed(name));
     }
-    let mut factor = [0.0f32; 4];
+    let mut factor = [0.0f32; N];
     for (slot, item) in items.iter().enumerate() {
         let Json::Number(number) = item else {
-            return Err(GlbError::Malformed("baseColorFactor"));
+            return Err(GlbError::Malformed(name));
         };
         let number = *number as f32;
         if !number.is_finite() {
-            return Err(GlbError::Malformed("baseColorFactor"));
+            return Err(GlbError::Malformed(name));
         }
         factor[slot] = number;
     }
     Ok(factor)
+}
+
+/// One optional factor member of a JSON object: `Ok(None)` when the object or
+/// the key is absent, so the caller takes glTF's default, and `Ok(Some(x))`
+/// when the key holds a finite number. A field that is present and is anything
+/// else — a string, `null`, a non-finite number — is `Malformed` rather than
+/// read as the default, for the reason [`read_factor_array`] gives.
+fn number_of(node: Option<&Json>, key: &str, name: &'static str) -> Result<Option<f32>, GlbError> {
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    match node.get(key) {
+        None => Ok(None),
+        Some(Json::Number(number)) => {
+            let number = *number as f32;
+            if number.is_finite() {
+                Ok(Some(number))
+            } else {
+                Err(GlbError::Malformed(name))
+            }
+        }
+        Some(_) => Err(GlbError::Malformed(name)),
+    }
 }
 
 /// An image's bytes: its bufferView, which is a byte range of the one BIN chunk
@@ -4052,6 +4264,300 @@ mod tests {
         assert_eq!((texture.width, texture.height), (8, 8));
     }
 
+    // The committed PBR fixture: a quad whose material fills all five texture
+    // slots. Every slot's image is distinct and every factor is written, so a
+    // reader that dropped a slot, swapped two images or defaulted a factor
+    // cannot pass. The metallic-roughness map keeps its RGBA bytes (the shader
+    // reads G roughness / B metallic — see `glsl`); the normal and occlusion
+    // maps are linear data, and the emissive map is the sRGB slot the GPU
+    // uploads with `SRGB8_ALPHA8` (see `gl`).
+    //
+    // MUT:gltf-pbr-mr-texture-dropped — answering `metallic_roughness.texture`
+    // as None reds the texture assertion; MUT:gltf-pbr-factors-defaulted —
+    // returning 1.0/1.0 instead of the written values reds the factor
+    // assertions; MUT:gltf-pbr-emissive-factor-dropped — defaulting
+    // `emissive_factor` to [0,0,0] reds the emissive assertion;
+    // MUT:gltf-pbr-normal-scale-dropped — defaulting the scale to 1.0 reds
+    // 0.5; MUT:gltf-pbr-occlusion-strength-dropped — the same on 0.75.
+    #[test]
+    fn the_pbr_fixture_reads_every_slot_and_its_factors() {
+        let model = read_glb(include_bytes!("../scenes/pbr.glb")).unwrap();
+        assert_eq!(model.base_color_factor, Some([0.5, 0.5, 0.5, 1.0]));
+        let base = model.texture.unwrap();
+        assert_eq!((base.width, base.height), (8, 8));
+        let metallic_roughness = model.metallic_roughness.unwrap();
+        assert_eq!(metallic_roughness.metallic_factor, 0.5);
+        assert_eq!(metallic_roughness.roughness_factor, 0.25);
+        let mr = metallic_roughness.texture.unwrap();
+        assert_eq!((mr.width, mr.height), (1, 1));
+        assert_eq!(
+            mr.pixels,
+            vec![0, 64, 128, 255],
+            "R unused, G roughness, B metallic, A opaque"
+        );
+        let normal = model.normal_texture.unwrap();
+        assert_eq!(normal.scale, 0.5);
+        assert_eq!((normal.texture.width, normal.texture.height), (1, 1));
+        assert_eq!(normal.texture.pixels, vec![128, 128, 255, 255]);
+        let occlusion = model.occlusion_texture.unwrap();
+        assert_eq!(occlusion.strength, 0.75);
+        assert_eq!((occlusion.texture.width, occlusion.texture.height), (1, 1));
+        assert_eq!(occlusion.texture.pixels, vec![64, 64, 64, 255]);
+        let emissive = model.emissive_texture.unwrap();
+        assert_eq!((emissive.width, emissive.height), (1, 1));
+        assert_eq!(emissive.pixels, vec![0, 255, 0, 255]);
+        assert_eq!(model.emissive_factor, [0.5, 0.25, 0.125]);
+    }
+
+    // A material that names neither a metallic-roughness texture nor either
+    // factor leaves both to the document (`None`): the material-less cube has
+    // always drawn with the document's `metallic`/`roughness`, and the pair is
+    // what keeps that unchanged. A material that names a texture, a factor, or
+    // a slot gets glTF's own defaults for whatever it leaves out — the 1.0
+    // factors, the 1.0 normal scale and occlusion strength, the [0,0,0]
+    // emissive factor — and its own fields for the rest.
+    //
+    // MUT:gltf-pbr-defaulted-not-none — answering Some(1.0, 1.0) when the
+    // material names neither reds the None assertion and the cube's document
+    // channels. MUT:gltf-pbr-factor-default-zero — defaulting a texture-only
+    // pair to 0.0 instead of glTF's 1.0 reds the texture-only assertion.
+    #[test]
+    fn a_material_with_no_pbr_pair_keeps_the_document_values() {
+        // texture.glb writes metallicFactor 0 and roughnessFactor 0.8.
+        let model = read_glb(include_bytes!("../scenes/texture.glb")).unwrap();
+        assert_eq!(
+            model.metallic_roughness,
+            Some(MetallicRoughness {
+                texture: None,
+                metallic_factor: 0.0,
+                roughness_factor: 0.8,
+            })
+        );
+        // Removing both factors from the material leaves the pair to the
+        // document.
+        let bytes = texture_json(r#","metallicFactor":0.0,"roughnessFactor":0.8"#, "");
+        let model = read_glb(&bytes).unwrap();
+        assert_eq!(model.metallic_roughness, None);
+        assert!(model.texture.is_some(), "the base colour is still read");
+        assert_eq!(model.normal_texture, None);
+        assert_eq!(model.occlusion_texture, None);
+        assert_eq!(model.emissive_texture, None);
+        assert_eq!(model.emissive_factor, [0.0, 0.0, 0.0]);
+        // One factor written: the other takes glTF's 1.0 default.
+        let bytes = texture_json(
+            r#""metallicFactor":0.0,"roughnessFactor":0.8"#,
+            r#""metallicFactor":0.5"#,
+        );
+        let model = read_glb(&bytes).unwrap();
+        let metallic_roughness = model.metallic_roughness.unwrap();
+        assert_eq!(
+            (
+                metallic_roughness.metallic_factor,
+                metallic_roughness.roughness_factor
+            ),
+            (0.5, 1.0)
+        );
+        assert!(metallic_roughness.texture.is_none());
+        // A material naming only the four new slots (no base colour at all):
+        // each resolves through the same chain, and the defaults are glTF's.
+        let bytes = texture_json(
+            r#""pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0.0,"roughnessFactor":0.8}}"#,
+            r#""pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}},"normalTexture":{"index":0},"occlusionTexture":{"index":0},"emissiveTexture":{"index":0},"emissiveFactor":[0.25,0.5,0.75]}"#,
+        );
+        let model = read_glb(&bytes).unwrap();
+        assert!(model.texture.is_none(), "no baseColorTexture");
+        assert_eq!(model.base_color_factor, None);
+        let metallic_roughness = model.metallic_roughness.unwrap();
+        assert_eq!(
+            (
+                metallic_roughness.metallic_factor,
+                metallic_roughness.roughness_factor
+            ),
+            (1.0, 1.0),
+            "a texture-only pair takes glTF's 1.0 defaults"
+        );
+        let mr_texture = metallic_roughness.texture.unwrap();
+        assert_eq!((mr_texture.width, mr_texture.height), (8, 8));
+        let normal = model.normal_texture.unwrap();
+        assert_eq!(normal.scale, 1.0, "glTF's default scale");
+        assert_eq!(normal.texture.pixels, mr_texture.pixels);
+        let occlusion = model.occlusion_texture.unwrap();
+        assert_eq!(occlusion.strength, 1.0, "glTF's default strength");
+        assert_eq!(occlusion.texture.pixels, mr_texture.pixels);
+        let emissive = model.emissive_texture.unwrap();
+        assert_eq!(emissive.pixels, mr_texture.pixels);
+        assert_eq!(model.emissive_factor, [0.25, 0.5, 0.75]);
+    }
+
+    // Each new slot's texture reference goes through the same chain as the
+    // base colour: a reference with no index is `TextureIndex(material,
+    // slot)`, a non-zero `texCoord` is `TexCoordSet(material, slot, set)`, a
+    // texture index past the textures list is `TextureMissing`, and a slot
+    // whose primitive has no TEXCOORD_0 is `TextureWithoutUv` — with the field
+    // named so a typo in a file is told which slot it broke.
+    //
+    // MUT:gltf-pbr-slot-index-defaulted — defaulting a missing index to 0 reds
+    // the TextureIndex assertions; MUT:gltf-pbr-texcoord-ignored — dropping the
+    // texCoord check reds the TexCoordSet ones.
+    #[test]
+    fn a_new_slot_with_no_index_or_another_uv_set_is_refused_by_name() {
+        for slot in [
+            "metallicRoughnessTexture",
+            "normalTexture",
+            "occlusionTexture",
+            "emissiveTexture",
+        ] {
+            let error = read_glb(&inject(slot, "{}")).unwrap_err();
+            assert_eq!(error, GlbError::TextureIndex(0, slot), "{slot}");
+            assert!(
+                error.to_string().contains(slot),
+                "the refusal names {slot}: {error}"
+            );
+            let error = read_glb(&inject(slot, r#"{"index":0,"texCoord":1}"#)).unwrap_err();
+            assert_eq!(error, GlbError::TexCoordSet(0, slot, 1), "{slot}");
+            assert!(
+                error.to_string().contains(slot),
+                "the refusal names {slot}: {error}"
+            );
+            assert_eq!(
+                read_glb(&inject(slot, r#"{"index":9}"#)).unwrap_err(),
+                GlbError::TextureMissing(0, 9),
+                "{slot}"
+            );
+        }
+    }
+
+    // A new slot with no TEXCOORD_0 on the primitive is refused as the pair it
+    // is, exactly like a base-color texture without coordinates; the same file
+    // with the attribute present reads its one slot.
+    //
+    // MUT:texture-without-uv-accepted — dropping the has_uv check reds this.
+    #[test]
+    fn a_new_slot_texture_without_texcoord_is_refused_by_name() {
+        for slot in [
+            "metallicRoughnessTexture",
+            "normalTexture",
+            "occlusionTexture",
+            "emissiveTexture",
+        ] {
+            let bytes = inject(slot, r#"{"index":0}"#);
+            assert_eq!(
+                read_glb(&without_uv(&bytes)).unwrap_err(),
+                GlbError::TextureWithoutUv,
+                "{slot} without TEXCOORD_0"
+            );
+            let model = read_glb(&bytes).unwrap();
+            assert!(model.texture.is_none(), "this file names no base colour");
+            assert_eq!(
+                model.metallic_roughness.is_some() as usize
+                    + model.normal_texture.is_some() as usize
+                    + model.occlusion_texture.is_some() as usize
+                    + model.emissive_texture.is_some() as usize,
+                1,
+                "{slot} is the file's one slot"
+            );
+        }
+    }
+
+    /// The same glb with its `pbrMetallicRoughness` block emptied and one new
+    /// slot written into the material carrying the reference JSON: the
+    /// metallic-roughness one lives in `pbrMetallicRoughness`, the other three
+    /// on the material itself. Emptying the base colour keeps its refusal (or
+    /// its texture) from standing in the way of the slot under test.
+    fn inject(slot: &str, reference: &str) -> Vec<u8> {
+        let bytes = texture_json(
+            r#""pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0.0,"roughnessFactor":0.8}"#,
+            r#""pbrMetallicRoughness":{}"#,
+        );
+        if slot == "metallicRoughnessTexture" {
+            edit_glb(
+                &bytes,
+                r#""pbrMetallicRoughness":{}"#,
+                &format!(r#""pbrMetallicRoughness":{{"{slot}":{reference}}}"#),
+            )
+        } else {
+            edit_glb(
+                &bytes,
+                r#""pbrMetallicRoughness":{}}"#,
+                &format!(r#""pbrMetallicRoughness":{{}},"{slot}":{reference}}}"#),
+            )
+        }
+    }
+
+    /// The same glb with its primitive's `TEXCOORD_0` attribute removed.
+    fn without_uv(bytes: &[u8]) -> Vec<u8> {
+        blank(bytes, r#","TEXCOORD_0":2"#)
+    }
+
+    /// Replace one JSON substring in an arbitrary glb, rebuilding the container
+    /// so both chunk lengths follow the edit.
+    fn edit_glb(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let bin_at = 20 + json_len;
+        let bin_len = u32::from_le_bytes(bytes[bin_at..bin_at + 4].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&bytes[20..bin_at]).unwrap();
+        assert!(json.contains(from), "the glb's JSON has {from:?}");
+        let bin = &bytes[bin_at + 8..bin_at + 8 + bin_len];
+        glb(&json.replacen(from, to, 1), bin)
+    }
+
+    // A factor that is present but is not the number or array glTF's schema
+    // calls for is refused by name, not read as the default: a typo would
+    // otherwise draw a matte dielectric where the file meant a polished metal.
+    //
+    // MUT:gltf-pbr-factor-malformed-as-default — a wrong-length or non-number
+    // `emissiveFactor` answered as [0,0,0] reds the emissive rows;
+    // MUT:gltf-pbr-scalar-malformed-as-default — a string `metallicFactor` /
+    // scale / strength read as absent reds those rows.
+    #[test]
+    fn a_malformed_pbr_factor_is_refused_by_name() {
+        let cases = [
+            (
+                r#""metallicFactor":0.0"#,
+                r#""metallicFactor":"0.5""#,
+                "metallicFactor",
+            ),
+            (
+                r#""roughnessFactor":0.8"#,
+                r#""roughnessFactor":null"#,
+                "roughnessFactor",
+            ),
+            (
+                r#""roughnessFactor":0.8}"#,
+                r#""roughnessFactor":0.8},"normalTexture":{"index":0,"scale":"0.5"}"#,
+                "normalTexture.scale",
+            ),
+            (
+                r#""roughnessFactor":0.8}"#,
+                r#""roughnessFactor":0.8},"occlusionTexture":{"index":0,"strength":true}"#,
+                "occlusionTexture.strength",
+            ),
+            (
+                r#""roughnessFactor":0.8}"#,
+                r#""roughnessFactor":0.8},"emissiveFactor":[0.5,0.25]"#,
+                "emissiveFactor",
+            ),
+            (
+                r#""roughnessFactor":0.8}"#,
+                r#""roughnessFactor":0.8},"emissiveFactor":[0.5,0.25,"0.125"]"#,
+                "emissiveFactor",
+            ),
+            (
+                r#""roughnessFactor":0.8}"#,
+                r#""roughnessFactor":0.8},"emissiveFactor":[1e400,0.25,0.125]"#,
+                "emissiveFactor",
+            ),
+        ];
+        for (from, to, field) in cases {
+            let error = read_glb(&texture_json(from, to)).unwrap_err();
+            assert_eq!(error, GlbError::Malformed(field), "{from:?} -> {to:?}");
+            assert!(
+                error.to_string().contains(field),
+                "the message names {field}: {error}"
+            );
+        }
+    }
+
     // minipng widens the other eight-bit PNG colour types to RGBA8 too: a
     // colour-type-2 (RGB) image gains an opaque alpha, so an RGB image in a
     // glb's images array reaches `texImage2D` in the one layout it takes.
@@ -4577,7 +5083,7 @@ mod tests {
             r#""baseColorTexture":{}"#,
         ))
         .unwrap_err();
-        assert_eq!(error, GlbError::TextureIndex(0));
+        assert_eq!(error, GlbError::TextureIndex(0, "baseColorTexture"));
         assert_eq!(
             error.to_string(),
             "material 0's baseColorTexture names no texture index"
@@ -4688,7 +5194,7 @@ mod tests {
         };
         assert_eq!(
             read_glb(&tex_glb(&spec)).unwrap_err(),
-            GlbError::TexCoordSet(0, 1)
+            GlbError::TexCoordSet(0, "baseColorTexture", 1)
         );
         let spec = TexSpec {
             tex_coord: Some(0),
