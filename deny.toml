@@ -33,6 +33,9 @@ allow = [
     "CC0-1.0",
     "ISC",
     "Unicode-3.0",
+    # zune-jpeg / zune-core（midori-web 在 wasm32-wasip2 上解码 glb 内嵌 JPEG 的那两个
+    # 依赖，bevy/image 同款解码器）是三选一许可 MIT OR Apache-2.0 OR Zlib；三个标识
+    # 都在本 allow 里，任何一个成立即许可。zune-core 本身同样三选一。
     "Zlib",
     "MPL-2.0",
     "LicenseRef-SySL-1.0",

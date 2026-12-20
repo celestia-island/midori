@@ -153,10 +153,17 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
     // rather than drawn with the wrong clip. A name the file does not carry is
     // not an error — it plays nothing, as native does.
     let playback = crate::clip::Playback::of(document, &model.animations)?;
-    // The mesh and its base-colour texture: the glb's own PNG when its material
-    // names one, the 1×1 white fallback otherwise. Both are uploaded once; the
-    // draw loop binds the texture to unit 0 on every frame.
-    let cube = MeshOnGpu::upload(&gl, &model.mesh, model.texture.as_ref());
+    // The mesh and its base-colour texture: the glb's own PNG or JPEG when its
+    // material names one, the 1×1 white fallback otherwise. Both are uploaded
+    // once; the draw loop binds the texture to unit 0 on every frame. The
+    // material's `baseColorFactor` rides along: the draw uses it in place of the
+    // document's `color` when the file carries one (see `gl::draw_frame`).
+    let cube = MeshOnGpu::upload(
+        &gl,
+        &model.mesh,
+        model.texture.as_ref(),
+        model.base_color_factor,
+    );
     let joint_keys = crate::clip::joint_keys(model.skin.as_ref());
     let skinning = crate::skin::Skinning::of(model.skin);
     let skinned = !skinning.is_empty();

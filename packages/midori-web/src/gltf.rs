@@ -1,7 +1,7 @@
 //! The smallest glTF 2.0 binary reader that draws something: one mesh, one
 //! primitive, `POSITION` / `NORMAL` / `TEXCOORD_0` / u16-or-u32 indices, up to
 //! [`MAX_MORPH`] morph targets, one skin of at most [`MAX_JOINTS`] joints, and
-//! one base-colour PNG embedded in the file.
+//! one base-colour PNG or JPEG embedded in the file.
 //!
 //! Why not a crate: `gltf` pulls `gltf-json` and a hundred types this never
 //! names, and the whole point of this crate is a closure that compiles on
@@ -64,17 +64,27 @@
 //! What the texture half reads, and what it leaves on the table: the
 //! primitive's material, the `pbrMetallicRoughness.baseColorTexture` index on
 //! it, the `textures[i].source` / `.sampler` that name an image and a sampler,
-//! and the image itself — a `bufferView` with `mimeType: "image/png"`, decoded
-//! to RGBA8 by [`minipng`]. What it does not read is refused by name: an image
+//! the image itself — a `bufferView` with `mimeType: "image/png"` (decoded by
+//! [`minipng`]) or `"image/jpeg"` (decoded by [`zune_jpeg`]) — and the
+//! material's `baseColorFactor`, the linear RGBA multiplier glTF says a draw
+//! starts from. minipng hands back RGBA8 directly and zune-jpeg hands RGB8,
+//! which `decode_jpeg_rgba8` widens with an opaque alpha — both arrive with
+//! the file's rows top-down, as
+//! [`Texture`] says. What it does not read is refused by name: an image
 //! written as a `uri` ([`GlbError::ExternalImage`] — this component reads the
-//! glb's own bytes and nothing beside them), a `mimeType` that is not PNG
-//! (JPEG, WebP and KTX2 are later slices), an interlaced PNG (minipng decodes
-//! non-interlaced only), a side past [`MAX_TEXTURE`], and a
-//! `baseColorTexture.texCoord` other than 0 (this reader carries one UV set).
-//! `pbrMetallicRoughness.baseColorFactor` is not read either: a draw's colour
-//! is still the document's `color`, so folding the file's factor in is the
-//! slice that adds it — the same slice that would read `metallicFactor` and
-//! `roughnessFactor`, which this reader also leaves to the document.
+//! glb's own bytes and nothing beside them), a `mimeType` that is neither PNG
+//! nor JPEG (WebP and KTX2 are later slices), an interlaced PNG (minipng decodes
+//! non-interlaced only; JPEG has no interlace flag to refuse), a side past
+//! [`MAX_TEXTURE`], and a `baseColorTexture.texCoord` other than 0 (this
+//! reader carries one UV set).
+//!
+//! The factor is `Some` when the material names a `baseColorTexture` or writes
+//! a `baseColorFactor` — glTF's default `[1,1,1,1]` for a material that names
+//! only the texture — and `None` when it names neither, where a draw keeps the
+//! document's `color` channel. `metallicFactor` and `roughnessFactor` are
+//! still left to the document, and so is the document-native distinction
+//! between a file's materials and a flat colour (native's `native = true`;
+//! see `gl` for the rule this component draws by).
 
 #![forbid(unsafe_code)]
 
@@ -119,7 +129,7 @@ pub const MAX_JOINTS: usize = 32;
 /// is at least 2048). The image is decoded into the component's own linear
 /// memory before the GPU sees it, and the glb arrives over the page's fetch, so
 /// an image this reader cannot afford is refused by name
-/// ([`GlbError::TooLargeImage`]) from the PNG's own header — before a byte of
+/// ([`GlbError::TooLargeImage`]) from the image's own header — before a byte of
 /// pixel data is allocated.
 pub const MAX_TEXTURE: u32 = 1024;
 
@@ -242,11 +252,11 @@ impl Default for Sampler {
 
 /// One decoded base-colour image and the sampler that reads it: RGBA8, one byte
 /// a channel, `width * height * 4` bytes in row-major order, the first row being
-/// the one `texImage2D` stores at `v = 0`. A PNG writes its rows top-down and
-/// glTF puts `v = 0` at the top of the image, so `texImage2D`'s
-/// first-row-is-`v = 0` convention already matches the file: this reader keeps
-/// the file's rows as written and does not flip them. (The WIT upload has no
-/// `UNPACK_FLIP_Y_WEBGL` switch, and none is needed.)
+/// the one `texImage2D` stores at `v = 0`. A PNG and a JPEG both write their
+/// rows top-down, and glTF puts `v = 0` at the top of the image, so
+/// `texImage2D`'s first-row-is-`v = 0` convention already matches either file:
+/// this reader keeps the file's rows as written and does not flip them. (The
+/// WIT upload has no `UNPACK_FLIP_Y_WEBGL` switch, and none is needed.)
 #[allow(missing_docs)] // a field is its own name
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Texture {
@@ -272,6 +282,17 @@ pub struct Model {
     /// white texture, which is what makes the shader's one sampler complete
     /// whatever the file carries.
     pub texture: Option<Texture>,
+    /// The `baseColorFactor` the primitive's material starts its base colour
+    /// from, in glTF's **linear** RGBA (the factor multiplies the decoded
+    /// texel; the texture's own transfer is undone by the GPU's sRGB internal
+    /// format — see `gl::TextureOnGpu::upload`).
+    ///
+    /// `Some` when the material names a `baseColorTexture` or writes a
+    /// `baseColorFactor`; a material naming only the texture gets glTF's
+    /// default `[1,1,1,1]`. `None` when the primitive has no material, or
+    /// the material names neither — a draw then keeps the document's `color`
+    /// channel, which is the flat colour a material-less glb has always used.
+    pub base_color_factor: Option<[f32; 4]>,
     /// Every `animations[]` entry the file carries, in the file's order. Empty
     /// for a file with none (or no `animations` key); `clip` chooses the one a
     /// document's `animation = "<clip>"` names and samples it.
@@ -508,10 +529,10 @@ pub enum GlbError {
     #[error("texture {0} names sampler {1} and the file has no such sampler")]
     SamplerMissing(usize, usize),
     #[error(
-        "image {0} is written as a uri ({1:?}); this reader reads the PNG embedded in the glb's bufferView"
+        "image {0} is written as a uri ({1:?}); this reader reads the image embedded in the glb's bufferView"
     )]
     ExternalImage(usize, String),
-    #[error("image {0} is {1:?}; this reader decodes image/png")]
+    #[error("image {0} is {1:?}; this reader decodes image/png and image/jpeg")]
     UnsupportedMime(usize, String),
     #[error("image {0} has no bufferView")]
     ImageWithoutData(usize),
@@ -523,13 +544,17 @@ pub enum GlbError {
     NotPng(usize, [u8; 4]),
     #[error("image {0}'s PNG does not decode: {1}")]
     Png(usize, String),
+    #[error("image {0}'s JPEG does not decode: {1}")]
+    Jpeg(usize, String),
+    #[error("image {0}'s JPEG decodes to {1} bytes; {2}x{3} RGB is {4}")]
+    JpegLength(usize, usize, u32, u32, usize),
     #[error("image {0} decodes to {1} bytes; {2}x{3} RGBA8 is {4}")]
     ImageLength(usize, usize, u32, u32, usize),
     #[error("image {0} names bufferView {1} and the file has no such view")]
     ImageView(usize, usize),
     #[error("image {0}'s bufferView ends at byte {1} and the binary chunk is {2} bytes")]
     ImageBuffer(usize, usize, usize),
-    #[error("{0} is present but not a non-negative integer")]
+    #[error("{0} is present but malformed (the shape this field needs is not what the file wrote)")]
     Malformed(&'static str),
     #[error(
         "sampler {0} wraps with {1}; this reader reads REPEAT (10497) and CLAMP_TO_EDGE (33071)"
@@ -930,7 +955,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
     let (json, bin) = chunks(bytes)?;
     let mesh = read_primitive(&json, bin)?;
     let skin = read_skin(&json, bin)?;
-    let texture = read_texture(&json, bin, !mesh.uvs.is_empty())?;
+    let (texture, base_color_factor) = read_texture(&json, bin, !mesh.uvs.is_empty())?;
     let animations = read_animations(&json, bin)?;
     let drawn = mesh_node(&json, 0);
     match (&skin, mesh.joints.is_empty()) {
@@ -966,6 +991,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
         mesh,
         skin,
         texture,
+        base_color_factor,
         animations,
         nodes,
         mesh_node,
@@ -1149,41 +1175,59 @@ fn read_primitive(json: &Json, bin: &[u8]) -> Result<Mesh, GlbError> {
     })
 }
 
-/// The primitive's base-colour texture: the image its material names, decoded
-/// to RGBA8, and the sampler that reads it.
+/// The primitive's base colour: the image its material names, decoded to
+/// RGBA8, and the linear `baseColorFactor` the material starts from.
 ///
-/// `None` when the primitive has no material, or its material names no
-/// `baseColorTexture`. Everything else the chain could get wrong is refused by
-/// name before a pixel is decoded: a field that is present but not a
+/// The factor is `Some` when the material names a `baseColorTexture` or
+/// writes a `baseColorFactor` — glTF's default `[1,1,1,1]` for a material
+/// that names only the texture — and `None` when it names neither, where a
+/// draw keeps the document's `color` channel (`gl::draw_frame` chooses).
+///
+/// The texture is `None` when the primitive has no material, or its material
+/// names no `baseColorTexture`. Everything else the chain could get wrong is
+/// refused by name before a pixel is decoded: a field that is present but not a
 /// non-negative integer (`Malformed`), a material or texture or image index
 /// that names nothing, a texture with no `source`, an image written as a `uri`,
-/// a `mimeType` that is not `image/png`, a missing `bufferView`, and (in
-/// `decode_png_rgba8`) an interlaced PNG or a side past [`MAX_TEXTURE`].
+/// a `mimeType` that is neither PNG nor JPEG, a missing `bufferView`, a
+/// `baseColorFactor` that is not four finite numbers (`Malformed`), and (in
+/// the decoders) an interlaced PNG or a side past [`MAX_TEXTURE`].
 ///
 /// `has_uv` is whether the primitive carries `TEXCOORD_0`: a texture with no
 /// coordinates samples one texel at every vertex, so the pair is refused
 /// together rather than drawn as a flat colour.
-fn read_texture(json: &Json, bin: &[u8], has_uv: bool) -> Result<Option<Texture>, GlbError> {
+fn read_texture(
+    json: &Json,
+    bin: &[u8],
+    has_uv: bool,
+) -> Result<(Option<Texture>, Option<[f32; 4]>), GlbError> {
     let Some(primitive) = json
         .get("meshes")
         .and_then(|meshes| meshes.at(0))
         .and_then(|mesh| mesh.get("primitives"))
         .and_then(|primitives| primitives.at(0))
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Some(material_index) = index_of(primitive, "material", "material")? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let material = json
         .get("materials")
         .and_then(|materials| materials.at(material_index))
         .ok_or(GlbError::MaterialMissing(material_index))?;
-    let Some(base_color) = material
-        .get("pbrMetallicRoughness")
-        .and_then(|pbr| pbr.get("baseColorTexture"))
-    else {
-        return Ok(None);
+    let pbr = material.get("pbrMetallicRoughness");
+    let base_color = pbr.and_then(|pbr| pbr.get("baseColorTexture"));
+    // glTF's default factor is white, and a material that names only the
+    // texture still starts from it. A material that names neither a texture nor
+    // a factor leaves the base colour to the document, which is the flat colour
+    // a material-less glb has always used (see the module docs).
+    let factor = match pbr.and_then(|pbr| pbr.get("baseColorFactor")) {
+        Some(value) => Some(read_base_color_factor(value)?),
+        None if base_color.is_some() => Some([1.0, 1.0, 1.0, 1.0]),
+        None => None,
+    };
+    let Some(base_color) = base_color else {
+        return Ok((None, factor));
     };
     let texture_index = base_color
         .get("index")
@@ -1220,20 +1264,59 @@ fn read_texture(json: &Json, bin: &[u8], has_uv: bool) -> Result<Option<Texture>
         Some(Json::String(mime)) => mime.as_str(),
         _ => "",
     };
-    if mime != "image/png" {
+    if mime != "image/png" && mime != "image/jpeg" {
         return Err(GlbError::UnsupportedMime(image_index, mime.to_owned()));
     }
     let view_index = index_of(image, "bufferView", "image.bufferView")?
         .ok_or(GlbError::ImageWithoutData(image_index))?;
-    let png = image_bytes(json, bin, image_index, view_index)?;
-    let (width, height, pixels) = decode_png_rgba8(image_index, png)?;
+    let image_data = image_bytes(json, bin, image_index, view_index)?;
+    let (width, height, pixels) = match mime {
+        "image/png" => decode_png_rgba8(image_index, image_data)?,
+        "image/jpeg" => decode_jpeg_rgba8(image_index, image_data)?,
+        // Unreachable after the mime check above; the match still has to say
+        // what an unknown type does rather than fall through to a default.
+        _ => return Err(GlbError::UnsupportedMime(image_index, mime.to_owned())),
+    };
     let sampler = read_sampler(json, texture_index, texture)?;
-    Ok(Some(Texture {
-        width,
-        height,
-        pixels,
-        sampler,
-    }))
+    Ok((
+        Some(Texture {
+            width,
+            height,
+            pixels,
+            sampler,
+        }),
+        factor,
+    ))
+}
+
+/// `pbrMetallicRoughness.baseColorFactor`: four finite numbers, in glTF's
+/// linear RGBA.
+///
+/// A field that is present but is not a four-number array is `Malformed`
+/// rather than read as the default: a typo in the file would then draw white
+/// where the file meant a colour, and nothing would say so. The numbers are
+/// taken as written — glTF's schema says each lies in `0..=1`, and this reader
+/// passes the four values to the shader the way the reference loaders do
+/// instead of clamping a file that says otherwise.
+fn read_base_color_factor(value: &Json) -> Result<[f32; 4], GlbError> {
+    let Json::Array(items) = value else {
+        return Err(GlbError::Malformed("baseColorFactor"));
+    };
+    if items.len() != 4 {
+        return Err(GlbError::Malformed("baseColorFactor"));
+    }
+    let mut factor = [0.0f32; 4];
+    for (slot, item) in items.iter().enumerate() {
+        let Json::Number(number) = item else {
+            return Err(GlbError::Malformed("baseColorFactor"));
+        };
+        let number = *number as f32;
+        if !number.is_finite() {
+            return Err(GlbError::Malformed("baseColorFactor"));
+        }
+        factor[slot] = number;
+    }
+    Ok(factor)
 }
 
 /// An image's bytes: its bufferView, which is a byte range of the one BIN chunk
@@ -1448,6 +1531,59 @@ fn decode_png_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), G
         .map_err(|error| GlbError::Png(image, error.to_string()))?;
     let pixels = rgba8_len_checked(image, ihdr.width, ihdr.height, data.pixels().to_vec())?;
     Ok((ihdr.width, ihdr.height, pixels))
+}
+
+/// Decode one embedded JPEG to RGBA8.
+///
+/// The headers are read first — a non-JPEG, a truncated file, or a side past
+/// [`MAX_TEXTURE`] is refused by name before the pixel buffer is allocated —
+/// then the image is decoded and the decoder's RGB8 output is widened to RGBA8
+/// with an opaque alpha. A JPEG writes its rows top-down like a PNG, so the
+/// byte order [`Texture`] documents is unchanged.
+///
+/// zune-jpeg hands back RGB8 for every input colourspace this reader admits: a
+/// Y'CbCr image through its colour transform, a grey image with the luma
+/// repeated on R, G and B, and a CMYK/YCCK image converted to RGB by the
+/// decoder itself (`zune-jpeg`'s `worker.rs` colour-conversion table). Thus
+/// grey and CMYK are **converted, not refused**: a file whose only unusual
+/// property is its colourspace still draws. Both baseline and progressive
+/// Huffman streams decode; JPEG has no interlace flag as PNG Adam7 does, so
+/// [`GlbError::Interlaced`] has no counterpart here.
+fn decode_jpeg_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), GlbError> {
+    // zune-jpeg's byte reader needs a buffer positioned by `Seek` (`&[u8]`
+    // alone is not one); a cursor over the glb's slice borrows the bytes, so
+    // nothing is copied before the decoder writes its own one-image output.
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
+    decoder
+        .decode_headers()
+        .map_err(|error| GlbError::Jpeg(image, error.to_string()))?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or_else(|| GlbError::Jpeg(image, "the headers yielded no dimensions".into()))?;
+    let (width, height) = (width as u32, height as u32);
+    if width > MAX_TEXTURE || height > MAX_TEXTURE {
+        return Err(GlbError::TooLargeImage(image, width, height, MAX_TEXTURE));
+    }
+    let rgb = decoder
+        .decode()
+        .map_err(|error| GlbError::Jpeg(image, error.to_string()))?;
+    let want_rgb = width as usize * height as usize * 3;
+    if rgb.len() != want_rgb {
+        return Err(GlbError::JpegLength(
+            image,
+            rgb.len(),
+            width,
+            height,
+            want_rgb,
+        ));
+    }
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+    for texel in rgb.as_chunks::<3>().0 {
+        pixels.extend_from_slice(texel);
+        pixels.push(255);
+    }
+    let pixels = rgba8_len_checked(image, width, height, pixels)?;
+    Ok((width, height, pixels))
 }
 
 /// The node that draws `mesh`: its index and its JSON. The first one, when a
@@ -3205,6 +3341,95 @@ mod tests {
     // The texture half
     // ----------------------------------------------------------------
 
+    // Two tiny baseline JPEGs, embedded as bytes rather than encoded at test
+    // time: the standard library has no JPEG writer, and a test that called a
+    // system encoder would depend on that encoder's bytes. Both are 4x4,
+    // baseline (SOF0), 4:4:4, quality 95, generated once with Pillow 12.3.0
+    // (`Image.save(..., "JPEG", quality=95, subsampling=0, progressive=False,
+    // optimize=False)`) and frozen here. The colour one is also the image the
+    // `texture-jpeg` fixture in `tools/make_glb.py` embeds.
+    //
+    // The assertions that use them read key pixels and channel relations, not
+    // every byte: JPEG is lossy, so only the direction and rough magnitude of a
+    // channel survive the decoder.
+    const JPEG_4X4: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x02, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x03, 0x02, 0x02, 0x02,
+        0x02, 0x05, 0x04, 0x04, 0x03, 0x04, 0x06, 0x05, 0x06, 0x06, 0x06, 0x05, 0x06, 0x06, 0x06,
+        0x07, 0x09, 0x08, 0x06, 0x07, 0x09, 0x07, 0x06, 0x06, 0x08, 0x0b, 0x08, 0x09, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x06, 0x08, 0x0b, 0x0c, 0x0b, 0x0a, 0x0c, 0x09, 0x0a, 0x0a, 0x0a, 0xff,
+        0xdb, 0x00, 0x43, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x05, 0x03, 0x03, 0x05, 0x0a,
+        0x07, 0x06, 0x07, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x04,
+        0x00, 0x04, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
+        0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+        0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05,
+        0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+        0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+        0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a,
+        0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
+        0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
+        0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93,
+        0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9,
+        0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
+        0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+        0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+        0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00, 0x02, 0x01, 0x02,
+        0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00, 0x01, 0x02,
+        0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22,
+        0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
+        0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+        0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
+        0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84,
+        0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
+        0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+        0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+        0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+        0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01,
+        0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xfc, 0xa2, 0xf8, 0xf3, 0xff, 0x00, 0x25,
+        0x5f, 0x55, 0xff, 0x00, 0xb6, 0x1f, 0xfa, 0x22, 0x3a, 0xff, 0x00, 0x54, 0xbe, 0x84, 0xbf,
+        0xf2, 0x8c, 0x59, 0x07, 0xfd, 0xcd, 0x7f, 0xea, 0x6e, 0x24, 0xfd, 0x03, 0xe9, 0x7d, 0xff,
+        0x00, 0x29, 0x13, 0x9d, 0xff, 0x00, 0xdc, 0xb7, 0xfe, 0xa2, 0x61, 0xcf, 0xff, 0xd9,
+    ];
+
+    // A greyscale 4x4 JPEG: luma 0, 40, 80, 120 across the first row and +10 a
+    // row below, so every channel of a decoded texel is the same grey and the
+    // alpha is 255 — the luma-to-RGB repetition this reader relies on.
+    const JPEG_GREY_4X4: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x02, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x03, 0x02, 0x02, 0x02,
+        0x02, 0x05, 0x04, 0x04, 0x03, 0x04, 0x06, 0x05, 0x06, 0x06, 0x06, 0x05, 0x06, 0x06, 0x06,
+        0x07, 0x09, 0x08, 0x06, 0x07, 0x09, 0x07, 0x06, 0x06, 0x08, 0x0b, 0x08, 0x09, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x06, 0x08, 0x0b, 0x0c, 0x0b, 0x0a, 0x0c, 0x09, 0x0a, 0x0a, 0x0a, 0xff,
+        0xc0, 0x00, 0x0b, 0x08, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00,
+        0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+        0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05,
+        0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+        0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+        0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a,
+        0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
+        0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
+        0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93,
+        0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9,
+        0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
+        0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+        0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xe0, 0x7f,
+        0xe0, 0x9b, 0x7f, 0x0d, 0xbc, 0x25, 0xff, 0x00, 0x0c, 0x99, 0xe1, 0xff, 0x00, 0xf8, 0x97,
+        0xfa, 0xf7, 0x1f, 0xdc, 0x4f, 0x6a, 0xff, 0xd9,
+    ];
+
     /// A PNG of eight-bit RGBA texels, filter 0 on every row and a stored
     /// (uncompressed) DEFLATE stream, so its bytes depend on nothing but the
     /// texels. Chunk CRCs and the zlib Adler-32 are zero: minipng checks
@@ -3302,7 +3527,7 @@ mod tests {
     /// Each switch is one refusal's only difference.
     struct TexSpec {
         /// One entry per image in the file's images array.
-        pngs: Vec<Vec<u8>>,
+        images: Vec<Vec<u8>>,
         /// The mimeType written on every image.
         mime: &'static str,
         /// A uri instead of an embedded bufferView (and no image bytes).
@@ -3320,12 +3545,17 @@ mod tests {
         texture: usize,
         /// baseColorTexture.texCoord, when written.
         tex_coord: Option<usize>,
+        /// Whether the material writes a `baseColorTexture` at all.
+        base_color_texture: bool,
+        /// The material's `baseColorFactor`, as the raw JSON value to write.
+        /// `None` leaves the key out, which is glTF's default.
+        factor: Option<String>,
     }
 
     impl Default for TexSpec {
         fn default() -> TexSpec {
             TexSpec {
-                pngs: vec![png_of(2, 2, 0, |x, y| {
+                images: vec![png_of(2, 2, 0, |x, y| {
                     if x == y {
                         [255, 0, 0, 255]
                     } else {
@@ -3342,6 +3572,8 @@ mod tests {
                 source: Some(0),
                 texture: 0,
                 tex_coord: None,
+                base_color_texture: true,
+                factor: None,
             }
         }
     }
@@ -3396,9 +3628,9 @@ mod tests {
         let image_views: Vec<usize> = if spec.uri.is_some() {
             Vec::new()
         } else {
-            spec.pngs
+            spec.images
                 .iter()
-                .map(|png| push(&mut bin, &mut views, png))
+                .map(|image| push(&mut bin, &mut views, image))
                 .collect()
         };
         while !bin.len().is_multiple_of(4) {
@@ -3421,13 +3653,13 @@ mod tests {
         ]
         .join(",");
         let images = if let Some(uri) = spec.uri {
-            spec.pngs
+            spec.images
                 .iter()
                 .map(|_| format!(r#"{{"uri":"{uri}","mimeType":"{}"}}"#, spec.mime))
                 .collect::<Vec<String>>()
                 .join(",")
         } else {
-            spec.pngs
+            spec.images
                 .iter()
                 .zip(image_views.iter())
                 .map(|(_, view)| format!(r#"{{"bufferView":{view},"mimeType":"{}"}}"#, spec.mime))
@@ -3450,10 +3682,17 @@ mod tests {
             Some(set) => format!(r#","texCoord":{set}"#),
             None => String::new(),
         };
-        let base = format!(
-            r#""baseColorTexture":{{"index":{}{tex_coord}}}"#,
-            spec.texture
-        );
+        let mut pbr: Vec<String> = Vec::new();
+        if spec.base_color_texture {
+            pbr.push(format!(
+                r#""baseColorTexture":{{"index":{}{tex_coord}}}"#,
+                spec.texture
+            ));
+        }
+        if let Some(factor) = &spec.factor {
+            pbr.push(format!(r#""baseColorFactor":{factor}"#));
+        }
+        let base = pbr.join(",");
         let views_json = views
             .iter()
             .map(|(offset, length)| {
@@ -3502,6 +3741,11 @@ mod tests {
             vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
         );
         assert_eq!(model.mesh.indices, vec![0, 2, 1, 1, 2, 3]);
+        assert_eq!(
+            model.base_color_factor,
+            Some([1.0, 1.0, 1.0, 1.0]),
+            "the fixture names a texture and no factor: glTF's default"
+        );
         let texture = model.texture.unwrap();
         assert_eq!((texture.width, texture.height), (8, 8));
         assert_eq!(texture.pixels.len(), 8 * 8 * 4);
@@ -3545,6 +3789,269 @@ mod tests {
         assert!(texture.sampler.min_filter.mipmapped());
     }
 
+    // A JPEG image decodes through zune-jpeg to RGBA8. The fixture is a 4x4
+    // baseline JPEG whose left half is red and right half blue after a lossy
+    // round trip; JPEG's quantisation means whole-byte equality is not a
+    // contract, so this reads the channel relation at every texel: the left
+    // two columns keep red well above blue, the right two the reverse, and
+    // every alpha is opaque (zune-jpeg returns RGB; the reader fills 255).
+    //
+    // MUT:jpeg-channels-swapped — writing B into R when widening reds the
+    // left/right relations; MUT:jpeg-alpha-zero — pushing 0 instead of 255
+    // reds the alpha assertion.
+    #[test]
+    fn a_jpeg_image_decodes_to_rgba8_with_its_channels_in_order() {
+        let spec = TexSpec {
+            images: vec![JPEG_4X4.to_vec()],
+            mime: "image/jpeg",
+            ..TexSpec::default()
+        };
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        let texture = model.texture.unwrap();
+        assert_eq!((texture.width, texture.height), (4, 4));
+        assert_eq!(texture.pixels.len(), 4 * 4 * 4);
+        let texel = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 4 + x) * 4;
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&texture.pixels[at..at + 4]);
+            out
+        };
+        for y in 0..4 {
+            for x in 0..4 {
+                let p = texel(x, y);
+                assert_eq!(p[3], 255, "alpha at ({x}, {y}) is opaque");
+                if x < 2 {
+                    assert!(
+                        p[0] > 200 && p[2] < 60,
+                        "left half keeps red over blue at ({x}, {y}): {p:?}"
+                    );
+                } else {
+                    assert!(
+                        p[2] > 200 && p[0] < 60,
+                        "right half keeps blue over red at ({x}, {y}): {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // A greyscale JPEG duplicates its luma on R, G and B (zune-jpeg's
+    // Luma -> RGB conversion) and the reader adds the opaque alpha. The
+    // fixture's luma rises left to right, so the first and last columns are
+    // ordered and every texel's three channels agree.
+    //
+    // MUT:jpeg-grey-channel-dropped — copying only one channel of the
+    // decoder's RGB into R and leaving G/B zero reds the channel equality.
+    #[test]
+    fn a_greyscale_jpeg_is_repeated_on_the_three_channels() {
+        let spec = TexSpec {
+            images: vec![JPEG_GREY_4X4.to_vec()],
+            mime: "image/jpeg",
+            ..TexSpec::default()
+        };
+        let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
+        assert_eq!((texture.width, texture.height), (4, 4));
+        let texel = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 4 + x) * 4;
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&texture.pixels[at..at + 4]);
+            out
+        };
+        for y in 0..4 {
+            for x in 0..4 {
+                let p = texel(x, y);
+                assert!(p[0] == p[1] && p[1] == p[2], "grey at ({x}, {y}): {p:?}");
+                assert_eq!(p[3], 255, "opaque at ({x}, {y})");
+            }
+        }
+        assert!(texel(0, 0)[0] < 20, "the dark column: {:?}", texel(0, 0));
+        assert!(texel(3, 3)[0] > 130, "the bright column: {:?}", texel(3, 3));
+    }
+
+    // A JPEG past MAX_TEXTURE is refused from its header, before the decoder
+    // allocates the pixel buffer; a corrupted one is refused by the decoder's
+    // own error under the JPEG variant; and another format's bytes wearing
+    // image/jpeg are refused by name too.
+    //
+    // MUT:jpeg-size-unchecked — dropping the MAX_TEXTURE pre-check lets
+    // decode() allocate and decode past the budget; the test pins the
+    // TooLargeImage refusal (zune's own 16384 limit names a different error);
+    // MUT:jpeg-foreign-bytes-unmapped — not mapping the decoder error reds the
+    // refusal.
+    #[test]
+    fn a_jpeg_this_reader_cannot_decode_is_refused_by_name() {
+        let mut large = JPEG_4X4.to_vec();
+        let sof = large
+            .windows(4)
+            .position(|window| window == [0xff, 0xc0, 0x00, 0x11])
+            .unwrap();
+        let side = (MAX_TEXTURE + 1) as u16;
+        large[sof + 5..sof + 7].copy_from_slice(&side.to_be_bytes());
+        large[sof + 7..sof + 9].copy_from_slice(&side.to_be_bytes());
+        let spec = TexSpec {
+            images: vec![large],
+            mime: "image/jpeg",
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::TooLargeImage(0, MAX_TEXTURE + 1, MAX_TEXTURE + 1, MAX_TEXTURE)
+        );
+        let mut truncated = JPEG_4X4.to_vec();
+        truncated.truncate(40);
+        let spec = TexSpec {
+            images: vec![truncated],
+            mime: "image/jpeg",
+            ..TexSpec::default()
+        };
+        let error = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert!(matches!(error, GlbError::Jpeg(0, _)), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("image 0's JPEG does not decode:"),
+            "{error}"
+        );
+        let spec = TexSpec {
+            images: vec![png_of(2, 2, 0, |_, _| [255, 0, 0, 255])],
+            mime: "image/jpeg",
+            ..TexSpec::default()
+        };
+        let error = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert!(matches!(error, GlbError::Jpeg(0, _)), "{error:?}");
+    }
+
+    // baseColorFactor: the material's four linear numbers are read as written;
+    // a material naming only a texture takes glTF's default [1,1,1,1]; a
+    // material naming a factor but no texture still returns it with no
+    // texture; a primitive with no material, or a material naming neither a
+    // texture nor a factor, leaves the base colour to the document (`None`).
+    //
+    // MUT:factor-default-black — defaulting a texture-only material to
+    // [0,0,0,1] reds the default assertion; MUT:factor-dropped — returning
+    // None when only baseColorFactor is written reds the factor-only case.
+    #[test]
+    fn a_material_factor_is_read_with_the_specifications_default() {
+        let spec = TexSpec {
+            factor: Some("[0.5,0.25,0.75,0.5]".to_owned()),
+            ..TexSpec::default()
+        };
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        assert_eq!(model.base_color_factor, Some([0.5, 0.25, 0.75, 0.5]));
+        assert!(model.texture.is_some(), "the texture is still read");
+        // Texture only: glTF's default factor is [1,1,1,1].
+        let spec = TexSpec::default();
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        assert_eq!(model.base_color_factor, Some([1.0, 1.0, 1.0, 1.0]));
+        // Factor only: no texture, and the factor still arrives.
+        let spec = TexSpec {
+            base_color_texture: false,
+            factor: Some("[0.25,0.5,0.75,1]".to_owned()),
+            ..TexSpec::default()
+        };
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        assert!(model.texture.is_none());
+        assert_eq!(model.base_color_factor, Some([0.25, 0.5, 0.75, 1.0]));
+        // A material naming neither: the document's colour stays the draw's.
+        let spec = TexSpec {
+            base_color_texture: false,
+            factor: None,
+            ..TexSpec::default()
+        };
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        assert!(model.texture.is_none());
+        assert_eq!(model.base_color_factor, None);
+        // No material at all.
+        let bytes = tex_glb(&TexSpec::default());
+        let without = blank(&bytes, r#","material":0"#);
+        let model = read_glb(&without).unwrap();
+        assert_eq!(model.base_color_factor, None);
+    }
+
+    // A baseColorFactor that is not four finite numbers is refused by name,
+    // not read as the default: a typo would otherwise draw white silently.
+    //
+    // MUT:factor-malformed-as-default — returning [1,1,1,1] on a wrong-length
+    // array reds the Malformed assertions.
+    #[test]
+    fn a_malformed_base_color_factor_is_refused_by_name() {
+        for bad in [
+            "[1,0.5,0.25]",
+            "[1,0.5,0.25,1,0.5]",
+            "[1,0.5,\"0.25\",1]",
+            "[1,0.5,null,1]",
+            "{\"r\":1}",
+            "[1e400,1,1,1]",
+        ] {
+            let spec = TexSpec {
+                factor: Some(bad.to_owned()),
+                ..TexSpec::default()
+            };
+            let error = read_glb(&tex_glb(&spec)).unwrap_err();
+            assert_eq!(error, GlbError::Malformed("baseColorFactor"), "{bad}");
+            assert!(error.to_string().contains("baseColorFactor"), "{error}");
+        }
+    }
+
+    // The committed JPEG fixture: the same 4x4 image embedded in a glb by
+    // tools/make_glb.py. This proves the chain from `images[]` through
+    // `mimeType: "image/jpeg"` to RGBA8, and that the fixture is the image the
+    // assertions above describe: after a lossy round trip the left half is
+    // red, the right half blue, alpha opaque everywhere.
+    //
+    // MUT:jpeg-fixture-mime-png — writing mimeType image/png in make_glb.py
+    // (and regenerating the file) reds this with NotPng before the pixels are
+    // read.
+    #[test]
+    fn the_jpeg_texture_fixture_decodes_its_four_by_four_image() {
+        let model = read_glb(include_bytes!("../scenes/texture-jpeg.glb")).unwrap();
+        assert!(model.skin.is_none(), "the quad carries no skin");
+        assert_eq!(model.mesh.positions.len(), 4);
+        assert_eq!(
+            model.base_color_factor,
+            Some([1.0, 1.0, 1.0, 1.0]),
+            "a texture-only material takes glTF's default factor"
+        );
+        let texture = model.texture.unwrap();
+        assert_eq!((texture.width, texture.height), (4, 4));
+        assert_eq!(texture.pixels.len(), 4 * 4 * 4);
+        let texel = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 4 + x) * 4;
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&texture.pixels[at..at + 4]);
+            out
+        };
+        for y in 0..4 {
+            for x in 0..4 {
+                let p = texel(x, y);
+                assert_eq!(p[3], 255, "alpha at ({x}, {y}) is opaque");
+                assert!(
+                    if x < 2 {
+                        p[0] > 200 && p[2] < 60
+                    } else {
+                        p[2] > 200 && p[0] < 60
+                    },
+                    "JPEG loses detail but not the side's colour at ({x}, {y}): {p:?}"
+                );
+            }
+        }
+    }
+
+    // The committed factor fixture writes `baseColorFactor: [0.5, 0.25, 0.75,
+    // 0.5]` on its material beside the checker texture. The four numbers come
+    // back exactly (these four are exact in binary f32), with the texture still
+    // decoded.
+    //
+    // MUT:factor-fixture-ignored — returning the default [1,1,1,1] for a
+    // written factor reds this.
+    #[test]
+    fn the_factor_fixture_reads_its_written_base_color_factor() {
+        let model = read_glb(include_bytes!("../scenes/texture-factor.glb")).unwrap();
+        assert_eq!(model.base_color_factor, Some([0.5, 0.25, 0.75, 0.5]));
+        let texture = model.texture.unwrap();
+        assert_eq!((texture.width, texture.height), (8, 8));
+    }
+
     // minipng widens the other eight-bit PNG colour types to RGBA8 too: a
     // colour-type-2 (RGB) image gains an opaque alpha, so an RGB image in a
     // glb's images array reaches `texImage2D` in the one layout it takes.
@@ -3560,7 +4067,7 @@ mod tests {
             _ => vec![255, 255, 255],
         });
         let spec = TexSpec {
-            pngs: vec![rgb],
+            images: vec![rgb],
             ..TexSpec::default()
         };
         let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
@@ -3589,7 +4096,7 @@ mod tests {
             }]
         });
         let spec = TexSpec {
-            pngs: vec![grey],
+            images: vec![grey],
             ..TexSpec::default()
         };
         let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
@@ -3714,7 +4221,7 @@ mod tests {
         let first = png_of(2, 2, 0, |_, _| [0, 255, 0, 255]);
         let second = png_of(2, 2, 0, |_, _| [0, 0, 255, 255]);
         let spec = TexSpec {
-            pngs: vec![first, second],
+            images: vec![first, second],
             source: Some(1),
             ..TexSpec::default()
         };
@@ -3722,7 +4229,7 @@ mod tests {
         assert_eq!(texture.pixels, [0u8, 0, 255, 255].repeat(4));
         // And with source 0, the same file answers the first image.
         let spec = TexSpec {
-            pngs: vec![
+            images: vec![
                 png_of(2, 2, 0, |_, _| [0, 255, 0, 255]),
                 png_of(2, 2, 0, |_, _| [0, 0, 255, 255]),
             ],
@@ -3753,18 +4260,22 @@ mod tests {
         assert_eq!(error, GlbError::ExternalImage(0, "albedo.png".into()));
         assert_eq!(
             error.to_string(),
-            r#"image 0 is written as a uri ("albedo.png"); this reader reads the PNG embedded in the glb's bufferView"#
+            r#"image 0 is written as a uri ("albedo.png"); this reader reads the image embedded in the glb's bufferView"#
         );
     }
 
-    // Only image/png is decoded. A JPEG or WebP image is legal glTF and a later
-    // slice; today it is refused by its own mimeType, before its bytes are read.
+    // PNG and JPEG are decoded; any other mimeType is refused by name, before
+    // its bytes are read. WebP and KTX2 are legal glTF and later slices, and an
+    // image with no mimeType says so as the empty string.
     //
-    // MUT:mime-unchecked - dropping the mime comparison makes the PNG bytes
-    // decode and reds this.
+    // MUT:unsupported-mime-read-as-png - mapping another mimeType to
+    // `image/png` before the decode reds all three cases: the fixture's bytes
+    // are a PNG, so the reader would decode what it should have refused. (The
+    // match's own `_` arm refuses too, but the check above is the one that
+    // answers before the image bytes are read.)
     #[test]
-    fn a_non_png_mime_type_is_refused_by_name() {
-        for mime in ["image/jpeg", "image/webp", "image/ktx2", ""] {
+    fn a_mime_type_this_reader_does_not_decode_is_refused_by_name() {
+        for mime in ["image/webp", "image/ktx2", ""] {
             let spec = TexSpec {
                 mime,
                 ..TexSpec::default()
@@ -3786,7 +4297,7 @@ mod tests {
     #[test]
     fn an_interlaced_png_is_refused_by_name() {
         let spec = TexSpec {
-            pngs: vec![png_of(2, 2, 1, |_, _| [255, 0, 0, 255])],
+            images: vec![png_of(2, 2, 1, |_, _| [255, 0, 0, 255])],
             ..TexSpec::default()
         };
         assert_eq!(
@@ -3808,7 +4319,7 @@ mod tests {
         assert_eq!(MAX_TEXTURE, 1024, "the budget's own literal");
         let wide = png_of(MAX_TEXTURE + 1, 1, 0, |_, _| [255, 255, 255, 255]);
         let spec = TexSpec {
-            pngs: vec![wide],
+            images: vec![wide],
             ..TexSpec::default()
         };
         let error = read_glb(&tex_glb(&spec)).unwrap_err();
@@ -3829,7 +4340,7 @@ mod tests {
         );
         let fits = png_of(MAX_TEXTURE, 1, 0, |_, _| [255, 0, 0, 255]);
         let spec = TexSpec {
-            pngs: vec![fits],
+            images: vec![fits],
             ..TexSpec::default()
         };
         let texture = read_glb(&tex_glb(&spec)).unwrap().texture.unwrap();
@@ -3837,7 +4348,7 @@ mod tests {
         // The height is checked too, not only the width.
         let tall = png_of(1, MAX_TEXTURE + 1, 0, |_, _| [255, 0, 0, 255]);
         let spec = TexSpec {
-            pngs: vec![tall],
+            images: vec![tall],
             ..TexSpec::default()
         };
         assert_eq!(
@@ -3930,7 +4441,7 @@ mod tests {
     #[test]
     fn a_png_that_does_not_decode_is_refused_by_name() {
         let spec = TexSpec {
-            pngs: vec![b"not a png at all".to_vec()],
+            images: vec![b"not a png at all".to_vec()],
             ..TexSpec::default()
         };
         assert_eq!(
@@ -3940,7 +4451,7 @@ mod tests {
         let mut truncated = png_of(2, 2, 0, |_, _| [255, 0, 0, 255]);
         truncated.truncate(33); // signature and IHDR, and not one IDAT byte
         let spec = TexSpec {
-            pngs: vec![truncated],
+            images: vec![truncated],
             ..TexSpec::default()
         };
         let error = read_glb(&tex_glb(&spec)).unwrap_err();
@@ -4194,7 +4705,7 @@ mod tests {
         assert_eq!(mesh.uvs.len(), 4);
         let wide = png_of(MAX_TEXTURE + 1, 1, 0, |_, _| [255, 255, 255, 255]);
         let bytes = tex_glb(&TexSpec {
-            pngs: vec![wide],
+            images: vec![wide],
             ..TexSpec::default()
         });
         assert_eq!(read_mesh(&bytes).unwrap().uvs.len(), 4);

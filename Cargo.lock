@@ -4180,6 +4180,7 @@ dependencies = [
  "tairitsu-web",
  "thiserror 2.0.21",
  "toml",
+ "zune-jpeg",
 ]
 
 [[package]]
