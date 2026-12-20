@@ -453,6 +453,9 @@ def selftest() -> int:
         ([132, 32, 127], (128, 32, 127), 4, EXIT_OK),
         ([133, 32, 127], (128, 32, 127), 4, EXIT_FAILED),
         ([128, 32, 150], (128, 32, 127), 23, EXIT_OK),
+        ([128, 99, 127], (128, 32, 127), 0, EXIT_FAILED),
+        ([128, 60, 127], (128, 32, 127), 0, EXIT_FAILED),
+        ([128, 32, 150], (128, 32, 127), 22, EXIT_FAILED),
         ([], (128, 32, 127), 0, EXIT_FAILED),
         ([128, 32], (128, 32, 127), 0, EXIT_FAILED),
         (None, (128, 32, 127), 0, EXIT_FAILED),
@@ -511,6 +514,8 @@ def selftest() -> int:
         "128,32",
         "128,32,127,9",
         "128,32,256",
+        "256,0,0",
+        "0,256,0",
         "-1,32,127",
         "128, 32,127",
         "128,32,127 ",
@@ -527,6 +532,35 @@ def selftest() -> int:
         if not rejected:
             print(f"selftest: parse_centre_want accepted {bad!r}", file=sys.stderr)
             return EXIT_ENV
+    # The argument-to-verdict wiring in `apply_expectations` — the path a
+    # lane actually takes. Calling `verdict_centre` directly cannot see a
+    # deleted `--expect-centre` block in `main`: the adversarial seat measured
+    # the whole block deleted with every verdict-table case still green.
+    # MUT:web-centre-wiring-dropped — deleting the centre block in
+    # `apply_expectations` reds both wiring cases.
+    checks = 0
+    wiring_args = argparse.Namespace(
+        expect_texture="8x8",
+        expect_joints=None,
+        expect_clip=None,
+        expect_pose=None,
+        expect_centre=(128, 32, 127),
+        centre_tolerance=0,
+    )
+    last = {"texture": "8x8", "published": [128, 32, 127]}
+    checks += 1
+    if apply_expectations(wiring_args, last, {}) != EXIT_OK:
+        print("selftest: the centre wiring passes the right expectation", file=sys.stderr)
+        return EXIT_ENV
+    checks += 1
+    if apply_expectations(wiring_args, {"texture": "8x8", "published": [148, 148, 148]}, {}) != EXIT_FAILED:
+        print("selftest: the centre wiring fails the wrong expectation", file=sys.stderr)
+        return EXIT_ENV
+    checks += 1
+    if apply_expectations(wiring_args, {"texture": "none", "published": [128, 32, 127]}, {}) != EXIT_FAILED:
+        print("selftest: the wiring still judges the texture it was given", file=sys.stderr)
+        return EXIT_ENV
+
     # The dist server's scene replacement: a real throwaway directory and the
     # real handler over loopback, no browser. Two `/cube.toml` requests both
     # have to answer with the chosen scene.
@@ -537,6 +571,7 @@ def selftest() -> int:
         len(cases) + len(loops) + len(clocks) + len(tracks) + len(textures)
         + len(joints) + len(clips) + len(poses) + len(centres)
         + len(bad_textures) + len(good_centres) + len(bad_centres)
+        + checks
     )
     print(
         f"web_probe selftest: {verdicts} verdicts checked, {serve_checks} serve checks passed"
@@ -724,6 +759,51 @@ PROBE = r"""
 """
 
 
+def apply_expectations(args, last, after_probe):
+    """Run every `--expect-*` the lane asked for against the two samples.
+
+    Returns EXIT_OK when all asked-for verdicts pass, EXIT_FAILED after
+    printing the first that did not. A separate function so the selftest can
+    exercise the argument-to-verdict wiring the lanes actually take — a
+    deleted `--expect-centre` block used to stay invisible to a fast lane
+    that only called `verdict_centre` directly (measured).
+
+    MUT:web-centre-wiring-dropped — deleting the `--expect-centre` block here
+    reds the selftest's wiring cases (the wrong centre fails the process, the
+    right one passes).
+    """
+    if args.expect_texture is not None:
+        code, line = verdict_texture(last.get("texture"), args.expect_texture)
+        print(line, file=sys.stderr)
+        if code != EXIT_OK:
+            return EXIT_FAILED
+    if args.expect_joints is not None:
+        code, line = verdict_joints(last.get("joints"), args.expect_joints)
+        print(line, file=sys.stderr)
+        if code != EXIT_OK:
+            return EXIT_FAILED
+    if args.expect_clip is not None:
+        code, line = verdict_clip(last.get("clip"), args.expect_clip)
+        print(line, file=sys.stderr)
+        if code != EXIT_OK:
+            return EXIT_FAILED
+    if args.expect_pose is not None:
+        code, line = verdict_pose(
+            last.get("pose"), after_probe.get("pose"), args.expect_pose
+        )
+        print(line, file=sys.stderr)
+        if code != EXIT_OK:
+            return EXIT_FAILED
+    if args.expect_centre is not None:
+        code, line = verdict_centre(
+            last.get("published"), args.expect_centre, args.centre_tolerance
+        )
+        print(line, file=sys.stderr)
+        if code != EXIT_OK:
+            return EXIT_FAILED
+    return EXIT_OK
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--selftest", action="store_true", help="check the verdict without a browser")
@@ -876,37 +956,11 @@ def main() -> int:
             return EXIT_FAILED
         # The facts about the file that arrived, each judged only when the lane
         # asked for it: what base-colour texture it uploaded (or the fallback),
-        # how many skin joints it carries, which clip is playing, and what the
-        # clip's translation channel read at the two samples.
-        if args.expect_texture is not None:
-            code, line = verdict_texture(last.get("texture"), args.expect_texture)
-            print(line, file=sys.stderr)
-            if code != EXIT_OK:
-                return EXIT_FAILED
-        if args.expect_joints is not None:
-            code, line = verdict_joints(last.get("joints"), args.expect_joints)
-            print(line, file=sys.stderr)
-            if code != EXIT_OK:
-                return EXIT_FAILED
-        if args.expect_clip is not None:
-            code, line = verdict_clip(last.get("clip"), args.expect_clip)
-            print(line, file=sys.stderr)
-            if code != EXIT_OK:
-                return EXIT_FAILED
-        if args.expect_pose is not None:
-            code, line = verdict_pose(
-                last.get("pose"), after_probe.get("pose"), args.expect_pose
-            )
-            print(line, file=sys.stderr)
-            if code != EXIT_OK:
-                return EXIT_FAILED
-        if args.expect_centre is not None:
-            code, line = verdict_centre(
-                last.get("published"), args.expect_centre, args.centre_tolerance
-            )
-            print(line, file=sys.stderr)
-            if code != EXIT_OK:
-                return EXIT_FAILED
+        # how many skin joints it carries, which clip is playing, what the
+        # clip's translation channel read at the two samples, and the centre
+        # pixel the draw published.
+        if apply_expectations(args, last, after_probe) != EXIT_OK:
+            return EXIT_FAILED
         return EXIT_OK
     finally:
         # Reap the whole process tree: shirabe spawns Chromium, and a terminate
