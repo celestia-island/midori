@@ -23,8 +23,13 @@
 //! most `gltf::MAX_JOINTS` joints whose four-slot vertex weights the vertex
 //! stage applies), `light.directional`, `light.ambient`, a perspective
 //! `camera`, and the position, rotation and scale an `anim.track` /
-//! `anim.vector` puts a node at. Shadows, environments, WebP/KTX2 images,
-//! external `images[].uri` files and the interface kinds are the next slices;
+//! `anim.vector` puts a node at. An image written as a relative `uri` is a file
+//! beside the glb: the model records the slot and the path
+//! (`gltf::Model::external_images`), `load` fetches each one through the same
+//! `ResourceContext` as the scene and the glb, and
+//! `gltf::install_external_images` decodes it into its slot before the mesh is
+//! uploaded. Shadows, environments, WebP/KTX2 images, `data:` image URIs
+//! and the interface kinds are the next slices;
 //! a textureless model binds a 1×1 white texture so the one program's sampler
 //! has no branch. `scene::frame` takes a `pose_of`, a `morph_of`, a
 //! `joints_of` and a `model_of` lookup: `tracks::Tracks` answers the first from
@@ -56,12 +61,14 @@
 //! skinned mesh ignores its drawing node's transform, as glTF says, and its
 //! palette composes the clip over the whole tree.
 //!
-//! Every dynamically loaded resource — the scene's TOML text and the glb bytes
-//! today, the external images an `images[].uri` names next — comes through
-//! `resource::ResourceContext`: the fetch is an injected hook (the library
-//! opens no socket itself), beside hooks that rewrite a URL (a mirror), answer
-//! from a local copy, transform fetched bytes (decrypt) and cache what came
-//! back. One context serves the boot and the page (`resource::shared`, made on
+//! Every dynamically loaded resource — the scene's TOML text, the glb bytes the
+//! document names and the external images an `images[].uri` names — comes
+//! through `resource::ResourceContext`: the fetch is an injected hook (the
+//! library opens no socket itself), beside hooks that rewrite a URL (a mirror),
+//! answer from a local copy, transform fetched bytes (decrypt) and cache what
+//! came back. `load` is the chain that drives them (scene, then glb, then each
+//! image, in that order; the module documents why the images are sequential).
+//! One context serves the boot and the page (`resource::shared`, made on
 //! first use — a hook may arrive before `lifecycle.start`), and the three
 //! page-side hooks drive it through `install_rewrite` / `install_provide` /
 //! `install_clear`. The shared context is also what the exported
@@ -84,6 +91,7 @@ pub mod glsl;
 pub mod gltf;
 #[cfg(target_family = "wasm")]
 pub mod host;
+pub mod load;
 pub mod math;
 pub mod morph;
 pub mod resource;

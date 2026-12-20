@@ -1,0 +1,41 @@
+# A textured quad whose image is a FILE BESIDE THE GLB: `texture-external.glb`
+# (written by `python3 tools/make_glb.py texture-external`) names `albedo.png`
+# in its `images[0].uri` and carries no image bytes in its BIN chunk. The
+# component fetches the scene, then the glb, then `albedo.png` — each relative
+# to the page and each through the shared `ResourceContext`, so a page's
+# rewrite/provide hooks apply to the image exactly as to the other two.
+#
+# The image is the checker `texture.glb` embeds (2x2-texel red and blue cells),
+# so the quad's centre reads the same purple that fixture proves the sampler
+# computes; `data-texture` reports `8x8` once the external file arrived.
+schema = 1
+id = "cube-texture-external"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "quad"
+kind = "model.gltf"
+[nodes.config]
+asset = "texture-external.glb"

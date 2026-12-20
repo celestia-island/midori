@@ -3,8 +3,9 @@
 //! this fetches the scene, uploads its mesh, and draws every frame the browser
 //! asks for.
 //!
-//! The scene (`cube.toml`) and the glb it names are both FETCHED from beside
-//! the page through the one shared `resource::ResourceContext`: the
+//! The scene (`cube.toml`), the glb it names and every external image the glb's
+//! `images[].uri` names are FETCHED from beside the page through the one
+//! shared `resource::ResourceContext`, in that order, by `crate::load`: the
 //! context's fetch hook is `tairitsu_web::fetch_bytes` (the WIT
 //! `fetch-promise-bytes` / `on-promise-resolved-bytes` pair), and the scene's
 //! text is decoded by `String::from_utf8` in `ResourceContext::get_text` — not
@@ -12,9 +13,14 @@
 //! instead of parsed from U+FFFD. The glb stays bytes end to end: a text path
 //! would decode every non-UTF-8 byte of it into U+FFFD, silently. The scene is
 //! parsed first because it is what says which glb to fetch
-//! (`asset::glb_url_of`), and the manifest line that ships the whole
-//! `scenes/` directory is in `Cargo.toml` — both are pinned by tests in
-//! `asset.rs`, where the host can read them.
+//! (`asset::glb_url_of`); the glb says which files its material slots name
+//! (`gltf::Model::external_images`), each resolved against the glb's own
+//! directory (`asset::external_url_of`) and installed once it arrives. The
+//! chain, its request order and its messages live in `load`, where a host test
+//! can drive them with a fake fetch; this file owns the canvas, the GPU upload
+//! and the draw loop. The manifest line that ships the whole `scenes/`
+//! directory is in `Cargo.toml` — pinned by tests in `asset.rs`, where the
+//! host can read it.
 //!
 //! The context is also where a page's hooks write (`resource-rewrite`,
 //! `resource-provide`, `resource-clear`). It is the ONE shared context
@@ -32,9 +38,8 @@
 #![deny(unsafe_code)]
 
 use crate::gl::{Gl, MeshMaterial, MeshOnGpu, Program, draw_frame};
-use crate::{gltf, host::wit::HostGl, scene};
+use crate::{host::wit::HostGl, load, scene};
 use std::cell::RefCell;
-use std::rc::Rc;
 use tairitsu_vdom::platform::DomOps;
 use tairitsu_vdom::platform::query::QueryOps;
 use tairitsu_vdom::platform::webgl::WebGLOps;
@@ -187,94 +192,50 @@ pub extern "C" fn tairitsu_component_resource_clear(url_ptr: *const u8, url_len:
 fn run() -> Result<(), String> {
     // The canvas first, at a default size: the scene's own `[window]` is not
     // known until the fetch answers; the canvas and the viewport are sized
-    // from it then. Two fetches, chained: the scene (text), then the glb
-    // (bytes) it names. A failure at either link is published on the element,
-    // where the page (and a devtools) can read it — a blank canvas tells the
-    // probe nothing about which link broke.
+    // from it then. The chain (scene text, glb bytes, then each external image
+    // the glb names) runs in `load` over the one shared context. A failure at
+    // any link is published on the element, where the page (and a devtools) can
+    // read it — a blank canvas tells the probe nothing about which link broke.
     let gl = HostGl::mount("app", 640, 400)?;
     // The one resource context, with the browser's fetch as its seam: this
     // crate opens no socket itself, and every resource the component loads
-    // (the scene text, then the glb bytes) is asked for through this one
-    // object. `resource::shared` creates it on first use and keeps it: a page
-    // hook installed before `lifecycle.start` created it already, and this
-    // call adopts that context with the hook's rule or copy still in place.
-    // The shared borrow lets a request answered synchronously (a provided or
-    // cached copy) call its callback into the next request without
-    // re-borrowing mutably.
+    // (the scene text, the glb bytes, then the external images it names) is
+    // asked for through this one object. `resource::shared` creates it on first
+    // use and keeps it: a page hook installed before `lifecycle.start` created
+    // it already, and this call adopts that context with the hook's rule or
+    // copy still in place. The shared borrow lets a request answered
+    // synchronously (a provided or cached copy) call its callback into the next
+    // request without re-borrowing mutably.
     let resources = crate::resource::shared(|| Box::new(tairitsu_web::fetch_bytes));
-    let url = crate::asset::SCENE_URL;
-    let scene_ctx = Rc::clone(&resources);
-    resources.borrow().get_text_shared(
-        url,
-        Box::new(move |answer| {
-            let text = match answer {
-                Ok(text) => text,
-                Err(error) => {
-                    // `get_text` already names the URL when the bytes were
-                    // fetched but are not text; a fetch error carries only its
-                    // own reason, so the prefix belongs on that one.
-                    let problem = if error.starts_with(url) {
-                        error
-                    } else {
-                        format!("fetch {url}: {error}")
-                    };
-                    publish("error", &problem);
-                    return;
-                }
-            };
-            // The document decides which glb to fetch: one component draws one
-            // mesh, and the name it is uploaded under is the name the frame's
-            // draws are matched by (`asset::glb_url_of` is both lookups). A
-            // document it cannot serve that way (a model naming no file, or two
-            // models naming different files) is refused here, by name, instead
-            // of fetched partly and drawn partly.
-            let document = match midori_scene::SceneDocument::from_text(&text) {
-                Ok(document) => document,
-                Err(error) => {
-                    publish("error", &format!("scene: {error}"));
-                    return;
-                }
-            };
-            let glb_url = match crate::asset::glb_url_of(&document) {
-                Ok(url) => url,
-                Err(error) => {
+    load::load(
+        &resources,
+        crate::asset::SCENE_URL,
+        Box::new(move |answer| match answer {
+            Ok(loaded) => {
+                if let Err(error) = ready(gl, loaded) {
                     publish("error", &error);
-                    return;
                 }
-            };
-            let fetch_url = glb_url.clone();
-            scene_ctx.borrow().get_shared(
-                &fetch_url,
-                Box::new(move |answer| {
-                    let bytes = match answer {
-                        Ok(bytes) => bytes,
-                        Err(error) => {
-                            publish("error", &format!("fetch {glb_url}: {error}"));
-                            return;
-                        }
-                    };
-                    let outcome = ready(gl, &document, &bytes);
-                    if let Err(error) = outcome {
-                        publish("error", &error);
-                    }
-                }),
-            );
+            }
+            Err(error) => publish("error", &error),
         }),
     );
     Ok(())
 }
 
-/// The scene has arrived: upload its mesh, size the canvas and the viewport,
-/// draw, loop.
-fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Result<(), String> {
-    let asset = crate::asset::glb_url_of(document)?;
+/// The scene, the glb and its external images have arrived: upload the mesh,
+/// size the canvas and the viewport, draw, loop.
+fn ready(gl: HostGl, loaded: load::Loaded) -> Result<(), String> {
+    let load::Loaded {
+        document,
+        asset,
+        model,
+    } = loaded;
     let program = Program::link(&gl)?;
-    let model = gltf::read_glb(glb).map_err(|e| format!("{asset}: {e}"))?;
     // What the document asked to play, resolved before the model is taken
     // apart: a weight or name native refuses is said here, on `data-error`,
     // rather than drawn with the wrong clip. A name the file does not carry is
     // not an error — it plays nothing, as native does.
-    let playback = crate::clip::Playback::of(document, &model.animations)?;
+    let playback = crate::clip::Playback::of(&document, &model.animations)?;
     // The mesh and its material: the glb's own textures when its material
     // names them (base colour and emissive on sRGB slots, metallic-roughness,
     // normal and occlusion on linear ones), the per-slot 1×1 fallbacks
@@ -301,8 +262,8 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
     let nodes = model.nodes;
     let mesh_node = model.mesh_node;
     let targets = model.mesh.morph_targets;
-    let tracks = crate::tracks::Tracks::of(document);
-    let morphs = crate::morph::Morphs::of(document);
+    let tracks = crate::tracks::Tracks::of(&document);
+    let morphs = crate::morph::Morphs::of(&document);
     // Size the canvas AND the viewport to the scene's window, then draw the
     // first frame now; the frames after it come from `request_animation_frame`.
     // The canvas was mounted at a default size before the scene arrived, and a
@@ -322,7 +283,7 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
         let rest = skinning.palette(&pose_of);
         let glb_model = crate::clip::model_matrix(&nodes, mesh_node, skinned, &pose_of);
         scene::frame(
-            document,
+            &document,
             0.0,
             &|_| crate::tracks::Pose::STILL,
             &|node| {
@@ -348,7 +309,7 @@ fn ready(gl: HostGl, document: &midori_scene::SceneDocument, glb: &[u8]) -> Resu
             gl,
             program,
             cube,
-            document: document.clone(),
+            document,
             tracks,
             morphs,
             skinning,

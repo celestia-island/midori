@@ -1,9 +1,13 @@
 //! The one door every dynamically loaded resource comes through.
 //!
-//! Today that is the scene's TOML text and the glb bytes the document names
-//! (`boot`); the external images an `images[].uri` names are the next kind.
-//! When another loader arrives it asks [`ResourceContext`], not the network, and
-//! the rules below hold for it without another place to change.
+//! Today that is three kinds: the scene's TOML text, the glb bytes the document
+//! names, and the external images an `images[].uri` names (`boot`'s `load`
+//! chain). An external image is not a special case: it is requested by the
+//! relative URL resolved against the glb's directory
+//! (`asset::external_url_of`), so a mirror rule, a provided copy, a transform
+//! and the cache apply to it exactly as they do to the scene and the glb. When
+//! another loader arrives it asks [`ResourceContext`], not the network, and the
+//! rules below hold for it without another place to change.
 //!
 //! # Why a context
 //!
@@ -137,8 +141,9 @@
 //!
 //! The page-lane boot calls `lifecycle.start` immediately after
 //! `__setWasmExports`, and THIS component fetches the scene (then the glb the
-//! scene names) inside that call. A hook installed from the page after the boot
-//! starts therefore arrives AFTER the scene request. A page that wants hooks in
+//! scene names, then its external images) inside that call. A hook installed
+//! from the page after the boot starts therefore arrives AFTER the scene
+//! request. A page that wants hooks in
 //! place for the first fetch must drive the component from the library lane:
 //! `loadComponent → component.resourceHooks.resourceRewrite/resourceProvide/
 //! resourceClear → call("start")` (the tairitsu host client's library lane; the
@@ -649,6 +654,61 @@ mod tests {
             "and the request runs against the catch-all's answer"
         );
         assert_eq!(urls.borrow().len(), 1);
+    }
+
+    // An external image is not a special URL: a mirror rule, a provided copy
+    // and the cache apply to the resolved `images[].uri` file exactly as they do
+    // to the scene and the glb. (The whole chain is driven in `load`'s tests.)
+    //
+    // MUT:external-image-not-rewritten — resolving the image request without
+    // the rewrite reds the fetch order (the mirror URL) and the cached key.
+    #[test]
+    fn an_external_image_url_uses_the_same_rewrite_provide_and_cache() {
+        let (fetch, urls) =
+            fake_fetch(vec![("https://mirror.example/albedo.png", b"mirror image")]);
+        let mut context = ResourceContext::new(fetch);
+        context.rewrite("albedo.png", "https://mirror.example/albedo.png");
+        assert_eq!(
+            get(&mut context, "albedo.png").as_deref(),
+            Ok(&b"mirror image"[..]),
+            "the mirror answered the image"
+        );
+        assert_eq!(*urls.borrow(), ["https://mirror.example/albedo.png"]);
+        assert_eq!(
+            context
+                .cached("https://mirror.example/albedo.png")
+                .as_deref(),
+            Some(&b"mirror image"[..]),
+            "the cache is keyed by the resolved URL"
+        );
+        // A provided copy of the resolved URL is consulted after the cache:
+        // providing one now does not override the cached bytes until clear.
+        context.provide("https://mirror.example/albedo.png", b"page copy".to_vec());
+        assert_eq!(
+            get(&mut context, "albedo.png").as_deref(),
+            Ok(&b"mirror image"[..]),
+            "the cache is checked before the provided copy"
+        );
+        assert_eq!(urls.borrow().len(), 1);
+        // clear removes BOTH the cache entry and the provided copy, so the
+        // next request goes back to the mirror.
+        assert!(context.clear("https://mirror.example/albedo.png"));
+        assert_eq!(context.cached("https://mirror.example/albedo.png"), None);
+        assert_eq!(
+            get(&mut context, "albedo.png").as_deref(),
+            Ok(&b"mirror image"[..])
+        );
+        assert_eq!(urls.borrow().len(), 2);
+        // And a copy provided for the resolved URL answers the image without a
+        // fetch once the cache entry is gone.
+        assert!(context.clear("https://mirror.example/albedo.png"));
+        context.provide("https://mirror.example/albedo.png", b"page copy".to_vec());
+        assert_eq!(
+            get(&mut context, "albedo.png").as_deref(),
+            Ok(&b"page copy"[..]),
+            "the provided copy answers the image"
+        );
+        assert_eq!(urls.borrow().len(), 2);
     }
 
     #[test]

@@ -66,18 +66,37 @@
 //! primitive's material, the `pbrMetallicRoughness.baseColorTexture` index on
 //! it, the `textures[i].source` / `.sampler` that name an image and a sampler,
 //! the image itself — a `bufferView` with `mimeType: "image/png"` (decoded by
-//! [`minipng`]) or `"image/jpeg"` (decoded by [`zune_jpeg`]) — and the
-//! material's `baseColorFactor`, the linear RGBA multiplier glTF says a draw
-//! starts from. minipng hands back RGBA8 directly and zune-jpeg hands RGB8,
-//! which `decode_jpeg_rgba8` widens with an opaque alpha — both arrive with
-//! the file's rows top-down, as
-//! [`Texture`] says. What it does not read is refused by name: an image
-//! written as a `uri` ([`GlbError::ExternalImage`] — this component reads the
-//! glb's own bytes and nothing beside them), a `mimeType` that is neither PNG
-//! nor JPEG (WebP and KTX2 are later slices), an interlaced PNG (minipng decodes
-//! non-interlaced only; JPEG has no interlace flag to refuse), a side past
-//! [`MAX_TEXTURE`], and a `baseColorTexture.texCoord` other than 0 (this
-//! reader carries one UV set).
+//! [`minipng`]) or `"image/jpeg"` (decoded by [`zune_jpeg`]), or a `uri`
+//! naming a file beside the glb — and the material's `baseColorFactor`, the
+//! linear RGBA multiplier glTF says a draw starts from. minipng hands back RGBA8
+//! directly and zune-jpeg hands RGB8, which `decode_jpeg_rgba8` widens with an
+//! opaque alpha — both arrive with the file's rows top-down, as [`Texture`]
+//! says.
+//!
+//! An image written as a `uri` is not fetched here: this reader reads bytes it
+//! is handed, so it records the material slot and the relative path in
+//! [`Model::external_images`] and leaves that slot empty until the caller
+//! arrives with the file ([`install_external_images`]). The path is checked
+//! before it is recorded, because the component reads files beside the glb and
+//! nothing else: an absolute path ([`GlbError::ExternalUriAbsolute`] — a
+//! leading slash, a Windows drive letter, a UNC path), a `..` segment
+//! ([`GlbError::ExternalUriTraversal`], with `%2e` / `%2f` / `%5c` read as
+//! the characters they encode so a server that decodes before resolving cannot
+//! be walked out of), a `data:` URI ([`GlbError::ExternalUriData`] — base64
+//! embedding is a later slice) and every other scheme
+//! ([`GlbError::ExternalUriScheme`] — an `http(s)` mirror is the page's
+//! `resource-rewrite` hook, not a URL this reader resolves) are refused by
+//! name. An image is embedded OR a uri (glTF's `oneOf`); a file that writes
+//! both is read as the embedded image — the order three.js's loader checks — so
+//! no request is made for a uri that sits beside a bufferView.
+//!
+//! What it does not read is refused by name: a `mimeType` that is neither PNG
+//! nor JPEG (WebP and KTX2 are later slices), an external image whose fetched
+//! bytes are neither PNG nor JPEG ([`GlbError::ExternalImageFormat`] — the uri
+//! form usually carries no `mimeType` at all, so the bytes decide), an
+//! interlaced PNG (minipng decodes non-interlaced only; JPEG has no interlace
+//! flag to refuse), a side past [`MAX_TEXTURE`], and a
+//! `baseColorTexture.texCoord` other than 0 (this reader carries one UV set).
 //!
 //! The same chain serves the material slots layered over the base colour:
 //!
@@ -161,6 +180,15 @@ pub const MAX_JOINTS: usize = 32;
 /// ([`GlbError::TooLargeImage`]) from the image's own header — before a byte of
 /// pixel data is allocated.
 pub const MAX_TEXTURE: u32 = 1024;
+
+/// A PNG file's first eight bytes (its signature), used to tell a fetched
+/// external image's format when the glb declares no `mimeType` and to read its
+/// IHDR before the pixel buffer exists.
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/// A JPEG file's SOI marker, the two bytes that decide the format of a
+/// fetched external image the glb declares no `mimeType` for.
+const JPEG_SOI: [u8; 2] = [0xff, 0xd8];
 
 /// A triangle mesh as the GPU takes it: positions and normals interleaved per
 /// vertex, the index buffer, and the morph targets.
@@ -328,6 +356,65 @@ pub struct OcclusionTexture {
     pub strength: f32,
 }
 
+/// The material slot an external image fills — and, for the two slots whose
+/// material entry carries a number beside the image, that number.
+///
+/// The slot's own fields are read from the glb's JSON when the file is parsed,
+/// but the image is not: a file written as a `uri` arrives later, so the scale
+/// (`normalTexture.scale`) and the strength (`occlusionTexture.strength`) ride
+/// along here until [`install_external_images`] rebuilds the slot exactly as
+/// the embedded path would have.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImageSlot {
+    /// `pbrMetallicRoughness.baseColorTexture` — sRGB colour.
+    BaseColor,
+    /// `pbrMetallicRoughness.metallicRoughnessTexture` — linear data.
+    MetallicRoughness,
+    /// `normalTexture` and its `scale` — linear data.
+    Normal {
+        /// `normalTexture.scale`, glTF's default 1.0.
+        scale: f32,
+    },
+    /// `occlusionTexture` and its `strength` — linear data.
+    Occlusion {
+        /// `occlusionTexture.strength`, glTF's default 1.0.
+        strength: f32,
+    },
+    /// `emissiveTexture` — sRGB colour.
+    Emissive,
+}
+
+/// One material slot whose image is a FILE BESIDE THE GLB rather than bytes in
+/// the glb's BIN chunk: what to fetch, where the decoded pixels go, and how to
+/// read them.
+///
+/// The `uri` is the path the file wrote, already checked (`read_glb` refuses an
+/// absolute path, a `..` segment, a `data:` URI and every other scheme by
+/// name); resolving it against the glb's own directory is the caller's job,
+/// because only the caller knows the URL the glb was fetched from
+/// (`asset::external_url_of`).
+#[allow(missing_docs)] // a field is its own name
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalImage {
+    /// The `images[]` index this entry came from; every refusal names it.
+    pub image: usize,
+    /// The `uri` as the file wrote it: relative, and never outside the glb's
+    /// directory.
+    pub uri: String,
+    /// The material slot the image fills once it arrives.
+    pub slot: ImageSlot,
+    /// The sampler `textures[i].sampler` names, read at parse time: it lives in
+    /// the glb's JSON, so the decode after the fetch keeps it.
+    pub sampler: Sampler,
+    /// The `mimeType` the file declares, when it declares one this reader
+    /// decodes. `None` — the usual case for a `uri` image — means the fetched
+    /// bytes decide: the PNG signature or the JPEG `SOI` marker, in
+    /// [`install_external_images`]. A declared type is honoured, so a file that
+    /// lies about its bytes fails in the named decoder instead of being sniffed
+    /// into the other one.
+    pub mime: Option<&'static str>,
+}
+
 /// A glb as this renderer reads it: the one mesh the primitive draws, and the
 /// skin that poses its vertices when the file carries one.
 #[allow(missing_docs)] // a field or variant is its own name
@@ -373,6 +460,12 @@ pub struct Model {
     /// emission — when the file leaves it out or the primitive has no
     /// material.
     pub emissive_factor: [f32; 3],
+    /// The material slots whose image the file names by `uri` — files beside
+    /// the glb, not bytes in it, in the file's slot order. Empty for every file
+    /// whose images are embedded (all the fixtures before this slice). Each
+    /// entry's slot stays `None` here until [`install_external_images`] decodes
+    /// the fetched file into it; this list itself stays as provenance.
+    pub external_images: Vec<ExternalImage>,
     /// Every `animations[]` entry the file carries, in the file's order. Empty
     /// for a file with none (or no `animations` key); `clip` chooses the one a
     /// document's `animation = "<clip>"` names and samples it.
@@ -609,9 +702,25 @@ pub enum GlbError {
     #[error("texture {0} names sampler {1} and the file has no such sampler")]
     SamplerMissing(usize, usize),
     #[error(
-        "image {0} is written as a uri ({1:?}); this reader reads the image embedded in the glb's bufferView"
+        "image {0}'s uri {1:?} is an absolute path; this reader reads a file beside the glb, never outside its directory"
     )]
-    ExternalImage(usize, String),
+    ExternalUriAbsolute(usize, String),
+    #[error(
+        "image {0}'s uri {1:?} has a `..` segment; this reader reads a file beside the glb, never outside its directory"
+    )]
+    ExternalUriTraversal(usize, String),
+    #[error(
+        "image {0}'s uri {1:?} is a data: URI; this reader fetches a file beside the glb (base64 embedding is a later slice)"
+    )]
+    ExternalUriData(usize, String),
+    #[error(
+        "image {0}'s uri {1:?} names a scheme; this reader fetches a path relative to the glb's directory (a mirror is the page's resource-rewrite hook)"
+    )]
+    ExternalUriScheme(usize, String),
+    #[error("image {0} names {1:?}; the fetched bytes are neither a PNG nor a JPEG")]
+    ExternalImageFormat(usize, String),
+    #[error("the model names {0} external image(s); {1} were fetched")]
+    ExternalImageCount(usize, usize),
     #[error("image {0} is {1:?}; this reader decodes image/png and image/jpeg")]
     UnsupportedMime(usize, String),
     #[error("image {0} has no bufferView")]
@@ -1077,9 +1186,91 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
         occlusion_texture: material.occlusion_texture,
         emissive_texture: material.emissive_texture,
         emissive_factor: material.emissive_factor,
+        external_images: material.external_images,
         animations,
         nodes,
         mesh_node,
+    })
+}
+
+/// Install the files this model's `images[]` named by `uri`: `fetched[i]` is
+/// the bytes beside the glb for `model.external_images[i]`, in that list's
+/// order (the file's slot order).
+///
+/// Each file is decoded to RGBA8 with the sampler read from the glb's own
+/// `textures[i].sampler` and put into its material slot, rebuilding the slot
+/// exactly as the embedded path did. Nothing is installed unless every entry
+/// has a fetched file: a short or long list is refused by name
+/// ([`GlbError::ExternalImageCount`]), because a slot would otherwise draw
+/// its 1×1 fallback and nothing would say the image never arrived.
+///
+/// A declared `mimeType` decides the decoder (`ExternalImage::mime`); a file
+/// that declares none — the usual shape for a `uri` image — is decided by its
+/// bytes: the PNG signature or the JPEG SOI marker. Bytes that are neither are
+/// refused by name ([`GlbError::ExternalImageFormat`]); a declared type that
+/// does not match its bytes fails in that type's decoder instead of being
+/// sniffed into the other one.
+pub fn install_external_images(model: &mut Model, fetched: &[Vec<u8>]) -> Result<(), GlbError> {
+    if fetched.len() != model.external_images.len() {
+        return Err(GlbError::ExternalImageCount(
+            model.external_images.len(),
+            fetched.len(),
+        ));
+    }
+    // Cloned out so the model can be written slot by slot while each entry is
+    // still read; the list itself stays as provenance.
+    let entries = model.external_images.clone();
+    for (entry, bytes) in entries.iter().zip(fetched.iter()) {
+        let texture = decode_external(entry, bytes)?;
+        match entry.slot {
+            ImageSlot::BaseColor => model.texture = Some(texture),
+            ImageSlot::MetallicRoughness => {
+                // An external metallic-roughness image can only exist on a
+                // material, so the pair is already `Some`; glTF's 1.0/1.0
+                // defaults keep the shape honest if that ever changed.
+                let pair = model.metallic_roughness.get_or_insert(MetallicRoughness {
+                    texture: None,
+                    metallic_factor: 1.0,
+                    roughness_factor: 1.0,
+                });
+                pair.texture = Some(texture);
+            }
+            ImageSlot::Normal { scale } => {
+                model.normal_texture = Some(NormalTexture { texture, scale });
+            }
+            ImageSlot::Occlusion { strength } => {
+                model.occlusion_texture = Some(OcclusionTexture { texture, strength });
+            }
+            ImageSlot::Emissive => model.emissive_texture = Some(texture),
+        }
+    }
+    Ok(())
+}
+
+/// One fetched external image, decoded: the `mimeType` the file declared, or
+/// the bytes' own signature when it declared none.
+fn decode_external(entry: &ExternalImage, bytes: &[u8]) -> Result<Texture, GlbError> {
+    let mime = match entry.mime {
+        Some(mime) => mime,
+        None if bytes.starts_with(&PNG_SIGNATURE) => "image/png",
+        None if bytes.starts_with(&JPEG_SOI) => "image/jpeg",
+        None => {
+            return Err(GlbError::ExternalImageFormat(
+                entry.image,
+                entry.uri.clone(),
+            ));
+        }
+    };
+    let (width, height, pixels) = match mime {
+        "image/png" => decode_png_rgba8(entry.image, bytes)?,
+        "image/jpeg" => decode_jpeg_rgba8(entry.image, bytes)?,
+        _ => return Err(GlbError::UnsupportedMime(entry.image, mime.to_owned())),
+    };
+    Ok(Texture {
+        width,
+        height,
+        pixels,
+        sampler: entry.sampler,
     })
 }
 
@@ -1272,6 +1463,56 @@ struct MaterialRead {
     occlusion_texture: Option<OcclusionTexture>,
     emissive_texture: Option<Texture>,
     emissive_factor: [f32; 3],
+    /// The slots whose image is a `uri` beside the glb, in the order the
+    /// material names them; see [`MaterialRead::slot`].
+    external_images: Vec<ExternalImage>,
+}
+
+impl MaterialRead {
+    /// Record what one slot's texture read answered. An embedded image lands
+    /// in its slot now; an external one is queued for
+    /// [`install_external_images`] and the slot stays empty — the metallic
+    /// pair, the normal scale and the occlusion strength were already read, and
+    /// an external entry carries the two slot-specific numbers back to the
+    /// install.
+    fn slot(&mut self, read: SlotTexture, slot: ImageSlot) {
+        match read {
+            SlotTexture::Embedded(texture) => match slot {
+                ImageSlot::BaseColor => self.texture = Some(texture),
+                ImageSlot::MetallicRoughness => {
+                    // The pair exists for every material (the caller sets it
+                    // before reading the slot), so this fallback is the
+                    // material-less shape that cannot reach it; glTF's 1.0/1.0
+                    // defaults keep the struct honest if it ever does.
+                    let pair = self.metallic_roughness.get_or_insert(MetallicRoughness {
+                        texture: None,
+                        metallic_factor: 1.0,
+                        roughness_factor: 1.0,
+                    });
+                    pair.texture = Some(texture);
+                }
+                ImageSlot::Normal { scale } => {
+                    self.normal_texture = Some(NormalTexture { texture, scale });
+                }
+                ImageSlot::Occlusion { strength } => {
+                    self.occlusion_texture = Some(OcclusionTexture { texture, strength });
+                }
+                ImageSlot::Emissive => self.emissive_texture = Some(texture),
+            },
+            SlotTexture::External {
+                image,
+                uri,
+                mime,
+                sampler,
+            } => self.external_images.push(ExternalImage {
+                image,
+                uri,
+                slot,
+                sampler,
+                mime,
+            }),
+        }
+    }
 }
 
 /// The primitive's material: the base-colour image and factor, the
@@ -1292,10 +1533,13 @@ struct MaterialRead {
 /// Everything else the chain could get wrong is refused by name before a
 /// pixel is decoded: a field that is present but not the shape it needs
 /// (`Malformed`), a material or texture or image index that names nothing, a
-/// texture with no `source`, an image written as a `uri`, a `mimeType` that
-/// is neither PNG nor JPEG, a missing `bufferView`, a factor that is not the
-/// numbers glTF's schema calls for (`Malformed`), and (in the decoders) an
-/// interlaced PNG or a side past [`MAX_TEXTURE`].
+/// texture with no `source`, a `uri` image whose path leaves the glb's
+/// directory or names a scheme (`ExternalUri*`), a `mimeType` that is neither
+/// PNG nor JPEG, a missing `bufferView` on an image that names no `uri`, a
+/// factor that is not the numbers glTF's schema calls for (`Malformed`), and
+/// (in the decoders) an interlaced PNG or a side past [`MAX_TEXTURE`]. An
+/// image written as a relative `uri` is not refused: it is recorded in
+/// `external_images` for the caller to fetch and install.
 ///
 /// `has_uv` is whether the primitive carries `TEXCOORD_0`: a texture with no
 /// coordinates samples one texel at every vertex, so the pair is refused
@@ -1329,7 +1573,7 @@ fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, 
         None => None,
     };
     if let Some(base_color) = base_color {
-        material_read.texture = Some(read_texture_slot(
+        let read = read_texture_slot(
             json,
             bin,
             base_color,
@@ -1337,7 +1581,8 @@ fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, 
             "baseColorTexture",
             "baseColorTexture.texCoord",
             has_uv,
-        )?);
+        )?;
+        material_read.slot(read, ImageSlot::BaseColor);
     }
     // The metallic-roughness pair: glTF's 1.0 defaults for whichever factor the
     // file leaves out. A material that exists ALWAYS answers a pair (glTF's
@@ -1347,28 +1592,26 @@ fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, 
     // is always Some.
     let metallic = number_of(pbr, "metallicFactor", "metallicFactor")?;
     let roughness = number_of(pbr, "roughnessFactor", "roughnessFactor")?;
-    let metallic_roughness = pbr.and_then(|pbr| pbr.get("metallicRoughnessTexture"));
-    {
-        let texture = match metallic_roughness {
-            Some(reference) => Some(read_texture_slot(
-                json,
-                bin,
-                reference,
-                material_index,
-                "metallicRoughnessTexture",
-                "metallicRoughnessTexture.texCoord",
-                has_uv,
-            )?),
-            None => None,
-        };
-        material_read.metallic_roughness = Some(MetallicRoughness {
-            texture,
-            metallic_factor: metallic.unwrap_or(1.0),
-            roughness_factor: roughness.unwrap_or(1.0),
-        });
+    material_read.metallic_roughness = Some(MetallicRoughness {
+        texture: None,
+        metallic_factor: metallic.unwrap_or(1.0),
+        roughness_factor: roughness.unwrap_or(1.0),
+    });
+    if let Some(reference) = pbr.and_then(|pbr| pbr.get("metallicRoughnessTexture")) {
+        let read = read_texture_slot(
+            json,
+            bin,
+            reference,
+            material_index,
+            "metallicRoughnessTexture",
+            "metallicRoughnessTexture.texCoord",
+            has_uv,
+        )?;
+        material_read.slot(read, ImageSlot::MetallicRoughness);
     }
     if let Some(reference) = material.get("normalTexture") {
-        let texture = read_texture_slot(
+        let scale = number_of(Some(reference), "scale", "normalTexture.scale")?.unwrap_or(1.0);
+        let read = read_texture_slot(
             json,
             bin,
             reference,
@@ -1377,11 +1620,12 @@ fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, 
             "normalTexture.texCoord",
             has_uv,
         )?;
-        let scale = number_of(Some(reference), "scale", "normalTexture.scale")?.unwrap_or(1.0);
-        material_read.normal_texture = Some(NormalTexture { texture, scale });
+        material_read.slot(read, ImageSlot::Normal { scale });
     }
     if let Some(reference) = material.get("occlusionTexture") {
-        let texture = read_texture_slot(
+        let strength =
+            number_of(Some(reference), "strength", "occlusionTexture.strength")?.unwrap_or(1.0);
+        let read = read_texture_slot(
             json,
             bin,
             reference,
@@ -1390,16 +1634,14 @@ fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, 
             "occlusionTexture.texCoord",
             has_uv,
         )?;
-        let strength =
-            number_of(Some(reference), "strength", "occlusionTexture.strength")?.unwrap_or(1.0);
-        material_read.occlusion_texture = Some(OcclusionTexture { texture, strength });
+        material_read.slot(read, ImageSlot::Occlusion { strength });
     }
     material_read.emissive_factor = match material.get("emissiveFactor") {
         Some(value) => read_factor_array::<3>(value, "emissiveFactor")?,
         None => [0.0, 0.0, 0.0],
     };
     if let Some(reference) = material.get("emissiveTexture") {
-        material_read.emissive_texture = Some(read_texture_slot(
+        let read = read_texture_slot(
             json,
             bin,
             reference,
@@ -1407,16 +1649,81 @@ fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, 
             "emissiveTexture",
             "emissiveTexture.texCoord",
             has_uv,
-        )?);
+        )?;
+        material_read.slot(read, ImageSlot::Emissive);
     }
     Ok(material_read)
 }
 
+/// What one texture slot's read answered: the decoded image, or the relative
+/// `uri` of a file beside the glb that the caller must fetch and install.
+enum SlotTexture {
+    Embedded(Texture),
+    External {
+        image: usize,
+        uri: String,
+        mime: Option<&'static str>,
+        sampler: Sampler,
+    },
+}
+
+/// Refuse an image `uri` that names anything but a relative file inside the
+/// glb's own directory. The rules, and why:
+///
+/// - an absolute path — a leading `/` (`/etc/passwd`, `//host/x`), a leading
+///   backslash (`\\host\x`) or a Windows drive (`C:/x`) — names a file
+///   outside the page's directory tree, so it is refused by name;
+/// - a scheme — a `:` before the first separator. `data:` is refused as
+///   itself (base64 embedding is a later slice); every other scheme (an
+///   absolute `http(s)` URL) is refused as a scheme, because this reader
+///   resolves a relative path only — a mirror is the page's
+///   `resource-rewrite` hook;
+/// - a `..` segment, after reading `%2e`, `%2f` and `%5c` as `.`, `/` and
+///   backslash so a server that percent-decodes before resolving cannot be
+///   walked out of. The percent-decoded form is used ONLY for this test; the
+///   recorded `uri` is the file's own text;
+/// - an empty uri: nothing to fetch, and a request for `""` would mean the
+///   page itself.
+fn check_external_uri(image: usize, uri: &str) -> Result<(), GlbError> {
+    if uri.is_empty() {
+        return Err(GlbError::Malformed("image.uri"));
+    }
+    let absolute = uri.starts_with('/')
+        || uri.starts_with('\\')
+        || matches!(uri.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    if absolute {
+        return Err(GlbError::ExternalUriAbsolute(image, uri.to_owned()));
+    }
+    let head = uri.split(['/', '\\']).next().unwrap_or("");
+    if let Some((scheme, _)) = head.split_once(':') {
+        let scheme = scheme.to_ascii_lowercase();
+        return Err(if scheme == "data" {
+            GlbError::ExternalUriData(image, uri.to_owned())
+        } else {
+            GlbError::ExternalUriScheme(image, uri.to_owned())
+        });
+    }
+    let decoded = uri
+        .to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%2f", "/")
+        .replace("%5c", "\\");
+    if decoded.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(GlbError::ExternalUriTraversal(image, uri.to_owned()));
+    }
+    Ok(())
+}
+
 /// One texture reference of the material: its `index`, its `texCoord` (only 0
-/// is read), the `textures[i].source` image decoded to RGBA8, and the sampler
-/// that reads it. `slot` names the field in the refusals — every slot goes
-/// through this one chain, so a file that breaks it is refused with the field
-/// that named it.
+/// is read), the `textures[i].source` image — decoded to RGBA8 when embedded,
+/// or recorded as a relative `uri` when the image is a file beside the glb —
+/// and the sampler that reads it. `slot` names the field in the refusals —
+/// every slot goes through this one chain, so a file that breaks it is refused
+/// with the field that named it.
+///
+/// The sampler is read before the image branch: it lives in the glb's JSON,
+/// not in the image bytes, so an external image keeps it until the fetched
+/// file is decoded (`install_external_images`).
 fn read_texture_slot(
     json: &Json,
     bin: &[u8],
@@ -1425,7 +1732,7 @@ fn read_texture_slot(
     slot: &'static str,
     tex_coord_name: &'static str,
     has_uv: bool,
-) -> Result<Texture, GlbError> {
+) -> Result<SlotTexture, GlbError> {
     let texture_index = reference
         .get("index")
         .and_then(Json::as_usize)
@@ -1451,11 +1758,33 @@ fn read_texture_slot(
         .get("images")
         .and_then(|images| images.at(image_index))
         .ok_or(GlbError::ImageMissing(texture_index, image_index))?;
-    // An image is either embedded in the glb's BIN chunk or named by a `uri`
-    // beside the file. The component fetches one glb and reads its bytes; it
-    // has no URL to resolve a `uri` against, so that half is refused by name.
-    if let Some(Json::String(uri)) = image.get("uri") {
-        return Err(GlbError::ExternalImage(image_index, uri.clone()));
+    let sampler = read_sampler(json, texture_index, texture)?;
+    let uri = match image.get("uri") {
+        Some(Json::String(uri)) => Some(uri.as_str()),
+        Some(_) => return Err(GlbError::Malformed("image.uri")),
+        None => None,
+    };
+    let view_index = index_of(image, "bufferView", "image.bufferView")?;
+    // glTF says an image is either a bufferView or a uri (`oneOf`); a file
+    // that writes both is read as the embedded image, the order three.js's
+    // loader checks, and the uri is then neither recorded nor fetched.
+    if let (Some(uri), None) = (uri, view_index) {
+        check_external_uri(image_index, uri)?;
+        let mime = match image.get("mimeType") {
+            None => None,
+            Some(Json::String(mime)) if mime == "image/png" => Some("image/png"),
+            Some(Json::String(mime)) if mime == "image/jpeg" => Some("image/jpeg"),
+            Some(Json::String(mime)) => {
+                return Err(GlbError::UnsupportedMime(image_index, mime.clone()));
+            }
+            Some(_) => return Err(GlbError::Malformed("image.mimeType")),
+        };
+        return Ok(SlotTexture::External {
+            image: image_index,
+            uri: uri.to_owned(),
+            mime,
+            sampler,
+        });
     }
     let mime = match image.get("mimeType") {
         Some(Json::String(mime)) => mime.as_str(),
@@ -1464,8 +1793,7 @@ fn read_texture_slot(
     if mime != "image/png" && mime != "image/jpeg" {
         return Err(GlbError::UnsupportedMime(image_index, mime.to_owned()));
     }
-    let view_index = index_of(image, "bufferView", "image.bufferView")?
-        .ok_or(GlbError::ImageWithoutData(image_index))?;
+    let view_index = view_index.ok_or(GlbError::ImageWithoutData(image_index))?;
     let image_data = image_bytes(json, bin, image_index, view_index)?;
     let (width, height, pixels) = match mime {
         "image/png" => decode_png_rgba8(image_index, image_data)?,
@@ -1474,13 +1802,12 @@ fn read_texture_slot(
         // what an unknown type does rather than fall through to a default.
         _ => return Err(GlbError::UnsupportedMime(image_index, mime.to_owned())),
     };
-    let sampler = read_sampler(json, texture_index, texture)?;
-    Ok(Texture {
+    Ok(SlotTexture::Embedded(Texture {
         width,
         height,
         pixels,
         sampler,
-    })
+    }))
 }
 
 /// A factor array of `N` finite numbers: `baseColorFactor` (four, glTF's
@@ -1660,8 +1987,7 @@ struct PngIhdr {
 }
 
 fn png_ihdr(image: usize, bytes: &[u8]) -> Result<PngIhdr, GlbError> {
-    const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-    if bytes.len() < 8 || bytes[..8] != SIGNATURE {
+    if bytes.len() < 8 || bytes[..8] != PNG_SIGNATURE {
         let mut seen = [0u8; 4];
         let known = 4.min(bytes.len());
         seen[..known].copy_from_slice(&bytes[..known]);
@@ -2441,7 +2767,7 @@ fn read_mat4(bytes: &[u8]) -> Vec<Mat4> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -3770,6 +4096,11 @@ mod tests {
         /// The material's `baseColorFactor`, as the raw JSON value to write.
         /// `None` leaves the key out, which is glTF's default.
         factor: Option<String>,
+        /// Whether the uri branch writes a `mimeType` beside the uri.
+        uri_mime: bool,
+        /// Whether the image writes BOTH a bufferView and the uri (glTF says
+        /// one of them), with the embedded bytes still in the BIN chunk.
+        uri_also_embedded: bool,
     }
 
     impl Default for TexSpec {
@@ -3794,6 +4125,8 @@ mod tests {
                 tex_coord: None,
                 base_color_texture: true,
                 factor: None,
+                uri_mime: true,
+                uri_also_embedded: false,
             }
         }
     }
@@ -3845,7 +4178,7 @@ mod tests {
                 .flat_map(|i| i.to_ne_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let image_views: Vec<usize> = if spec.uri.is_some() {
+        let image_views: Vec<usize> = if spec.uri.is_some() && !spec.uri_also_embedded {
             Vec::new()
         } else {
             spec.images
@@ -3873,9 +4206,25 @@ mod tests {
         ]
         .join(",");
         let images = if let Some(uri) = spec.uri {
+            // The uri is written into a JSON string: a backslash is its JSON
+            // escape, so a Windows-style path in the spec reaches the reader as
+            // the same text the spec named (and not as JSON's unescaping of it).
+            let uri_json = uri.replace('\\', "\\\\");
             spec.images
                 .iter()
-                .map(|_| format!(r#"{{"uri":"{uri}","mimeType":"{}"}}"#, spec.mime))
+                .enumerate()
+                .map(|(image, _)| {
+                    if spec.uri_also_embedded {
+                        format!(
+                            r#"{{"bufferView":{},"mimeType":"{}","uri":"{uri_json}"}}"#,
+                            image_views[image], spec.mime,
+                        )
+                    } else if spec.uri_mime {
+                        format!(r#"{{"uri":"{uri_json}","mimeType":"{}"}}"#, spec.mime)
+                    } else {
+                        format!(r#"{{"uri":"{uri_json}"}}"#)
+                    }
+                })
                 .collect::<Vec<String>>()
                 .join(",")
         } else {
@@ -4772,24 +5121,424 @@ mod tests {
         assert!(read_glb(&without).unwrap().texture.is_none());
     }
 
-    // An image named by a uri is a second file beside the glb. The component
-    // fetches the glb's bytes and resolves no other URL, so this is refused by
-    // name rather than fetched partly or drawn black.
+    // An image named by a relative `uri` is a file beside the glb, not bytes in
+    // it: the reader records the material slot, the relative path, the declared
+    // mimeType and the sampler, leaves the slot empty, and fetches nothing
+    // itself. `install_external_images` fills the slot once the caller arrives
+    // with the file.
     //
-    // MUT:external-uri-accepted - ignoring the uri branch reds this (the image
-    // has no bufferView and would be reported as missing data instead).
+    // MUT:external-uri-not-recorded - dropping the uri branch reds this as
+    // `ImageWithoutData(0)`; MUT:external-sampler-not-carried - recording the
+    // default sampler instead of the file's reds the sampler assertion;
+    // MUT:external-mime-dropped - recording `None` for a declared
+    // `image/png` reds the second model's mime assertion.
     #[test]
-    fn an_external_image_uri_is_refused_by_name() {
+    fn an_external_image_uri_is_recorded_for_the_caller() {
         let spec = TexSpec {
             uri: Some("albedo.png"),
+            uri_mime: false,
             ..TexSpec::default()
         };
-        let error = read_glb(&tex_glb(&spec)).unwrap_err();
-        assert_eq!(error, GlbError::ExternalImage(0, "albedo.png".into()));
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        assert!(model.texture.is_none(), "the image is not in the glb");
+        assert_eq!(model.external_images.len(), 1);
+        let entry = &model.external_images[0];
+        assert_eq!(entry.image, 0);
+        assert_eq!(entry.uri, "albedo.png");
+        assert_eq!(entry.slot, ImageSlot::BaseColor);
+        assert_eq!(entry.mime, None, "no mimeType: the fetched bytes decide");
+        assert_eq!(
+            entry.sampler,
+            Sampler {
+                wrap_s: Wrap::ClampToEdge,
+                wrap_t: Wrap::ClampToEdge,
+                min_filter: MinFilter::Linear,
+                mag_filter: Filter::Linear,
+            },
+            "the file's own sampler rides along"
+        );
+        // A declared mimeType is carried to the decode.
+        let declared = read_glb(&tex_glb(&TexSpec {
+            uri: Some("albedo.png"),
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(declared.external_images[0].mime, Some("image/png"));
+        // Installing the file fills the slot with the file's pixels, decoded by
+        // the same chain an embedded image takes.
+        let image = png_of(2, 2, 0, |x, y| {
+            if x == y {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            }
+        });
+        let spec = TexSpec {
+            images: vec![image.clone()],
+            uri: Some("albedo.png"),
+            uri_mime: false,
+            ..TexSpec::default()
+        };
+        let mut model = read_glb(&tex_glb(&spec)).unwrap();
+        install_external_images(&mut model, &[image]).unwrap();
+        let texture = model.texture.expect("the installed image");
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(
+            texture.pixels,
+            vec![
+                255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255
+            ]
+        );
+        // The entry stays as provenance: the file still says the image was
+        // external.
+        assert_eq!(model.external_images.len(), 1);
+    }
+
+    // A `uri` is a relative path inside the glb's own directory and nothing
+    // else. Every way out is refused by name before the slot is recorded.
+    //
+    // MUT:external-uri-absolute-accepted - dropping the absolute test reads
+    // `/etc/passwd` as a relative path (no `..` segment) and reds the four
+    // absolute cases; MUT:external-uri-traversal-accepted - dropping the `..`
+    // test reds `../albedo.png`; MUT:external-uri-percent-not-decoded -
+    // dropping the `%2e` expansion reds the two percent-encoded cases;
+    // MUT:external-uri-data-named-scheme - mapping `data:` to the generic
+    // scheme error reds the data case; MUT:external-uri-scheme-accepted -
+    // dropping the scheme test records `https://...` and reds the two scheme
+    // cases.
+    #[test]
+    fn a_uri_that_leaves_the_glbs_directory_is_refused_by_name() {
+        let cases = [
+            (
+                "/etc/passwd",
+                GlbError::ExternalUriAbsolute(0, "/etc/passwd".into()),
+            ),
+            (
+                "//mirror.example/albedo.png",
+                GlbError::ExternalUriAbsolute(0, "//mirror.example/albedo.png".into()),
+            ),
+            (
+                r"\\server\share\albedo.png",
+                GlbError::ExternalUriAbsolute(0, r"\\server\share\albedo.png".into()),
+            ),
+            (
+                "C:/albedo.png",
+                GlbError::ExternalUriAbsolute(0, "C:/albedo.png".into()),
+            ),
+            (
+                "../albedo.png",
+                GlbError::ExternalUriTraversal(0, "../albedo.png".into()),
+            ),
+            (
+                "textures/../../secret.png",
+                GlbError::ExternalUriTraversal(0, "textures/../../secret.png".into()),
+            ),
+            (
+                r"textures\..\secret.png",
+                GlbError::ExternalUriTraversal(0, r"textures\..\secret.png".into()),
+            ),
+            (
+                "%2e%2e/albedo.png",
+                GlbError::ExternalUriTraversal(0, "%2e%2e/albedo.png".into()),
+            ),
+            (
+                "%2E%2e%2Falbedo.png",
+                GlbError::ExternalUriTraversal(0, "%2E%2e%2Falbedo.png".into()),
+            ),
+            (
+                "data:image/png;base64,AAAA",
+                GlbError::ExternalUriData(0, "data:image/png;base64,AAAA".into()),
+            ),
+            (
+                "https://example.invalid/albedo.png",
+                GlbError::ExternalUriScheme(0, "https://example.invalid/albedo.png".into()),
+            ),
+            (
+                "file:///etc/passwd",
+                GlbError::ExternalUriScheme(0, "file:///etc/passwd".into()),
+            ),
+        ];
+        for (uri, expected) in cases {
+            let spec = TexSpec {
+                uri: Some(uri),
+                uri_mime: false,
+                ..TexSpec::default()
+            };
+            assert_eq!(read_glb(&tex_glb(&spec)).unwrap_err(), expected, "{uri}");
+        }
+        // An empty uri is nothing to fetch, and a request for it would mean the
+        // page itself.
+        let spec = TexSpec {
+            uri: Some(""),
+            uri_mime: false,
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::Malformed("image.uri")
+        );
+        // Relative paths are read, including a subdirectory and a percent
+        // escape that is not a traversal.
+        for uri in [
+            "albedo.png",
+            "textures/albedo.png",
+            "textures/./albedo.png",
+            "textures%2Falbedo.png",
+            "my..albedo.png",
+        ] {
+            let spec = TexSpec {
+                uri: Some(uri),
+                uri_mime: false,
+                ..TexSpec::default()
+            };
+            let model = read_glb(&tex_glb(&spec)).unwrap();
+            assert_eq!(model.external_images[0].uri, uri, "{uri}");
+        }
+    }
+
+    // glTF says an image is embedded OR a uri (`oneOf`). A file that writes
+    // both is read as the embedded image - the order three.js's loader checks -
+    // so the pixels in the glb are what is drawn and no external file is
+    // requested.
+    //
+    // MUT:external-uri-wins-when-both - checking the uri before the bufferView
+    // reds this: the slot would be emptied and the uri queued.
+    #[test]
+    fn an_image_with_both_a_buffer_view_and_a_uri_is_read_embedded() {
+        let spec = TexSpec {
+            uri: Some("albedo.png"),
+            uri_also_embedded: true,
+            ..TexSpec::default()
+        };
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        assert!(
+            model.external_images.is_empty(),
+            "the uri is not fetched beside a bufferView"
+        );
+        let texture = model.texture.expect("the embedded image is what is drawn");
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(&texture.pixels[..4], &[255, 0, 0, 255]);
+    }
+
+    /// A model with no mesh and no animations: the shape
+    /// `install_external_images` writes into, so a slot test can check one
+    /// insertion at a time.
+    fn bare_model(external_images: Vec<ExternalImage>) -> Model {
+        Model {
+            mesh: Mesh {
+                positions: Vec::new(),
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                indices: Vec::new(),
+                morph_targets: Vec::new(),
+                joints: Vec::new(),
+                weights: Vec::new(),
+            },
+            skin: None,
+            texture: None,
+            base_color_factor: None,
+            metallic_roughness: Some(MetallicRoughness {
+                texture: None,
+                metallic_factor: 0.5,
+                roughness_factor: 0.25,
+            }),
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+            emissive_factor: [0.0, 0.0, 0.0],
+            external_images,
+            animations: Vec::new(),
+            nodes: Vec::new(),
+            mesh_node: None,
+        }
+    }
+
+    /// The pixels of a texture.
+    fn texels(texture: &Texture) -> Vec<u8> {
+        texture.pixels.clone()
+    }
+
+    // Every texturable material slot can name its image as a uri, and the
+    // install puts each fetched file in the slot it names - the normal map
+    // keeps its scale and the occlusion map its strength, which are material
+    // fields read at parse time and carried by the pending entry.
+    //
+    // MUT:external-install-slot-swapped - installing the base colour into the
+    // emissive slot (or any other swap) reds the slot assertions;
+    // MUT:external-install-scale-dropped - rebuilding the normal slot with
+    // glTF's 1.0 default reds the scale assertion;
+    // MUT:external-install-count-unchecked - zipping a short list instead of
+    // refusing reds the count assertion.
+    #[test]
+    fn install_external_images_fills_each_slot_it_names() {
+        let png = |texel: [u8; 4]| png_of(2, 2, 0, move |_, _| texel);
+        let entry = |image: usize, uri: &str, slot: ImageSlot| ExternalImage {
+            image,
+            uri: uri.to_owned(),
+            slot,
+            sampler: Sampler::default(),
+            mime: None,
+        };
+        let mut model = bare_model(vec![
+            entry(0, "base.png", ImageSlot::BaseColor),
+            entry(1, "mr.png", ImageSlot::MetallicRoughness),
+            entry(2, "normal.png", ImageSlot::Normal { scale: 0.5 }),
+            entry(3, "occlusion.png", ImageSlot::Occlusion { strength: 0.75 }),
+            entry(4, "emissive.png", ImageSlot::Emissive),
+        ]);
+        let fetched = [
+            png([255, 0, 0, 255]),
+            png([0, 255, 0, 255]),
+            png([0, 0, 255, 255]),
+            png([9, 8, 7, 255]),
+            png([6, 5, 4, 255]),
+        ];
+        install_external_images(&mut model, &fetched).unwrap();
+        assert_eq!(
+            texels(model.texture.as_ref().expect("the base colour slot")),
+            [255, 0, 0, 255].repeat(4),
+            "base colour"
+        );
+        assert_eq!(
+            texels(
+                model
+                    .metallic_roughness
+                    .as_ref()
+                    .expect("the pair exists")
+                    .texture
+                    .as_ref()
+                    .expect("the metallic-roughness slot")
+            ),
+            [0, 255, 0, 255].repeat(4),
+            "metallic-roughness"
+        );
+        assert_eq!(
+            texels(
+                &model
+                    .normal_texture
+                    .as_ref()
+                    .expect("the normal slot")
+                    .texture
+            ),
+            [0, 0, 255, 255].repeat(4),
+            "normal"
+        );
+        assert_eq!(
+            model
+                .normal_texture
+                .as_ref()
+                .expect("the normal slot")
+                .scale,
+            0.5,
+            "the normal scale survives"
+        );
+        assert_eq!(
+            texels(
+                &model
+                    .occlusion_texture
+                    .as_ref()
+                    .expect("the occlusion slot")
+                    .texture
+            ),
+            [9, 8, 7, 255].repeat(4),
+            "occlusion"
+        );
+        assert_eq!(
+            model
+                .occlusion_texture
+                .as_ref()
+                .expect("the occlusion slot")
+                .strength,
+            0.75,
+            "the occlusion strength survives"
+        );
+        assert_eq!(
+            texels(model.emissive_texture.as_ref().expect("the emissive slot")),
+            [6, 5, 4, 255].repeat(4),
+            "emissive"
+        );
+        let pair = model.metallic_roughness.as_ref().expect("the pair exists");
+        assert_eq!(
+            (pair.metallic_factor, pair.roughness_factor),
+            (0.5, 0.25),
+            "the factors belong to the material, not the image"
+        );
+        // A list that does not cover every entry is refused, not half
+        // installed: a slot left empty would draw its 1x1 fallback silently.
+        let mut short = model.clone();
+        short.texture = None;
+        assert_eq!(
+            install_external_images(&mut short, &fetched[..4]).unwrap_err(),
+            GlbError::ExternalImageCount(5, 4)
+        );
+        assert!(short.texture.is_none(), "the refusal installed nothing");
+        assert_eq!(
+            install_external_images(&mut short, &[]).unwrap_err(),
+            GlbError::ExternalImageCount(5, 0)
+        );
+    }
+
+    // An external image with no declared mimeType is decided by its bytes; the
+    // JPEG SOI sniffs as a JPEG, the PNG signature as a PNG, and anything else
+    // is refused by name rather than handed to a decoder that would say
+    // something less clear. A declared type is honoured: a PNG declared
+    // image/jpeg fails in the JPEG decoder instead of being sniffed back.
+    //
+    // MUT:external-bytes-not-sniffed - refusing every undeclared mimeType reds
+    // the JPEG case; MUT:external-declared-mime-ignored - sniffing over a
+    // declared type decodes the PNG and reds the Jpeg refusal.
+    #[test]
+    fn an_external_images_format_comes_from_its_bytes_when_undeclared() {
+        let undeclared = read_glb(&tex_glb(&TexSpec {
+            uri: Some("albedo.jpg"),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        let mut jpeg_model = undeclared.clone();
+        install_external_images(&mut jpeg_model, &[JPEG_4X4.to_vec()]).unwrap();
+        let texture = jpeg_model.texture.expect("the JPEG is installed");
+        assert_eq!(
+            (texture.width, texture.height),
+            (4, 4),
+            "the JPEG's own size"
+        );
+        // Bytes that are neither are refused, naming the file.
+        let mut model = undeclared;
+        let error = install_external_images(&mut model, &[b"not an image".to_vec()]).unwrap_err();
+        assert_eq!(error, GlbError::ExternalImageFormat(0, "albedo.jpg".into()));
         assert_eq!(
             error.to_string(),
-            r#"image 0 is written as a uri ("albedo.png"); this reader reads the image embedded in the glb's bufferView"#
+            r#"image 0 names "albedo.jpg"; the fetched bytes are neither a PNG nor a JPEG"#
         );
+        // A declared mimeType wins over the bytes: a PNG declared JPEG goes to
+        // the JPEG decoder and fails there.
+        let declared = read_glb(&tex_glb(&TexSpec {
+            uri: Some("albedo.jpg"),
+            mime: "image/jpeg",
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(declared.external_images[0].mime, Some("image/jpeg"));
+        let mut declared_model = declared;
+        let png = png_of(2, 2, 0, |_, _| [255, 0, 0, 255]);
+        let error = install_external_images(&mut declared_model, &[png]).unwrap_err();
+        assert!(matches!(error, GlbError::Jpeg(0, _)), "{error:?}");
+        // An unsupported declared mimeType is refused at parse time, before any
+        // fetch: the bytes could not change the answer.
+        let spec = TexSpec {
+            uri: Some("albedo.webp"),
+            mime: "image/webp",
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::UnsupportedMime(0, "image/webp".into())
+        );
+        // A model with no external image installs an empty list as a no-op.
+        let mut plain = read_glb(&tex_glb(&TexSpec::default())).unwrap();
+        install_external_images(&mut plain, &[]).unwrap();
+        assert!(plain.texture.is_some());
     }
 
     // PNG and JPEG are decoded; any other mimeType is refused by name, before
