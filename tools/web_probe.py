@@ -18,11 +18,15 @@ one bundle, every scene, without a page-side URL parameter that tairitsu does
 not expose yet. The expectations are the facts the glb behind each scene
 carries: `--expect-texture` (the base-colour texture it uploaded, or the
 `none` fallback), `--expect-joints` (the skin's joint count), `--expect-clip`
-(the clip the document asked the file to play) and `--expect-pose` (whether
-the clip's translation channel moved between the two samples).
+(the clip the document asked the file to play), `--expect-pose` (whether the
+clip's translation channel moved between the two samples) and `--expect-centre`
+(the RGB triple the published centre pixel must read: the light threshold
+alone cannot tell a purple textured cube from the white fallback, since both
+clear it).
 
 Usage: python3 tools/web_probe.py --dist <dist dir> [--port 0] [--scene NAME]
        python3 tools/web_probe.py --dist <dist dir> --expect-texture 8x8
+       python3 tools/web_probe.py --dist <dist dir> --expect-centre 128,32,127
        python3 tools/web_probe.py --selftest
 Exit codes: 0 the cube is on the canvas and the loop runs, 1 not, 2 could not run.
 """
@@ -38,6 +42,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -213,6 +218,60 @@ def verdict_pose(before, after, want="moves"):
         return EXIT_OK, f"pose: {outcome} {before} -> {after}"
     return EXIT_FAILED, f"pose: wanted {want}, the clip answered {outcome} ({before} -> {after})"
 
+
+# An expected centre pixel: three 8-bit channels written `R,G,B`.
+CENTRE_CHANNEL = r"(?:0|[1-9][0-9]{0,2})"
+CENTRE_WANT = re.compile(rf"{CENTRE_CHANNEL},{CENTRE_CHANNEL},{CENTRE_CHANNEL}")
+
+
+def parse_centre_want(value: str) -> tuple[int, int, int]:
+    """Validate an `--expect-centre` argument: three 0..255 channels, `R,G,B`."""
+    message = "expected R,G,B as three 0..255 integers (e.g. 128,32,127)"
+    if CENTRE_WANT.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(message)
+    channels = tuple(int(part) for part in value.split(","))
+    if any(channel > 255 for channel in channels):
+        raise argparse.ArgumentTypeError(message)
+    return channels
+
+
+def verdict_centre(published, want, tolerance=0):
+    """The centre pixel the component read back against an expected RGB triple.
+
+    `published` is the `data-center` triple the component publishes from inside
+    its own draw. The light threshold in `verdict_probe` only says something
+    bright sits at the centre: the 1x1 white fallback a textureless glb binds
+    and the purple textured cube both clear it, so a draw that fell back to
+    white stayed green until this expectation existed. Each channel is compared
+    separately, within `tolerance` (0: exactly the bytes the reference run
+    read). A missing or short triple is red, never a silent skip — an empty
+    reading is the "no pixel" answer, not agreement with anything.
+    """
+    if (
+        not isinstance(want, (tuple, list))
+        or len(want) != 3
+        or any(isinstance(c, bool) or not isinstance(c, int) for c in want)
+        or any(not 0 <= c <= 255 for c in want)
+    ):
+        return EXIT_FAILED, f"centre: invalid expectation {want!r}"
+    if isinstance(tolerance, bool) or not isinstance(tolerance, int) or not 0 <= tolerance <= 255:
+        return EXIT_FAILED, f"centre: invalid tolerance {tolerance!r}"
+    if (
+        not isinstance(published, (tuple, list))
+        or len(published) != 3
+        or any(isinstance(c, bool) or not isinstance(c, (int, float)) for c in published)
+    ):
+        return EXIT_FAILED, f"centre: the canvas published no centre pixel ({published!r})"
+    got = tuple(published)
+    wanted = ",".join(str(channel) for channel in want)
+    shown = ",".join(str(channel) for channel in got)
+    if all(abs(channel - expectation) <= tolerance for channel, expectation in zip(got, want)):
+        if tolerance == 0:
+            return EXIT_OK, f"centre: {shown} (exact)"
+        return EXIT_OK, f"centre: {shown} within ±{tolerance} of {wanted}"
+    return EXIT_FAILED, f"centre: wanted {wanted} ±{tolerance}, the canvas reads {shown}"
+
+
 def selftest() -> int:
     """The verdict negative controls, without a browser."""
     green = {"canvas": True, "gl": True, "published": [148, 148, 148], "frames": 6}
@@ -376,6 +435,47 @@ def selftest() -> int:
         if code == EXIT_FAILED and not line.strip():
             print(f"selftest: pose {before}->{after} want={want}: failed without a reason", file=sys.stderr)
             return EXIT_ENV
+    # The published centre pixel: a white fallback reads 148,148,148, which
+    # clears LIT_SUM, so only an exact expectation separates it from the purple
+    # the textured cube draws. Tolerance 0 means exact bytes; a given
+    # tolerance is inclusive per channel, and anything malformed is red.
+    #
+    # MUT:web-centre-unchecked — answering EXIT_OK from verdict_centre reds the
+    # 148,148,148 case; MUT:web-centre-tolerance-ignored — comparing with `==`
+    # regardless of tolerance reds the [129,32,127] ±1 case;
+    # MUT:web-centre-silent-empty — treating an empty reading as a pass reds
+    # the [] / [128,32] / None cases.
+    centres = [
+        ([128, 32, 127], (128, 32, 127), 0, EXIT_OK),
+        ([148, 148, 148], (128, 32, 127), 0, EXIT_FAILED),
+        ([129, 32, 127], (128, 32, 127), 0, EXIT_FAILED),
+        ([129, 32, 127], (128, 32, 127), 1, EXIT_OK),
+        ([132, 32, 127], (128, 32, 127), 4, EXIT_OK),
+        ([133, 32, 127], (128, 32, 127), 4, EXIT_FAILED),
+        ([128, 32, 150], (128, 32, 127), 23, EXIT_OK),
+        ([], (128, 32, 127), 0, EXIT_FAILED),
+        ([128, 32], (128, 32, 127), 0, EXIT_FAILED),
+        (None, (128, 32, 127), 0, EXIT_FAILED),
+        ([128, 32, 127], (128, 32), 0, EXIT_FAILED),
+        ([128, 32, 127], (128, 32, 256), 0, EXIT_FAILED),
+        ([128, 32, 127], "128,32,127", 0, EXIT_FAILED),
+        ([128, 32, 127], (128, 32, 127), -1, EXIT_FAILED),
+        ([128, 32, 127], (128, 32, 127), 256, EXIT_FAILED),
+    ]
+    for published, want, tolerance, expected in centres:
+        code, line = verdict_centre(published, want, tolerance)
+        if code != expected:
+            print(
+                f"selftest: centre {published!r} vs {want!r} ±{tolerance}: wanted {expected}, got {code} ({line})",
+                file=sys.stderr,
+            )
+            return EXIT_ENV
+        if code == EXIT_FAILED and not line.strip():
+            print(
+                f"selftest: centre {published!r} vs {want!r} ±{tolerance}: failed without a reason",
+                file=sys.stderr,
+            )
+            return EXIT_ENV
     # The CLI's texture expectation parser has to refuse what it does not
     # understand: a typo in a lane's --expect-texture must not silently become
     # a comparison against a string no attribute ever takes.
@@ -389,8 +489,57 @@ def selftest() -> int:
         if not rejected:
             print(f"selftest: parse_texture_want accepted {bad!r}", file=sys.stderr)
             return EXIT_ENV
+    # The centre expectation parser: what the lane writes has to parse (a
+    # parser that refused everything would pass a negative-only test) and
+    # anything that is not three 8-bit channels has to be refused.
+    #
+    # MUT:web-centre-parser-accepts-anything — returning a default triple
+    # instead of raising on a fullmatch miss reds the bad_centres loop on its
+    # first input.
+    good_centres = ["0,0,0", "128,32,127", "255,255,255"]
+    for good in good_centres:
+        try:
+            parsed = parse_centre_want(good)
+        except argparse.ArgumentTypeError as error:
+            print(f"selftest: parse_centre_want refused {good!r}: {error}", file=sys.stderr)
+            return EXIT_ENV
+        if parsed != tuple(int(part) for part in good.split(",")):
+            print(f"selftest: parse_centre_want read {good!r} as {parsed!r}", file=sys.stderr)
+            return EXIT_ENV
+    bad_centres = [
+        "",
+        "128,32",
+        "128,32,127,9",
+        "128,32,256",
+        "-1,32,127",
+        "128, 32,127",
+        "128,32,127 ",
+        "a,b,c",
+        "128.0,32,127",
+        "0128,32,127",
+    ]
+    for bad in bad_centres:
+        try:
+            parse_centre_want(bad)
+            rejected = False
+        except argparse.ArgumentTypeError:
+            rejected = True
+        if not rejected:
+            print(f"selftest: parse_centre_want accepted {bad!r}", file=sys.stderr)
+            return EXIT_ENV
+    # The dist server's scene replacement: a real throwaway directory and the
+    # real handler over loopback, no browser. Two `/cube.toml` requests both
+    # have to answer with the chosen scene.
+    serve_checks = selftest_scene_replacement()
+    if serve_checks < 0:
+        return EXIT_ENV
+    verdicts = (
+        len(cases) + len(loops) + len(clocks) + len(tracks) + len(textures)
+        + len(joints) + len(clips) + len(poses) + len(centres)
+        + len(bad_textures) + len(good_centres) + len(bad_centres)
+    )
     print(
-        f"web_probe selftest: {len(cases) + len(loops) + len(clocks) + len(tracks) + len(textures) + len(joints) + len(clips) + len(poses) + len(bad_textures)} verdicts checked"
+        f"web_probe selftest: {verdicts} verdicts checked, {serve_checks} serve checks passed"
     )
     return EXIT_OK
 
@@ -428,15 +577,16 @@ def wait_healthy(base: str, timeout: float) -> None:
 SCENE_URL = "cube.toml"
 
 
-def serve(
-    directory: str, port: int, scene: bytes | None = None
-) -> http.server.ThreadingHTTPServer:
-    """Serve the dist, answering the scene URL with `scene` when the probe chose one.
+def scene_handler(directory: str, scene: bytes | None):
+    """The request handler `serve` runs: replace every `/cube.toml` answer.
 
-    The component always asks for `cube.toml`; answering that request with the
-    chosen scene leaves the dist untouched and lets one bundle drive every
-    scene document the packager copied into it.
+    Split out of `serve` so the selftest can construct and drive it without a
+    browser. The mut seat's survivor E replaced only the FIRST `/cube.toml`
+    answer and stayed green: a lane navigates once and the page fetches the
+    scene once, so the end-to-end pin only covered "no replacement at all".
+    `selftest_scene_replacement` fetches the URL twice through this handler.
     """
+
     class Handler(http.server.SimpleHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - the stdlib method name
             if scene is not None and self.path.split("?", 1)[0] == "/" + SCENE_URL:
@@ -448,10 +598,83 @@ def serve(
                 return
             super().do_GET()
 
-    handler = functools.partial(Handler, directory=directory)
+    return functools.partial(Handler, directory=directory)
+
+
+def serve(
+    directory: str, port: int, scene: bytes | None = None
+) -> http.server.ThreadingHTTPServer:
+    """Serve the dist, answering every scene URL with `scene` when the probe chose one.
+
+    The component always asks for `cube.toml`; answering that request with the
+    chosen scene leaves the dist untouched and lets one bundle drive every
+    scene document the packager copied into it.
+    """
+    handler = scene_handler(directory, scene)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def selftest_scene_replacement() -> int:
+    """Serve a throwaway dist on loopback and fetch the scene URL twice.
+
+    Returns how many checks passed, or -1 after printing what failed, so the
+    selftest's count is the count of checks actually made: deleting a check
+    while the number stayed put would report a check that never ran.
+
+    MUT:web-serve-first-only — answering only the first `/cube.toml` request
+    with the chosen scene and falling through afterwards reds the second
+    fetch; MUT:web-serve-no-query-strip — comparing `self.path` without
+    splitting at `?` reds the query fetch; MUT:web-serve-always-replaces —
+    dropping the `scene is not None` guard reds the own-file fetch.
+    """
+    scratch = tempfile.mkdtemp(prefix="web-probe-serve-")
+    try:
+        own_scene = b"scene = 'the dist file'\n"
+        page_bytes = b'<!doctype html><canvas id="midori"></canvas>'
+        chosen = b"scene = 'the probe chose this one'\n"
+        with open(os.path.join(scratch, "cube.toml"), "wb") as handle:
+            handle.write(own_scene)
+        with open(os.path.join(scratch, "index.html"), "wb") as handle:
+            handle.write(page_bytes)
+
+        def get(base: str, path: str) -> bytes:
+            # Proxies off: the dist server is bound to loopback.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(base + path, timeout=10) as resp:
+                return resp.read()
+
+        server = serve(scratch, 0, chosen)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            first = get(base, "/cube.toml")
+            second = get(base, "/cube.toml")
+            with_query = get(base, "/cube.toml?cache=2")
+            page = get(base, "/index.html")
+        finally:
+            server.shutdown()
+            server.server_close()
+        untouched = serve(scratch, 0)
+        try:
+            own = get(f"http://127.0.0.1:{untouched.server_address[1]}", "/cube.toml")
+        finally:
+            untouched.shutdown()
+            untouched.server_close()
+        checks = [
+            (first == chosen, "the first /cube.toml answer is the chosen scene"),
+            (second == chosen, "the second /cube.toml answer is the chosen scene too"),
+            (with_query == chosen, "a query string does not defeat the replacement"),
+            (page == page_bytes, "a path that is not the scene still comes from the directory"),
+            (own == own_scene, "with no scene chosen the dist's own cube.toml is served"),
+        ]
+        for number, (holds, what) in enumerate(checks, start=1):
+            if not holds:
+                print(f"selftest: serve check {number}: {what} failed", file=sys.stderr)
+                return -1
+        return len(checks)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 # What the page answers. The canvas is the one the component made (`#midori`);
@@ -535,6 +758,19 @@ def main() -> int:
         choices=("moves", "still"),
         help="what the clip's translation channel must do between the two samples",
     )
+    parser.add_argument(
+        "--expect-centre",
+        type=parse_centre_want,
+        metavar="R,G,B",
+        help="what the published centre pixel must read: three 0..255 channels",
+    )
+    parser.add_argument(
+        "--centre-tolerance",
+        type=int,
+        default=0,
+        metavar="N",
+        help="how far each centre channel may sit from --expect-centre (default 0: exact)",
+    )
     # A scene with an `anim.track` slides its model, so the centre of the frame
     # is background at some instants and not at others. The clock proof is what
     # matters there; requiring a lit centre would make a moving scene look
@@ -549,6 +785,10 @@ def main() -> int:
         return selftest()
     if not args.dist:
         parser.error("--dist is required unless --selftest")
+    if not 0 <= args.centre_tolerance <= 255:
+        parser.error("--centre-tolerance must be between 0 and 255")
+    if args.centre_tolerance and args.expect_centre is None:
+        parser.error("--centre-tolerance needs --expect-centre")
     if not shutil.which(args.shirabe_bin):
         print("could not run: no shirabe on PATH", file=sys.stderr)
         return EXIT_ENV
@@ -656,6 +896,13 @@ def main() -> int:
         if args.expect_pose is not None:
             code, line = verdict_pose(
                 last.get("pose"), after_probe.get("pose"), args.expect_pose
+            )
+            print(line, file=sys.stderr)
+            if code != EXIT_OK:
+                return EXIT_FAILED
+        if args.expect_centre is not None:
+            code, line = verdict_centre(
+                last.get("published"), args.expect_centre, args.centre_tolerance
             )
             print(line, file=sys.stderr)
             if code != EXIT_OK:

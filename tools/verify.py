@@ -1240,7 +1240,10 @@ def lanes() -> list[Lane]:
         # judges what the canvas published. The expectations are what the glb
         # behind each scene carries — read off the file, not guessed:
         #   cube.toml         -> cube.glb:    no texture, no skin, no clip
-        #   cube-texture.toml -> texture.glb: an 8x8 embedded PNG
+        #   cube-texture.toml -> texture.glb: an 8x8 embedded PNG; the lit
+        #                     purple cube reads 128,32,127 at the centre (the
+        #                     1x1 white fallback reads 148,148,148 and clears
+        #                     the light threshold too, so the centre is pinned)
         #   cube-skin.toml    -> skin.glb:    two joints, no clip
         #   clip-skin.toml    -> clip.glb:    two joints, clip `slide` whose
         #                     translation channel slides arm-b +2 in x over 2 s
@@ -1260,6 +1263,7 @@ def lanes() -> list[Lane]:
                 python, "tools/web_probe.py", "--dist", WEB_DIST,
                 "--scene", "cube-texture.toml",
                 "--expect-texture", "8x8",
+                "--expect-centre", "128,32,127",
             ],
             needs=("web-dist", "shirabe"),
         ),
@@ -2079,6 +2083,17 @@ def selftest() -> int:
     expect(
         all(lane.needs == ("web-dist", "shirabe") for lane in web_lanes),
         "and each names the web dist and shirabe as its prerequisites",
+    )
+    # The texture lane has to carry the centre expectation itself: without it
+    # the lane only proves "something bright", which a fallback white quad
+    # clears as well as the purple texture (the mut seat's survivor E on the
+    # pixel side). The value is the reading the reference browser run took;
+    # dropping the flag from the lane reds this selftest.
+    texture_command = next(lane.command for lane in web_lanes if lane.name == "web texture")
+    expect(
+        "--expect-centre" in texture_command
+        and texture_command[texture_command.index("--expect-centre") + 1] == "128,32,127",
+        f"the web texture lane pins the purple centre: {texture_command}",
     )
     with tempfile.TemporaryDirectory(prefix="verify-selftest-") as scratch:
         bare = Path(scratch)

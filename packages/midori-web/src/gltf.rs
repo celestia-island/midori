@@ -2281,9 +2281,19 @@ fn decode_jpeg_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), 
 
 /// Decode one embedded WebP to RGBA8.
 ///
+/// A thin wrapper over [`decode_webp_rgba8_with`] using the ordinary
+/// `vec![0u8; size]` allocator. The seam exists so a host test can hand in a
+/// recording allocator and pin that the refusals happen before a byte is
+/// allocated; production behaviour is the plain allocation.
+fn decode_webp_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), GlbError> {
+    decode_webp_rgba8_with(image, bytes, |size| vec![0u8; size])
+}
+
+/// Decode one embedded WebP to RGBA8, taking the pixel buffer from `allocate`.
+///
 /// The headers are read first (`image_webp::WebPDecoder::new`) — a non-WebP, a
 /// truncated file or an unknown chunk is refused under [`GlbError::Webp`] — and
-/// then, before any pixel buffer is allocated, an animation and a side past
+/// then, before `allocate` is called, an animation and a side past
 /// [`MAX_TEXTURE`] are refused by name. A texture is one still image: an
 /// animated file (`VP8X` + `ANIM`) has no frame a glTF image means, so it is
 /// refused rather than silently drawn as its first frame.
@@ -2294,7 +2304,21 @@ fn decode_jpeg_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), 
 /// alpha, the way [`decode_jpeg_rgba8`] widens zune-jpeg's. Both the lossless
 /// (VP8L) and the lossy (VP8) bitstreams decode; the reader does not choose
 /// between them. Rows arrive top-down, as [`Texture`] documents.
-fn decode_webp_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), GlbError> {
+///
+/// The allocator is a parameter, not a `vec![]` in the body, because the order
+/// of "refuse" against "allocate" is otherwise unobservable: hoisting the
+/// allocation above the checks (mutation B03b) still answers the same
+/// [`GlbError::TooLargeImage`], so a test that only compares the error cannot
+/// tell the two apart. `a_webp_refusal_happens_before_the_pixel_buffer_is_allocated`
+/// records the calls.
+fn decode_webp_rgba8_with<F>(
+    image: usize,
+    bytes: &[u8],
+    allocate: F,
+) -> Result<(u32, u32, Vec<u8>), GlbError>
+where
+    F: FnOnce(usize) -> Vec<u8>,
+{
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
         .map_err(|error| GlbError::Webp(image, error.to_string()))?;
     let (width, height) = decoder.dimensions();
@@ -2315,7 +2339,7 @@ fn decode_webp_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), 
     let size = decoder.output_buffer_size().ok_or_else(|| {
         GlbError::Webp(image, "the image's byte size overflows this target".into())
     })?;
-    let mut buffer = vec![0u8; size];
+    let mut buffer = allocate(size);
     decoder
         .read_image(&mut buffer)
         .map_err(|error| GlbError::Webp(image, error.to_string()))?;
@@ -6080,7 +6104,9 @@ mod tests {
     // assertion; MUT:webp-decode-mapped-to-png — mapping the decoder's error to
     // `GlbError::Png` reds the `Webp` variant assertions;
     // MUT:webp-animation-drawn — dropping the animation check decodes the first
-    // frame and reds the animation refusal.
+    // frame and reds the animation refusal. This test reads the error only;
+    // the order of those refusals against the allocation is pinned beside it by
+    // `a_webp_refusal_happens_before_the_pixel_buffer_is_allocated`.
     #[test]
     fn a_webp_this_reader_cannot_decode_is_refused_by_name() {
         // The VP8L header: fourteen bits of width-1, then fourteen of height-1.
@@ -6135,6 +6161,86 @@ mod tests {
             )
         );
         assert!(error.to_string().contains("one still image"), "{error}");
+    }
+
+    // The MAX_TEXTURE budget and the animation refusal run BEFORE the pixel
+    // buffer is allocated. That order is invisible to a test that only compares
+    // the error: the B03b mutation hoisted `vec![0u8; size]` above the budget
+    // check and stayed green because the same TooLargeImage came back. The
+    // seam `decode_webp_rgba8_with` takes the allocator, so the recording
+    // closure sees whether a byte was asked for and at what size — while the
+    // error, the size check and the pixels a file that fits produces are the
+    // same as `decode_webp_rgba8`'s (production passes `vec![0u8; size]`).
+    //
+    // MUT:webp-allocate-before-check — moving `allocate(size)` above the
+    // MAX_TEXTURE comparison records 12300 for the 1025x4 file and reds the
+    // empty-record assertion (the error is still TooLargeImage);
+    // MUT:webp-allocate-before-animation — moving it above the animation
+    // refusal records the 2x2 animation's 12 bytes and reds the same
+    // assertion; MUT:webp-allocated-size-wrong — calling `allocate(0)` reds
+    // the 4x4 unwrap (image-webp refuses the short buffer) before the `[48]`
+    // record is even compared.
+    #[test]
+    fn a_webp_refusal_happens_before_the_pixel_buffer_is_allocated() {
+        // A fresh recording closure per call: one closure held across the test
+        // keeps `recorded` mutably borrowed, and the assertions could not look
+        // at it between calls.
+        fn decode(
+            bytes: &[u8],
+            recorded: &mut Vec<usize>,
+        ) -> Result<(u32, u32, Vec<u8>), GlbError> {
+            decode_webp_rgba8_with(0, bytes, |size| {
+                recorded.push(size);
+                vec![0u8; size]
+            })
+        }
+
+        let mut recorded = Vec::new();
+        // Width past the budget (the VP8L header: fourteen bits of width-1,
+        // then fourteen of height-1).
+        let mut wide = WEBP_4X4.to_vec();
+        let head = MAX_TEXTURE | (3 << 14);
+        wide[21..25].copy_from_slice(&head.to_le_bytes());
+        assert_eq!(
+            decode(&wide, &mut recorded).unwrap_err(),
+            GlbError::TooLargeImage(0, MAX_TEXTURE + 1, 4, MAX_TEXTURE)
+        );
+        assert!(
+            recorded.is_empty(),
+            "the budget is checked before a byte is allocated: {recorded:?}"
+        );
+        // Height past the budget, so the `||` cannot narrow to the width test.
+        let mut tall = WEBP_4X4.to_vec();
+        let head = 3 | (MAX_TEXTURE << 14);
+        tall[21..25].copy_from_slice(&head.to_le_bytes());
+        assert_eq!(
+            decode(&tall, &mut recorded).unwrap_err(),
+            GlbError::TooLargeImage(0, 4, MAX_TEXTURE + 1, MAX_TEXTURE)
+        );
+        assert!(
+            recorded.is_empty(),
+            "the height is checked before a byte is allocated: {recorded:?}"
+        );
+        // An animation within the budget is refused before allocating too.
+        let error = decode(WEBP_ANIMATED, &mut recorded).unwrap_err();
+        assert_eq!(
+            error,
+            GlbError::Webp(
+                0,
+                "the file is an animation (2 frames); a texture is one still image".into()
+            )
+        );
+        assert!(
+            recorded.is_empty(),
+            "the animation is refused before a byte is allocated: {recorded:?}"
+        );
+        // A file that fits asks the allocator once, for exactly the size the
+        // decoder said it would write: the 4x4 lossless WebP has no alpha, so
+        // RGB8 = 48 bytes (the widening to RGBA8 happens in its own buffer).
+        let (width, height, pixels) = decode(WEBP_4X4, &mut recorded).unwrap();
+        assert_eq!((width, height), (4, 4));
+        assert_eq!(recorded, vec![48]);
+        assert_eq!(pixels.len(), 4 * 4 * 4);
     }
 
     // `EXT_texture_webp`: the extension's `source` is the image the texture
