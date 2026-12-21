@@ -474,22 +474,60 @@ def selftest() -> int:
     # regardless of tolerance reds the [129,32,127] ±1 case;
     # MUT:web-centre-silent-empty — treating an empty reading as a pass reds
     # the [] / [128,32] / None cases.
+    # MUT:web-centre-first-channel-only — comparing only the first channel reds
+    # [128,99,127] ±0, where R sits inside the tolerance and G outside it, and
+    # dropping any other channel reds [133,32,127] ±4 (R), [128,99,127] ±0 (G)
+    # or [128,32,150] ±22 (B).
+    # MUT:web-centre-abs-dropped — a one-sided `channel - expectation` reds
+    # [126,32,127] ±1, the mirrored `expectation - channel` reds
+    # [129,32,127] ±0, and a comparison that refuses a channel below the
+    # expectation reds [127,32,127] ±1.
+    # MUT:web-centre-aggregated — comparing the sum of absolute differences
+    # reds [130,34,127] ±2 (two channels at the limit sum to four), and
+    # comparing the signed sum reds [131,29,127] ±2 (+3 and -3 cancel).
+    # MUT:web-centre-rounded — comparing rounded channels reds [128.4,32,127] ±0.
+    # MUT:web-centre-bounds — accepting a fourth value, a negative channel, a
+    # bool, or a tolerance outside 0..255 reds the four-value, negative, bool
+    # and ±255 rows below.
     centres = [
         ([128, 32, 127], (128, 32, 127), 0, EXIT_OK),
         ([148, 148, 148], (128, 32, 127), 0, EXIT_FAILED),
         ([129, 32, 127], (128, 32, 127), 0, EXIT_FAILED),
         ([129, 32, 127], (128, 32, 127), 1, EXIT_OK),
+        # Below the expectation as well as above it: a comparison that forgot
+        # `abs` still passes every row that only moves a channel upwards.
+        ([127, 32, 127], (128, 32, 127), 1, EXIT_OK),
+        ([126, 32, 127], (128, 32, 127), 1, EXIT_FAILED),
+        # The canvas publishes Numbers, so a fractional reading is compared as
+        # it stands: exact is exact, and a rounding comparison would pass the
+        # first of these two.
+        ([128.4, 32, 127], (128, 32, 127), 0, EXIT_FAILED),
+        ([128.4, 32, 127], (128, 32, 127), 1, EXIT_OK),
         ([132, 32, 127], (128, 32, 127), 4, EXIT_OK),
         ([133, 32, 127], (128, 32, 127), 4, EXIT_FAILED),
+        # Two channels move together: inside the limit each, out of it summed,
+        # and one of them already out where a signed sum cancels to zero.
+        ([130, 34, 127], (128, 32, 127), 2, EXIT_OK),
+        ([131, 29, 127], (128, 32, 127), 2, EXIT_FAILED),
         ([128, 32, 150], (128, 32, 127), 23, EXIT_OK),
         ([128, 99, 127], (128, 32, 127), 0, EXIT_FAILED),
         ([128, 60, 127], (128, 32, 127), 0, EXIT_FAILED),
         ([128, 32, 150], (128, 32, 127), 22, EXIT_FAILED),
+        # The tolerance ceiling the CLI accepts is part of the contract.
+        ([128, 32, 127], (128, 32, 127), 255, EXIT_OK),
         ([], (128, 32, 127), 0, EXIT_FAILED),
         ([128, 32], (128, 32, 127), 0, EXIT_FAILED),
+        ([128, 32, 127, 0], (128, 32, 127), 0, EXIT_FAILED),
         (None, (128, 32, 127), 0, EXIT_FAILED),
         ([128, 32, 127], (128, 32), 0, EXIT_FAILED),
+        ([128, 32, 127], (128, 32, 127, 0), 0, EXIT_FAILED),
         ([128, 32, 127], (128, 32, 256), 0, EXIT_FAILED),
+        # A negative channel, a bool standing in for 1 and a bool tolerance are
+        # malformed even where both readings would compare equal.
+        ([-1, 32, 127], (-1, 32, 127), 0, EXIT_FAILED),
+        ([128, 32, 1], (128, 32, True), 0, EXIT_FAILED),
+        ([128, 32, True], (128, 32, 1), 0, EXIT_FAILED),
+        ([128, 32, 127], (128, 32, 127), True, EXIT_FAILED),
         ([128, 32, 127], "128,32,127", 0, EXIT_FAILED),
         ([128, 32, 127], (128, 32, 127), -1, EXIT_FAILED),
         ([128, 32, 127], (128, 32, 127), 256, EXIT_FAILED),
