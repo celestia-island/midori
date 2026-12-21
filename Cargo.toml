@@ -150,10 +150,10 @@ midori-plugin-shape = { path = "packages/midori-shape", version = "^0.1" }
 midori-plugin-sound = { path = "packages/midori-sound", version = "^0.1" }
 midori-plugin-ui = { path = "packages/midori-ui", version = "^0.1" }
 midori-scene = { path = "packages/midori-scene", version = "^0.1" }
-semver = "1"
+semver = "^1"
 serde = { version = "^1", features = ["derive"] }
-thiserror = "2"
-toml = "1"
+thiserror = "^2"
+toml = "^1"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
