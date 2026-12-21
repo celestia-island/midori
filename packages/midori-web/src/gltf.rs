@@ -2,7 +2,7 @@
 //! primitive, `POSITION` / `NORMAL` / `TEXCOORD_0` / u16-or-u32 indices, up to
 //! [`MAX_MORPH`] morph targets, one skin of at most [`MAX_JOINTS`] joints, and
 //! a material's five texture slots (base colour, metallic-roughness, normal,
-//! occlusion, emissive) as PNG, JPEG or WebP embedded in the file.
+//! occlusion, emissive) as PNG, JPEG, WebP or AVIF embedded in the file.
 //!
 //! Why not a crate: `gltf` pulls `gltf-json` and a hundred types this never
 //! names, and the whole point of this crate is a closure that compiles on
@@ -66,13 +66,14 @@
 //! primitive's material, the `pbrMetallicRoughness.baseColorTexture` index on
 //! it, the `textures[i]` image and `.sampler` that name a texture, the image
 //! itself — a `bufferView` with `mimeType: "image/png"` (decoded by
-//! [`minipng`]), `"image/jpeg"` (decoded by [`zune_jpeg`]) or `"image/webp"`
-//! (decoded by [`image_webp`]) — or a `uri` naming a file beside the glb, and
-//! the material's `baseColorFactor`, the linear RGBA multiplier glTF says a
-//! draw starts from. minipng hands back RGBA8 directly; zune-jpeg hands RGB8,
-//! and image-webp hands RGB8 or RGBA8 depending on the file's alpha; the two
-//! RGB8 cases are widened with an opaque alpha by `decode_jpeg_rgba8` and
-//! `decode_webp_rgba8`, so all three arrive with the file's rows top-down, as
+//! [`minipng`]), `"image/jpeg"` (decoded by [`zune_jpeg`]), `"image/webp"`
+//! (decoded by [`image_webp`]) or `"image/avif"` (decoded by [`avif_rust`]) —
+//! or a `uri` naming a file beside the glb, and the material's
+//! `baseColorFactor`, the linear RGBA multiplier glTF says a draw starts from.
+//! minipng hands back RGBA8 directly; zune-jpeg hands RGB8, image-webp hands
+//! RGB8 or RGBA8 depending on the file's alpha, and avif-rust hands RGBA8; the
+//! two RGB8 cases are widened with an opaque alpha by `decode_jpeg_rgba8` and
+//! `decode_webp_rgba8`, so all four arrive with the file's rows top-down, as
 //! [`Texture`] says.
 //!
 //! `EXT_texture_webp` is read: when a texture carries the extension, the
@@ -109,7 +110,7 @@
 //! ([`GlbError::ExternalUriDataEncoding`]) because its quoting and escaping
 //! buy nothing over base64, which is what glTF exporters write. A URI with no
 //! comma, a payload that is not valid base64, and a payload that is none of the
-//! three formats when no type is declared are each refused by name
+//! four formats when no type is declared are each refused by name
 //! ([`GlbError::ExternalUriData`], [`GlbError::ExternalUriDataBase64`],
 //! [`GlbError::ExternalUriDataFormat`]). The data URI's own media type decides
 //! the decoder; when it writes none, the image's `mimeType` does; when neither
@@ -118,8 +119,8 @@
 //! bytes fails in the named decoder rather than being sniffed into another one.
 //!
 //! What it does not read is refused by name: a `mimeType` that is neither PNG,
-//! JPEG nor WebP ([`GlbError::UnsupportedMime`]), an external image whose
-//! fetched bytes are none of the three ([`GlbError::ExternalImageFormat`] — the
+//! JPEG, WebP nor AVIF ([`GlbError::UnsupportedMime`]), an external image whose
+//! fetched bytes are none of the four ([`GlbError::ExternalImageFormat`] — the
 //! uri form usually carries no `mimeType` at all, so the bytes decide), an
 //! animated WebP (a texture is one still image, not a frame of an animation),
 //! an interlaced PNG (minipng decodes non-interlaced only; JPEG has no
@@ -130,17 +131,21 @@
 //! ([`GlbError::Ktx2NeedsTranscode`] / [`GlbError::BasisUniversalUnsupported`])
 //! — is refused by name too, and the refusal says why: a `.ktx2` in glTF is
 //! Basis Universal, whose ETC1S/UASTC data needs the transcoder this component
-//! does not ship (its wasm size), so the file is asked to export PNG, JPEG or
-//! WebP.
+//! does not ship (its wasm size), so the file is asked to export PNG, JPEG,
+//! WebP or AVIF.
 //!
 //! An AVIF image — `mimeType: "image/avif"`, a data URI whose media type is
-//! `image/avif`, or a texture carrying `EXT_texture_avif` that names such an
-//! image — is refused by name ([`GlbError::UnsupportedMime`]), and the
-//! message says why: AVIF is AV1 in an ISO-BMFF container, so decoding it takes
-//! a dav1d/libaom-class C/C++ decoder this component does not budget into its
-//! wasm footprint — the same class of reason KTX2 is refused. The extension is
-//! read only to find the image it names; a reader that ignored it would use the
-//! base `source` fallback, which is a different picture.
+//! `image/avif`, fetched bytes that start with an ISO-BMFF `ftyp` box whose
+//! major brand is `avif` or `avis`, or a texture carrying `EXT_texture_avif`
+//! that names such an image — is **decoded** by [`avif_rust`], a pure-Rust AVIF
+//! (ISO-BMFF) container reader and AV1 still-image decoder (MIT). AVIF is AV1 in
+//! an ISO-BMFF container, and this component carries its own decoder rather than
+//! a C/C++ dav1d/libaom; the decoder is experimental and not bit-exact with
+//! dav1d — its own suite checks the output against an FFmpeg oracle
+//! (dav1d/libaom), and this reader pins the decoded texels of its fixture so a
+//! regression is caught where there is no oracle. The extension is read to find
+//! the image it names; a reader that ignored it would use the base `source`
+//! fallback, which is a different picture.
 //!
 //! The same chain serves the material slots layered over the base colour:
 //!
@@ -253,6 +258,20 @@ const WEBP_FORM: [u8; 4] = *b"WEBP";
 const KTX2_SIGNATURE: [u8; 12] = [
     0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
 ];
+
+/// An AVIF file's first box is an ISO-BMFF `ftyp` (file type): the box size at
+/// bytes 0..4, the box type here, the major brand at bytes 8..12 and the
+/// compatible brands after them. A glTF image with no declared `mimeType` is
+/// sniffed by the type and the major brand, the two fields every AVIF writer
+/// sets; the compatible-brand list is not searched, because a file whose major
+/// brand is neither `avif` nor `avis` is not promising a still AVIF even when
+/// `mif1` is one of its compatible brands.
+const FTYP_BOX: [u8; 4] = *b"ftyp";
+
+/// The major brands an AVIF image declares: `avif` for one still image,
+/// `avis` for an AV1 image sequence (a sequence's primary item is still one
+/// picture, which is what a glTF texture is).
+const AVIF_BRANDS: [[u8; 4]; 2] = [*b"avif", *b"avis"];
 
 /// A triangle mesh as the GPU takes it: positions and normals interleaved per
 /// vertex, the index buffer, and the morph targets.
@@ -789,26 +808,28 @@ pub enum GlbError {
     ExternalUriDataEncoding(usize),
     #[error("image {0}'s data: URI payload does not decode as base64: {1}")]
     ExternalUriDataBase64(usize, String),
-    #[error("image {0}'s data: URI payload is neither a PNG, a JPEG nor a WebP")]
+    #[error("image {0}'s data: URI payload is neither a PNG, a JPEG, a WebP nor an AVIF")]
     ExternalUriDataFormat(usize),
     #[error(
         "image {0}'s uri {1:?} names a scheme; this reader fetches a path relative to the glb's directory (a mirror is the page's resource-rewrite hook)"
     )]
     ExternalUriScheme(usize, String),
-    #[error("image {0} names {1:?}; the fetched bytes are neither a PNG, a JPEG nor a WebP")]
+    #[error(
+        "image {0} names {1:?}; the fetched bytes are neither a PNG, a JPEG, a WebP nor an AVIF"
+    )]
     ExternalImageFormat(usize, String),
     #[error("the model names {0} external image(s); {1} were fetched")]
     ExternalImageCount(usize, usize),
     #[error(
-        "image {0} is {1:?}; this reader decodes image/png, image/jpeg and image/webp (AVIF is AV1 in an ISO-BMFF container, so decoding it would take a dav1d/libaom-class C/C++ decoder this component does not budget into its wasm footprint — the same class of reason KTX2 is refused by name)"
+        "image {0} is {1:?}; this reader decodes image/png, image/jpeg, image/webp and image/avif"
     )]
     UnsupportedMime(usize, String),
     #[error(
-        "image {0} is KTX2; a glTF KTX2 texture is KHR_texture_basisu, and its Basis Universal data needs the ETC1S/UASTC transcoder this component does not ship (its wasm size), so export PNG, JPEG or WebP instead"
+        "image {0} is KTX2; a glTF KTX2 texture is KHR_texture_basisu, and its Basis Universal data needs the ETC1S/UASTC transcoder this component does not ship (its wasm size), so export PNG, JPEG, WebP or AVIF instead"
     )]
     Ktx2NeedsTranscode(usize),
     #[error(
-        "texture {0} carries KHR_texture_basisu (image {1}); Basis Universal data needs the ETC1S/UASTC transcoder this component does not ship (its wasm size), so export PNG, JPEG or WebP instead"
+        "texture {0} carries KHR_texture_basisu (image {1}); Basis Universal data needs the ETC1S/UASTC transcoder this component does not ship (its wasm size), so export PNG, JPEG, WebP or AVIF instead"
     )]
     BasisUniversalUnsupported(usize, usize),
     #[error("image {0} has no bufferView")]
@@ -825,6 +846,8 @@ pub enum GlbError {
     Jpeg(usize, String),
     #[error("image {0}'s WebP does not decode: {1}")]
     Webp(usize, String),
+    #[error("image {0}'s AVIF does not decode: {1}")]
+    Avif(usize, String),
     #[error("image {0}'s JPEG decodes to {1} bytes; {2}x{3} RGB is {4}")]
     JpegLength(usize, usize, u32, u32, usize),
     #[error("image {0} decodes to {1} bytes; {2}x{3} RGBA8 is {4}")]
@@ -1296,8 +1319,9 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
 ///
 /// A declared `mimeType` decides the decoder (`ExternalImage::mime`); a file
 /// that declares none — the usual shape for a `uri` image — is decided by its
-/// bytes: the PNG signature, the JPEG SOI marker or the WebP RIFF wrapper.
-/// Bytes that are none of the three are refused by name
+/// bytes: the PNG signature, the JPEG SOI marker, the WebP RIFF wrapper or an
+/// ISO-BMFF `ftyp` box with an `avif`/`avis` major brand. Bytes that are none
+/// of the four are refused by name
 /// ([`GlbError::ExternalImageFormat`]), and bytes that start with the KTX2
 /// identifier are refused as KTX2 ([`GlbError::Ktx2NeedsTranscode`]) rather
 /// than as an unknown format: the file is a Basis Universal texture and the
@@ -1372,9 +1396,9 @@ fn decode_external(entry: &ExternalImage, bytes: &[u8]) -> Result<Texture, GlbEr
     })
 }
 
-/// Decode an image whose type is already decided, by one of the three decoders
+/// Decode an image whose type is already decided, by one of the four decoders
 /// this component carries. One function so an embedded image, a fetched file
-/// and a `data:` URI payload cannot drift apart; a type outside the three is
+/// and a `data:` URI payload cannot drift apart; a type outside the four is
 /// refused here, before any decoder sees the bytes.
 fn decode_image_bytes(
     image: usize,
@@ -1385,16 +1409,18 @@ fn decode_image_bytes(
         "image/png" => decode_png_rgba8(image, bytes),
         "image/jpeg" => decode_jpeg_rgba8(image, bytes),
         "image/webp" => decode_webp_rgba8(image, bytes),
+        "image/avif" => decode_avif_rgba8(image, bytes),
         _ => Err(GlbError::UnsupportedMime(image, mime.to_owned())),
     }
 }
 
-/// The format `bytes` start with, by the three signatures a file this reader
-/// decodes can carry: the PNG signature, the JPEG `SOI` marker or the WebP
-/// RIFF wrapper. `None` for anything else — the caller names it (a fetched
-/// file by its path, a data URI by its image index) — and a KTX2 identifier is
-/// caught before this, because its refusal says what is missing rather than
-/// that the format is unknown.
+/// The format `bytes` start with, by the four signatures a file this reader
+/// decodes can carry: the PNG signature, the JPEG `SOI` marker, the WebP RIFF
+/// wrapper or an ISO-BMFF `ftyp` box whose major brand is `avif` or `avis`.
+/// `None` for anything else — the caller names it (a fetched file by its path,
+/// a data URI by its image index) — and a KTX2 identifier is caught before
+/// this, because its refusal says what is missing rather than that the format
+/// is unknown.
 fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&PNG_SIGNATURE) {
         Some("image/png")
@@ -1402,6 +1428,8 @@ fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
         Some("image/jpeg")
     } else if is_webp(bytes) {
         Some("image/webp")
+    } else if is_avif(bytes) {
+        Some("image/avif")
     } else {
         None
     }
@@ -1412,6 +1440,18 @@ fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
 /// no `mimeType` for is sniffed by.
 fn is_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && bytes[..4] == WEBP_RIFF && bytes[8..12] == WEBP_FORM
+}
+
+/// Whether `bytes` start with an ISO-BMFF `ftyp` box whose major brand names an
+/// AVIF image — what a fetched external image the glb declares no `mimeType`
+/// for (or a data URI with no media type) is sniffed by. [`FTYP_BOX`] at bytes
+/// 4..8 and [`AVIF_BRANDS`] at bytes 8..12 are the two fields a real file always
+/// writes; a `ftyp` with a different major brand is some other ISO-BMFF format
+/// and stays unknown to this reader.
+fn is_avif(bytes: &[u8]) -> bool {
+    bytes.len() >= 12
+        && bytes[4..8] == FTYP_BOX
+        && AVIF_BRANDS.iter().any(|brand| bytes[8..12] == *brand)
 }
 
 /// Mesh 0, primitive 0: positions, normals, indices, morph targets and the
@@ -1675,11 +1715,11 @@ impl MaterialRead {
 /// (`Malformed`), a material or texture or image index that names nothing, a
 /// texture with no `source`, a `uri` image whose path leaves the glb's
 /// directory or names a non-data scheme (`ExternalUri*`), a `mimeType` that is
-/// neither PNG, JPEG nor WebP (an `image/ktx2` is
-/// [`GlbError::Ktx2NeedsTranscode`]; an `image/avif` is refused by name with
-/// its reason; a `KHR_texture_basisu` texture is
+/// neither PNG, JPEG, WebP nor AVIF (an `image/ktx2` is
+/// [`GlbError::Ktx2NeedsTranscode`]; a `KHR_texture_basisu` texture is
 /// [`GlbError::BasisUniversalUnsupported`]; an `EXT_texture_avif` texture is
-/// followed to the image it names, which is then refused as AVIF), a `data:`
+/// followed to the image it names, and that image's own type decides the
+/// decoder), a `data:`
 /// URI that is not the base64 form or whose payload does not decode
 /// (`ExternalUriData*`), a missing `bufferView` on an image that names no
 /// `uri`, a factor that is not the numbers glTF's schema calls for
@@ -1937,22 +1977,24 @@ fn data_uri_mime(image: usize, mediatype: &str) -> Result<&'static str, GlbError
         "image/png" => Ok("image/png"),
         "image/jpeg" => Ok("image/jpeg"),
         "image/webp" => Ok("image/webp"),
+        "image/avif" => Ok("image/avif"),
         "image/ktx2" => Err(GlbError::Ktx2NeedsTranscode(image)),
         other => Err(GlbError::UnsupportedMime(image, other.to_string())),
     }
 }
 
 /// The `mimeType` an `images[i]` entry declares, when it declares one this
-/// reader decodes: `image/png`, `image/jpeg` or `image/webp`. `image/ktx2` is
-/// the KTX2 refusal, and any other value is refused by name. `None` is the
-/// usual shape of a `uri` image, where the bytes (or a data URI's own media
-/// type) decide.
+/// reader decodes: `image/png`, `image/jpeg`, `image/webp` or
+/// `image/avif`. `image/ktx2` is the KTX2 refusal, and any other value is
+/// refused by name. `None` is the usual shape of a `uri` image, where the
+/// bytes (or a data URI's own media type) decide.
 fn image_mime(image: usize, entry: &Json) -> Result<Option<&'static str>, GlbError> {
     match entry.get("mimeType") {
         None => Ok(None),
         Some(Json::String(mime)) if mime == "image/png" => Ok(Some("image/png")),
         Some(Json::String(mime)) if mime == "image/jpeg" => Ok(Some("image/jpeg")),
         Some(Json::String(mime)) if mime == "image/webp" => Ok(Some("image/webp")),
+        Some(Json::String(mime)) if mime == "image/avif" => Ok(Some("image/avif")),
         Some(Json::String(mime)) if mime == "image/ktx2" => {
             Err(GlbError::Ktx2NeedsTranscode(image))
         }
@@ -1962,7 +2004,7 @@ fn image_mime(image: usize, entry: &Json) -> Result<Option<&'static str>, GlbErr
 }
 
 /// One `data:` URI image, decoded in place: the payload bytes go through the
-/// same three decoders an embedded or fetched image uses, and the sampler the
+/// same four decoders an embedded or fetched image uses, and the sampler the
 /// glb's `textures[i].sampler` names is kept. Nothing is fetched and no slot
 /// is left pending.
 ///
@@ -2031,17 +2073,20 @@ fn decode_data_uri(
 ///   never heard of the extension, and silently drawing that lower-resolution
 ///   fallback would draw a different picture than the file's own texture with
 ///   nothing to say why.
-/// - `EXT_texture_avif` — an AVIF image (AV1 in an ISO-BMFF container). This
-///   component carries no AV1 decoder, so the extension is followed only to
-///   find the image it names: that image is then refused by name
-///   ([`GlbError::UnsupportedMime`]) at its `image/avif` type or data URI,
-///   rather than the base `source` fallback being silently drawn — the same
-///   reasoning as `KHR_texture_basisu`.
-/// - when a texture carries several, `EXT_texture_webp` wins: it is the one
-///   this reader can decode. Of the two it cannot decode, `KHR_texture_basisu`
-///   answers before `EXT_texture_avif`, so a file carrying both is refused for
-///   the basisu reason. The order the JSON object writes its keys in is no
-///   priority.
+/// - `EXT_texture_avif` — an image whose bytes are an AVIF (AV1 in an
+///   ISO-BMFF container). This reader decodes AVIF (the component carries
+///   `avif-rust`'s decoder), so the extension's `source` is the texture, and
+///   the image goes to the AVIF decoder by its own `mimeType` or the sniffed
+///   `ftyp` brand. A reader that ignored the extension would draw the base
+///   `source` fallback, which is a different picture; the extension is
+///   followed for the same reason as `KHR_texture_basisu`'s, but the image it
+///   names is decodable here.
+/// - when a texture carries several, `EXT_texture_webp` wins, then
+///   `EXT_texture_avif`; `KHR_texture_basisu` still answers before
+///   `EXT_texture_avif` because its image is the one this reader cannot
+///   decode, so a file carrying both is refused for the basisu reason rather
+///   than silently drawing the AVIF. The order the JSON object writes its keys
+///   in is no priority.
 /// - no extension and no `source` — [`GlbError::ImageSource`], as before.
 ///
 /// The extension only names the image; the image's own `mimeType` (or a
@@ -2166,7 +2211,7 @@ fn read_texture_slot(
     if mime == "image/ktx2" {
         return Err(GlbError::Ktx2NeedsTranscode(image_index));
     }
-    if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" {
+    if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" && mime != "image/avif" {
         return Err(GlbError::UnsupportedMime(image_index, mime.to_owned()));
     }
     let view_index = view_index.ok_or(GlbError::ImageWithoutData(image_index))?;
@@ -2578,6 +2623,55 @@ where
     };
     let pixels = rgba8_len_checked(image, width, height, pixels)?;
     Ok((width, height, pixels))
+}
+
+/// Decode one embedded AVIF to RGBA8.
+///
+/// The container is read first: `avif_rust::container::parse_avif` gives the
+/// ISO-BMFF `ispe` extent, so a side past [`MAX_TEXTURE`] is refused by name
+/// before the AV1 decoder allocates its planes — the order the PNG and WebP
+/// decoders keep. A file whose container does not parse (or whose properties
+/// carry no extent) is not refused here: `avif_rust::image_from_bytes` answers
+/// with its own reason under [`GlbError::Avif`], naming what in the bitstream
+/// was not read. After the decode the extent is checked again, because a grid
+/// image composes tiles whose individual extents can each be inside the budget
+/// while their composition is not.
+///
+/// `avif-rust` returns RGBA8 with an opaque alpha for an image without an alpha
+/// auxiliary, rows top-down as [`Texture`] documents. It is an experimental
+/// decoder, not bit-exact with dav1d: the tests pin its decoded texels instead
+/// of a reference decoder's, and the decoder's own suite is what compares it to
+/// the FFmpeg oracle.
+fn decode_avif_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), GlbError> {
+    if let Ok(info) = avif_rust::container::parse_avif(bytes)
+        && let (Some(width), Some(height)) = (info.width, info.height)
+        && (width > MAX_TEXTURE || height > MAX_TEXTURE)
+    {
+        return Err(GlbError::TooLargeImage(image, width, height, MAX_TEXTURE));
+    }
+    let decoded = avif_rust::image_from_bytes(bytes)
+        .map_err(|error| GlbError::Avif(image, error.to_string()))?;
+    let width = u32::try_from(decoded.width)
+        .map_err(|_| GlbError::Avif(image, "the width does not fit a u32".into()))?;
+    let height = u32::try_from(decoded.height)
+        .map_err(|_| GlbError::Avif(image, "the height does not fit a u32".into()))?;
+    check_decoded_extent(image, width, height)?;
+    let pixels = rgba8_len_checked(image, width, height, decoded.rgba)?;
+    Ok((width, height, pixels))
+}
+
+/// The decode-time extent check. The container's `ispe` is the cheap pre-decode
+/// refusal, but a grid image has no `ispe` of its own — its size only exists
+/// after composition — so the decoded dimensions get the same budget.
+///
+/// MUT:avif-decoded-extent-unchecked -- dropping this call lets a grid image
+/// past MAX_TEXTURE through with its pixels allocated; the grid case below is
+/// the one witness.
+fn check_decoded_extent(image: usize, width: u32, height: u32) -> Result<(), GlbError> {
+    if width > MAX_TEXTURE || height > MAX_TEXTURE {
+        return Err(GlbError::TooLargeImage(image, width, height, MAX_TEXTURE));
+    }
+    Ok(())
 }
 
 /// The node that draws `mesh`: its index and its JSON. The first one, when a
@@ -6095,16 +6189,20 @@ mod tests {
     }
 
     // An external image with no declared mimeType is decided by its bytes; the
-    // JPEG SOI sniffs as a JPEG, the PNG signature as a PNG and the RIFF/WEBP
-    // wrapper as a WebP, and anything else is refused by name rather than
+    // JPEG SOI sniffs as a JPEG, the PNG signature as a PNG, the RIFF/WEBP
+    // wrapper as a WebP and an ISO-BMFF `ftyp` box with an `avif`/`avis`
+    // major brand as an AVIF, and anything else is refused by name rather than
     // handed to a decoder that would say something less clear. A declared type
     // is honoured: a PNG declared image/jpeg fails in the JPEG decoder instead
-    // of being sniffed back. Declared image/webp is carried to the decode like
-    // the other two; declared image/ktx2 is the KTX2 refusal, at parse time.
+    // of being sniffed back. Declared image/webp and image/avif are carried to
+    // the decode like PNG and JPEG; declared image/ktx2 is the KTX2 refusal, at
+    // parse time.
     //
     // MUT:external-bytes-not-sniffed - refusing every undeclared mimeType reds
     // the JPEG case; MUT:external-webp-not-sniffed - dropping the RIFF/WEBP
     // arm answers ExternalImageFormat for the WebP bytes;
+    // MUT:external-avif-not-sniffed - dropping the AVIF arm answers
+    // ExternalImageFormat for the AVIF bytes and for the header-only file;
     // MUT:external-declared-mime-ignored - sniffing over a declared type
     // decodes the PNG and reds the Jpeg refusal.
     #[test]
@@ -6133,14 +6231,31 @@ mod tests {
             &[255, 0, 0, 255, 255, 0, 0, 255],
             "the top-left quadrant is red, opaque"
         );
-        // Bytes that are none of the three are refused, naming the file.
+        // The ISO-BMFF `ftyp` box sniffs as an AVIF and decodes to the
+        // fixture's 64x64 picture.
+        let mut avif_model = undeclared.clone();
+        install_external_images(&mut avif_model, &[fixture_avif()]).unwrap();
+        let texture = avif_model.texture.expect("the AVIF is installed");
+        assert_eq!((texture.width, texture.height), (64, 64));
+        assert_eq!(texel(&texture.pixels, 64, 0, 0), [136, 27, 255, 255]);
+        // Bytes that are none of the four are refused, naming the file.
         let mut model = undeclared.clone();
         let error = install_external_images(&mut model, &[b"not an image".to_vec()]).unwrap_err();
         assert_eq!(error, GlbError::ExternalImageFormat(0, "albedo.jpg".into()));
         assert_eq!(
             error.to_string(),
-            r#"image 0 names "albedo.jpg"; the fetched bytes are neither a PNG, a JPEG nor a WebP"#
+            r#"image 0 names "albedo.jpg"; the fetched bytes are neither a PNG, a JPEG, a WebP nor an AVIF"#
         );
+        // A file that sniffs as an AVIF but does not decode is refused under
+        // the AVIF decoder, not as an unknown format: the sniff found the
+        // format, the bytes did not honour it.
+        let mut header_only = [0u8; 20];
+        header_only[0..4].copy_from_slice(&20u32.to_be_bytes());
+        header_only[4..8].copy_from_slice(b"ftyp");
+        header_only[8..12].copy_from_slice(b"avif");
+        let mut model = undeclared.clone();
+        let error = install_external_images(&mut model, &[header_only.to_vec()]).unwrap_err();
+        assert!(matches!(error, GlbError::Avif(0, _)), "{error:?}");
         // Bytes that start with the KTX2 identifier are refused as KTX2, not
         // as an unknown format: the reason is the missing transcoder.
         let mut ktx2_model = undeclared;
@@ -6178,6 +6293,23 @@ mod tests {
             ),
             (4, 4),
         );
+        // A declared image/avif is carried the same way and decodes.
+        let declared_avif = read_glb(&tex_glb(&TexSpec {
+            uri: Some("albedo.avif".to_string()),
+            mime: "image/avif",
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(declared_avif.external_images[0].mime, Some("image/avif"));
+        let mut declared_avif_model = declared_avif;
+        install_external_images(&mut declared_avif_model, &[fixture_avif()]).unwrap();
+        assert_eq!(
+            (
+                declared_avif_model.texture.as_ref().unwrap().width,
+                declared_avif_model.texture.as_ref().unwrap().height,
+            ),
+            (64, 64),
+        );
         // An unsupported declared mimeType is refused at parse time, before any
         // fetch: the bytes could not change the answer.
         let spec = TexSpec {
@@ -6195,19 +6327,19 @@ mod tests {
         assert!(plain.texture.is_some());
     }
 
-    // PNG, JPEG and WebP are decoded; any other mimeType is refused by name,
-    // before its bytes are read. An image with no mimeType says so as the empty
-    // string, and `image/ktx2` has its own refusal (`Ktx2NeedsTranscode`, the
-    // test below).
+    // PNG, JPEG, WebP and AVIF are decoded; any other mimeType is refused by
+    // name, before its bytes are read. An image with no mimeType says so as the
+    // empty string, and `image/ktx2` has its own refusal
+    // (`Ktx2NeedsTranscode`, the test below).
     //
     // MUT:unsupported-mime-read-as-png - mapping another mimeType to
-    // `image/png` before the decode reds all three cases: the fixture's bytes
-    // are a PNG, so the reader would decode what it should have refused. (The match's
+    // `image/png` before the decode reds both cases: the fixture's bytes are a
+    // PNG, so the reader would decode what it should have refused. (The match's
     // own `_` arm refuses too, but the check above is the one that answers
     // before the image bytes are read.)
     #[test]
     fn a_mime_type_this_reader_does_not_decode_is_refused_by_name() {
-        for mime in ["image/gif", "image/avif", ""] {
+        for mime in ["image/gif", ""] {
             let spec = TexSpec {
                 mime,
                 ..TexSpec::default()
@@ -6229,18 +6361,6 @@ mod tests {
         )
     }
 
-    // A `data:` URI's payload is base64 and reaches the same three decoders an
-    // embedded image does: the slot is filled while the glb is parsed, so
-    // nothing is recorded for the fetch chain and no request follows. The
-    // declared type picks the decoder and the pixels prove the payload (not its
-    // header) is what was decoded.
-    //
-    // MUT:data-uri-not-decoded — leaving the slot empty (or recording an
-    // external entry) reds every assertion here; MUT:data-uri-payload-dropped —
-    // passing the base64 text rather than the decoded bytes to a decoder reds
-    // all three formats; MUT:data-uri-decoders-shared — mapping every type to
-    // PNG reds the JPEG and WebP cases.
-    #[test]
     /// The engine demands canonical padding: a payload with the padding
     /// stripped is refused by name, not silently accepted (the PR's honest
     /// boundary; the mut seat measured an indifferent engine surviving).
@@ -6288,6 +6408,21 @@ mod tests {
         assert_eq!(&texture.pixels[..8], &[1, 2, 3, 255, 1, 2, 3, 255]);
     }
 
+    // A `data:` URI's payload is base64 and reaches the same four decoders an
+    // embedded image does: the slot is filled while the glb is parsed, so
+    // nothing is recorded for the fetch chain and no request follows. The
+    // declared type picks the decoder and the pixels prove the payload (not its
+    // header) is what was decoded.
+    //
+    // MUT:data-uri-not-decoded — leaving the slot empty (or recording an
+    // external entry) reds every assertion here; MUT:data-uri-payload-dropped —
+    // passing the base64 text rather than the decoded bytes to a decoder reds
+    // every format; MUT:data-uri-decoders-shared — mapping every type to PNG
+    // reds the JPEG, WebP and AVIF cases; MUT:data-uri-avif-mime-unmapped —
+    // dropping the `image/avif` arm from `data_uri_mime` answers
+    // UnsupportedMime; MUT:data-uri-avif-sniff-dropped — dropping the AVIF arm
+    // from `sniff_image` answers ExternalUriDataFormat for the undeclared case.
+    #[test]
     fn a_data_uri_with_a_base64_payload_decodes_every_image_format() {
         let png = png_of(2, 2, 0, |x, y| {
             if x == y {
@@ -6331,6 +6466,42 @@ mod tests {
         .expect("the WebP data URI");
         assert_eq!((webp.width, webp.height), (4, 4));
         assert_eq!(&webp.pixels[..8], &[255, 0, 0, 255, 255, 0, 0, 255]);
+        let avif_bytes = fixture_avif();
+        let avif_pixels = read_glb(include_bytes!("../scenes/texture-avif.glb"))
+            .unwrap()
+            .texture
+            .expect("the fixture's AVIF")
+            .pixels;
+        let avif = read_glb(&tex_glb(&TexSpec {
+            uri: Some(data_uri("image/avif", &avif_bytes)),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap()
+        .texture
+        .expect("the AVIF data URI");
+        assert_eq!((avif.width, avif.height), (64, 64));
+        assert_eq!(avif.pixels, avif_pixels, "the same file, the same pixels");
+        // No media type and no image mimeType: the `ftyp` brand is sniffed,
+        // and the same file decodes to the same pixels.
+        let sniffed_avif = read_glb(&tex_glb(&TexSpec {
+            uri: Some(format!("data:;base64,{}", STANDARD.encode(&avif_bytes))),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap()
+        .texture
+        .expect("the sniffed AVIF data URI");
+        assert_eq!(sniffed_avif.pixels, avif_pixels);
+        // The URI's declaration is honoured over its bytes: PNG bytes under
+        // image/avif fail in the AVIF decoder, not in a sniffed PNG.
+        let problem = read_glb(&tex_glb(&TexSpec {
+            uri: Some(data_uri("image/avif", &png)),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap_err();
+        assert!(matches!(problem, GlbError::Avif(0, _)), "{problem:?}");
         // No type in the URI and none in the image: the decoded bytes are
         // sniffed, the order a fetched file with no declared type follows.
         let sniffed = read_glb(&tex_glb(&TexSpec {
@@ -6439,8 +6610,8 @@ mod tests {
     // Every data URI form this reader cannot read is refused by name: a body
     // with no comma, a URL-encoded (non-base64) payload, a payload that is not
     // valid base64, a declared type this reader does not carry (KTX2 keeps its
-    // own refusal; AVIF is refused by name), and a payload that is none of the
-    // three formats when no type is declared.
+    // own refusal; AVIF is decoded, the test above), and a payload that is none
+    // of the four formats when no type is declared.
     //
     // MUT:data-uri-encoding-accepted — treating `;base64` as optional reds the
     // encoding cases; MUT:data-uri-base64-unchecked — returning the raw payload
@@ -6483,10 +6654,6 @@ mod tests {
         // A type this reader does not decode, refused before the payload is
         // looked at; KTX2 keeps its own refusal and its own message.
         for (mime, expected) in [
-            (
-                "image/avif",
-                GlbError::UnsupportedMime(0, "image/avif".to_string()),
-            ),
             (
                 "text/plain",
                 GlbError::UnsupportedMime(0, "text/plain".to_string()),
@@ -6555,15 +6722,50 @@ mod tests {
         0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
     ];
 
-    // The AVIF fixture's image header: an ISO-BMFF `ftyp` box with the `avif`
-    // major brand and a second `avif` compatible brand (twenty bytes). It is not
-    // a decodable AVIF file — the mime is what the reader refuses — but it is
-    // what a real file starts with, so a reader that sniffed the brand could
-    // answer the same refusal.
-    const AVIF_HEADER: &[u8] = &[
-        0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00,
-        0x00, 0x61, 0x76, 0x69, 0x66,
-    ];
+    /// The committed AVIF fixture's own image bytes, pulled out of the glb they
+    /// sit in: the tests and the fixture cannot then carry two different copies.
+    /// The bytes are `avif-rust` 0.3.0's upstream
+    /// `tests/lossless-sub8x8-palette.avif` (MIT), a 64x64 lossless image.
+    fn fixture_avif() -> Vec<u8> {
+        let glb = include_bytes!("../scenes/texture-avif.glb");
+        let (json, bin) = chunks(glb).expect("the fixture is a glb");
+        let image = json
+            .get("images")
+            .and_then(|images| images.at(0))
+            .expect("the fixture's first image");
+        assert!(
+            matches!(image.get("mimeType"), Some(Json::String(mime)) if mime == "image/avif"),
+            "images[0] is the AVIF the extension names",
+        );
+        let view = image
+            .get("bufferView")
+            .and_then(Json::as_usize)
+            .expect("the AVIF is embedded");
+        image_bytes(&json, bin, 0, view)
+            .expect("the AVIF's bytes")
+            .to_vec()
+    }
+
+    /// One RGBA8 texel of an image `side` pixels wide.
+    fn texel(pixels: &[u8], side: usize, x: usize, y: usize) -> [u8; 4] {
+        let at = (y * side + x) * 4;
+        let mut out = [0; 4];
+        out.copy_from_slice(&pixels[at..at + 4]);
+        out
+    }
+
+    /// The same AVIF with the ISO-BMFF `ispe` (spatial extents) box rewritten:
+    /// the extent the container declares, before any AV1 decoder runs.
+    fn avif_with_extents(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = fixture_avif();
+        let at = bytes
+            .windows(4)
+            .position(|window| window == b"ispe")
+            .expect("the fixture has an ispe box");
+        bytes[at + 8..at + 12].copy_from_slice(&width.to_be_bytes());
+        bytes[at + 12..at + 16].copy_from_slice(&height.to_be_bytes());
+        bytes
+    }
 
     /// A `tex_glb` whose `textures` array is written as `textures` — the one
     /// part of the document a test about `extensions` has to replace whole,
@@ -6942,7 +7144,10 @@ mod tests {
         assert_eq!(error, GlbError::BasisUniversalUnsupported(0, 0));
         assert!(error.to_string().contains("KHR_texture_basisu"), "{error}");
         assert!(error.to_string().contains("ETC1S/UASTC"), "{error}");
-        assert!(error.to_string().contains("PNG, JPEG or WebP"), "{error}");
+        assert!(
+            error.to_string().contains("PNG, JPEG, WebP or AVIF"),
+            "{error}"
+        );
         let spec = TexSpec {
             images: vec![
                 png_of(2, 2, 0, |_, _| [0, 255, 0, 255]),
@@ -6988,43 +7193,159 @@ mod tests {
         }
     }
 
-    // An AVIF image is refused by name, and a texture carrying
-    // `EXT_texture_avif` is followed to the image it names rather than drawing
-    // the PNG fallback its base `source` names. The committed fixture is that
-    // shape; the bytes are an ISO-BMFF `ftyp` header, not a decodable AVIF
-    // file — the mime is what is refused, before the bytes, as with KTX2.
+    // The committed AVIF fixture is a real picture: an `EXT_texture_avif`
+    // extension names a 64x64 lossless AVIF (the upstream `avif-rust` fixture)
+    // and the base `source` names a green PNG fallback. The extension is
+    // followed and the AVIF is decoded, so the fallback is not drawn — a reader
+    // that dropped the extension would draw green and nothing else.
+    //
+    // The texels are pinned from `avif-rust`'s own decode: the decoder is not
+    // bit-exact with dav1d (its suite owns that comparison against the FFmpeg
+    // oracle), so this test owns "the same bytes tomorrow", not "dav1d's
+    // bytes". The corners, the centre and the four 8x8 quadrants carry
+    // different palette entries, so a row order or channel swap cannot pass.
     //
     // MUT:avif-extension-dropped — dropping the EXT_texture_avif arm decodes the
-    // fallback PNG and reds the fixture; MUT:avif-extension-fallback-first —
-    // preferring `source` over the extension decodes the fallback too;
-    // MUT:avif-mime-read-as-png — mapping image/avif to PNG reds the mime case.
+    // fallback PNG and reds the texels; MUT:avif-extension-fallback-first —
+    // preferring `source` over the extension does the same;
+    // MUT:avif-channels-swapped — swapping R and B in the decoded pixels reds
+    // the pinned texels.
     #[test]
-    fn an_avif_texture_is_refused_by_name() {
-        let error = read_glb(include_bytes!("../scenes/texture-avif.glb")).unwrap_err();
+    fn the_avif_texture_fixture_decodes_its_sixty_four_square_image() {
+        let model = read_glb(include_bytes!("../scenes/texture-avif.glb")).unwrap();
+        assert!(model.skin.is_none(), "the quad carries no skin");
+        assert_eq!(model.mesh.positions.len(), 4);
         assert_eq!(
-            error,
-            GlbError::UnsupportedMime(0, "image/avif".to_string())
+            model.base_color_factor,
+            Some([1.0, 1.0, 1.0, 1.0]),
+            "a texture-only material takes glTF's default factor"
         );
-        let message = error.to_string();
-        assert!(message.contains("AVIF"), "{message}");
-        assert!(message.contains("dav1d/libaom"), "{message}");
-        assert!(message.contains("KTX2"), "{message}");
-        // A plain image/avif with no extension is the same refusal.
+        let texture = model.texture.expect("the extension's AVIF is decoded");
+        assert_eq!((texture.width, texture.height), (64, 64));
+        assert_eq!(texture.pixels.len(), 64 * 64 * 4);
+        assert_eq!(texel(&texture.pixels, 64, 0, 0), [136, 27, 255, 255]);
+        assert_eq!(texel(&texture.pixels, 64, 63, 0), [0, 231, 255, 255]);
+        assert_eq!(texel(&texture.pixels, 64, 0, 63), [255, 24, 0, 255]);
+        assert_eq!(texel(&texture.pixels, 64, 63, 63), [0, 231, 255, 255]);
+        assert_eq!(texel(&texture.pixels, 64, 8, 8), [65, 46, 0, 255]);
+        assert_eq!(texel(&texture.pixels, 64, 16, 16), [29, 55, 0, 255]);
+        assert_eq!(texel(&texture.pixels, 64, 31, 31), [23, 52, 18, 255]);
+        assert_eq!(texel(&texture.pixels, 64, 32, 32), [0, 3, 66, 255]);
+        assert_eq!(texel(&texture.pixels, 64, 40, 40), [0, 74, 194, 255]);
+        // The file carries no alpha auxiliary, so every texel is opaque.
+        assert!(
+            texture
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|texel| texel[3] == 255),
+            "an AVIF with no alpha auxiliary decodes as opaque RGBA"
+        );
+        // The fallback is 2x2 green: neither its size nor its colour arrived.
+        assert_ne!(texel(&texture.pixels, 64, 0, 0), [0, 255, 0, 255]);
+    }
+
+    /// The decode-time extent check on its own: a grid image has no ispe of
+    /// its own, so its size only exists after composition and the container
+    /// pre-decode check cannot see it. check_decoded_extent is that second
+    /// line, and a single overflowing side has to hit it.
+    ///
+    /// MUT:avif-decoded-extent-unchecked -- `||` -> `&&` accepts a single
+    /// overflowing side and reds these cases; a grid image cannot be built
+    /// from a fixture this repo owns, so the seam is called directly.
+    #[test]
+    fn an_avif_decoded_past_the_budget_is_refused_after_decoding() {
+        assert!(check_decoded_extent(0, 64, 64).is_ok());
+        assert!(check_decoded_extent(0, MAX_TEXTURE + 1, 64).is_err());
+        assert!(check_decoded_extent(0, 64, MAX_TEXTURE + 1).is_err());
+    }
+
+    // The AVIF sniff is the ISO-BMFF `ftyp` type at bytes 4..8 plus an `avif`
+    // or `avis` major brand at bytes 8..12, and nothing else: a different major
+    // brand (a HEIF file's `mif1`, say) is not an AVIF promise, the box type
+    // has to be `ftyp`, and a buffer too short to hold the header is refused
+    // rather than read past its end.
+    //
+    // MUT:avif-sniff-brand-dropped — matching only `avif` reds the `avis`
+    // case; MUT:avif-sniff-brand-ignored — dropping the brand test reds the
+    // `mif1` case; MUT:avif-sniff-box-type-shifted — reading the major brand
+    // at 4..8 reds the two short cases; MUT:avif-sniff-short-buffer — dropping
+    // the length check panics on the empty slice.
+    #[test]
+    fn an_avif_is_sniffed_by_its_ftyp_type_and_major_brand() {
+        let mut head = [0u8; 16];
+        head[4..8].copy_from_slice(b"ftyp");
+        head[8..12].copy_from_slice(b"avif");
+        assert!(is_avif(&head));
+        assert_eq!(sniff_image(&head), Some("image/avif"));
+        head[8..12].copy_from_slice(b"avis");
+        assert_eq!(sniff_image(&head), Some("image/avif"));
+        for brand in [*b"mif1", *b"heic", *b"msf1"] {
+            head[8..12].copy_from_slice(&brand);
+            assert!(!is_avif(&head), "{brand:?}");
+            assert_eq!(sniff_image(&head), None, "{brand:?}");
+        }
+        head[8..12].copy_from_slice(b"avif");
+        head[4..8].copy_from_slice(b"meta");
+        assert!(!is_avif(&head), "the box type has to be ftyp");
+        // The 12-byte floor: a prefix long enough to hold the box type but not
+        // the brand must answer false rather than read past its end. (Eight
+        // bytes short-circuits on the box type, so it cannot pin the floor.)
+        //
+        // MUT:avif-short-header-read -- lowering the floor to 8 reads
+        // bytes[8..12] of a 9..11-byte slice and panics here.
+        for len in 9..12 {
+            head[4..8].copy_from_slice(b"ftyp");
+            let prefix = &head[..len];
+            assert!(!is_avif(prefix), "{len} bytes are not a header");
+        }
+        assert!(!is_avif(&head[..8]), "eight bytes are not a header");
+        assert!(!is_avif(&[]));
+        // The committed fixture's own bytes sniff as AVIF.
+        assert_eq!(sniff_image(&fixture_avif()), Some("image/avif"));
+    }
+
+    // A plain `image/avif` decoded without any extension, the extension
+    // priority (WebP > AVIF > the base `source`), and the refusals that belong
+    // to the AVIF path: a container `ispe` past MAX_TEXTURE is refused before
+    // the AV1 decoder runs, and bytes that are not an AVIF fail under the AVIF
+    // decoder rather than being sniffed into another one.
+    //
+    // MUT:avif-mime-not-carried — dropping the `image/avif` arm from
+    // `image_mime` / `decode_image_bytes` reds the plain case with
+    // UnsupportedMime; MUT:avif-ispe-unchecked — dropping the pre-decode extent
+    // check lets the decoder answer Avif (its ispe/AV1 mismatch) instead of
+    // TooLargeImage; MUT:avif-decode-error-unmapped — passing the bytes through
+    // as pixels reds the two refusal cases; MUT:avif-priority-source-first —
+    // preferring `source` over the extension reds the plain and priority cases;
+    // MUT:avif-before-webp — checking EXT_texture_avif before EXT_texture_webp
+    // draws the AVIF where the file asked for the WebP.
+    #[test]
+    fn an_avif_image_decodes_and_its_own_refusals_stay() {
+        let avif = fixture_avif();
+        let fixture_pixels = read_glb(include_bytes!("../scenes/texture-avif.glb"))
+            .unwrap()
+            .texture
+            .expect("the fixture's AVIF")
+            .pixels;
+        // A plain image/avif, no extension: the same file decodes to the same
+        // pixels.
         let spec = TexSpec {
+            images: vec![avif.clone()],
             mime: "image/avif",
             ..TexSpec::default()
         };
-        assert_eq!(
-            read_glb(&tex_glb(&spec)).unwrap_err(),
-            GlbError::UnsupportedMime(0, "image/avif".to_string())
-        );
+        let texture = read_glb(&tex_glb(&spec))
+            .unwrap()
+            .texture
+            .expect("the plain AVIF");
+        assert_eq!((texture.width, texture.height), (64, 64));
+        assert_eq!(texture.pixels, fixture_pixels);
         // The extension only names an image: when it names a PNG the PNG is
         // decoded, whatever the base source names.
         let spec = TexSpec {
-            images: vec![
-                AVIF_HEADER.to_vec(),
-                png_of(2, 2, 0, |_, _| [0, 255, 0, 255]),
-            ],
+            images: vec![avif.clone(), png_of(2, 2, 0, |_, _| [0, 255, 0, 255])],
             image_mimes: Some(vec!["image/avif", "image/png"]),
             ..TexSpec::default()
         };
@@ -7034,7 +7355,76 @@ mod tests {
         );
         let texture = read_glb(&bytes).unwrap().texture.unwrap();
         assert_eq!(texture.pixels, [0, 255, 0, 255].repeat(4));
-        // Malformed shapes are refused by name.
+        // Both extensions: EXT_texture_webp is the one this reader answers
+        // first, so the AVIF is not the image, whatever the key order.
+        let spec = TexSpec {
+            images: vec![avif.clone(), WEBP_4X4.to_vec()],
+            image_mimes: Some(vec!["image/avif", "image/webp"]),
+            ..TexSpec::default()
+        };
+        let bytes = tex_glb_with_textures(
+            &spec,
+            r#"[{"sampler":0,"source":0,"extensions":{"EXT_texture_avif":{"source":0},"EXT_texture_webp":{"source":1}}}]"#,
+        );
+        let texture = read_glb(&bytes).unwrap().texture.unwrap();
+        assert_eq!(
+            (texture.width, texture.height),
+            (4, 4),
+            "EXT_texture_webp answers before EXT_texture_avif"
+        );
+        // Both extensions when the file also carries a basisu texture: the
+        // basisu refusal is the one this reader answers, so a file that offers
+        // KTX2 first is not silently decoded as AVIF.
+        //
+        // MUT:avif-before-basisu -- moving the EXT_texture_avif arm above the
+        // KHR_texture_basisu arm decodes the AVIF and reds this case.
+        let spec = TexSpec {
+            images: vec![avif.clone(), b"not a ktx2".to_vec()],
+            image_mimes: Some(vec!["image/avif", "image/ktx2"]),
+            ..TexSpec::default()
+        };
+        let bytes = tex_glb_with_textures(
+            &spec,
+            r#"[{"sampler":0,"source":0,"extensions":{"EXT_texture_avif":{"source":0},"KHR_texture_basisu":{"source":1}}}]"#,
+        );
+        assert!(
+            matches!(
+                read_glb(&bytes).unwrap_err(),
+                GlbError::BasisUniversalUnsupported(_, _)
+            ),
+            "KHR_texture_basisu answers before EXT_texture_avif"
+        );
+        // A side past the budget is refused from the container's own extent,
+        // before the AV1 decoder allocates anything.
+        let spec = TexSpec {
+            images: vec![avif_with_extents(1025, 1025)],
+            mime: "image/avif",
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::TooLargeImage(0, 1025, 1025, MAX_TEXTURE)
+        );
+        // The declared mime decides, not the bytes: a PNG wearing image/avif
+        // fails in the AVIF decoder, and a truncated real file fails the same
+        // way. Neither is sniffed into another decoder.
+        let spec = TexSpec {
+            images: vec![png_of(2, 2, 0, |_, _| [1, 2, 3, 255])],
+            mime: "image/avif",
+            ..TexSpec::default()
+        };
+        let problem = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert!(matches!(problem, GlbError::Avif(0, _)), "{problem:?}");
+        let mut truncated = avif;
+        truncated.truncate(64);
+        let spec = TexSpec {
+            images: vec![truncated],
+            mime: "image/avif",
+            ..TexSpec::default()
+        };
+        let problem = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert!(matches!(problem, GlbError::Avif(0, _)), "{problem:?}");
+        // Malformed extension shapes are refused by name.
         let spec = TexSpec {
             images: vec![
                 png_of(2, 2, 0, |_, _| [9, 9, 9, 255]),
@@ -7079,7 +7469,10 @@ mod tests {
         assert_eq!(error, GlbError::Ktx2NeedsTranscode(0));
         assert!(error.to_string().contains("Basis Universal"), "{error}");
         assert!(error.to_string().contains("ETC1S/UASTC"), "{error}");
-        assert!(error.to_string().contains("PNG, JPEG or WebP"), "{error}");
+        assert!(
+            error.to_string().contains("PNG, JPEG, WebP or AVIF"),
+            "{error}"
+        );
         // The mimeType decides, not the bytes: a PNG wearing image/ktx2.
         let spec = TexSpec {
             mime: "image/ktx2",

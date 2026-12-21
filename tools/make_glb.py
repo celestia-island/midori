@@ -42,13 +42,14 @@ is the standard library's `base64.b64encode` (this tool only has to encode), so
 the glb has no companion file and needs no fetch; a reader that decodes it
 draws exactly the picture `texture.glb` draws.
 
-`avif` is the AVIF refusal fixture: an `EXT_texture_avif` extension names an
-image whose `mimeType` is `"image/avif"`, beside a PNG fallback the base
-`source` names. The image bytes are the start of an ISO-BMFF `ftyp` box, not a
-decodable AVIF file: the reader refuses at the mime — before the bytes — and the
-fallback is what a reader that ignored the extension would silently draw. AVIF
-needs a dav1d/libaom-class decoder the component does not budget for. It is not
-a real AVIF file, the same shape as the KTX2 fixtures.
+`avif` is the AVIF fixture: an `EXT_texture_avif` extension names an image
+whose `mimeType` is `"image/avif"`, beside a PNG fallback the base `source`
+names. The image is a real 64x64 lossless AVIF — `avif-rust` 0.3.0's upstream
+`tests/lossless-sub8x8-palette.avif` (MIT; its suite checks the decode against
+the FFmpeg dav1d/libaom oracle) — so the component follows the extension and
+decodes it. A reader that ignored the extension would silently draw the
+fallback, which is a different picture; the fallback stays in the file because
+a loader that does not know the extension still needs a picture.
 
 The sphere is UV-sphere geometry (no textures, so normals alone), with one
 material: `metallic = 1.0`, low roughness, a neutral base colour. That is the
@@ -882,13 +883,45 @@ WEBP_4X4 = bytes.fromhex(
 #: (no transcoder in the component), not KTX2 files any decoder could draw.
 KTX2_IDENTIFIER = bytes.fromhex("ab4b5458203230bb0d0a1a0a")
 
-#: The AVIF fixture's image bytes: the start of an ISO-BMFF `ftyp` box with the
-#: `avif` major brand and a second `avif` compatible brand — twenty bytes, not a
-#: decodable AVIF file. The reader refuses at `mimeType: "image/avif"` before
-#: it looks at them (the same shape as the KTX2 fixtures); the bytes are what a
-#: real AVIF file would start with, so a reader that sniffed the brand could
-#: answer the same refusal.
-AVIF_HEADER = bytes.fromhex("0000001466747970617669660000000061766966")
+#: The AVIF fixture's image bytes: a real 64x64 lossless AVIF, byte for byte —
+#: `avif-rust` 0.3.0's upstream `tests/lossless-sub8x8-palette.avif` (MIT,
+#: <https://github.com/mith-mmk/avif-rust>), the lossless first key frame of a
+#: synthetic sub-8x8-palette clip; its own suite checks the decode against the
+#: FFmpeg dav1d/libaom oracle. Base64 rather than hex because 1766 bytes of hex
+#: is unreadable, and rather than "generated here" because no AVIF encoder is in
+#: this tool: the file is pinned by its SHA-256 in the selftest. The component
+#: decodes it, so the fixture is what proves AVIF pixels reach the quad.
+AVIF_BYTES = base64.b64decode(
+    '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'
+    'EiA='
+)
 
 #: The `EXT_texture_webp` fixture's fallback texel: a colour no quadrant of
 #: `WEBP_4X4` is (those are pure red, green, blue and white), so a reader that
@@ -1261,20 +1294,18 @@ def build_texture_data_uri() -> bytes:
 
 
 def build_texture_avif() -> bytes:
-    """The AVIF refusal fixture: `EXT_texture_avif` names an image whose
-    mimeType is `image/avif`, over a PNG fallback the base `source` names.
+    """The AVIF fixture: `EXT_texture_avif` names an image whose mimeType is
+    `image/avif`, over a PNG fallback the base `source` names.
 
-    The extension names `images[0]` (the AVIF header) and `source` names
+    The extension names `images[0]` (the real 64x64 AVIF) and `source` names
     `images[1]` (a green PNG) — the pair a writer emits when the extension is
     optional. A reader that ignored the extension would draw the fallback and
-    nothing would say so; the component reads the extension, reaches the
-    `image/avif` image and refuses by name. The bytes are not a real AVIF file
-    (no decoder in the component would read one); the mime is what the reader
-    refuses, before the bytes, exactly like the KTX2 fixture.
+    nothing would say so; the component reads the extension and decodes the
+    AVIF, so the fixture proves both the selection and the decode.
     """
     fallback = png_rgba(2, 2, lambda x, y: (0, 255, 0, 255))
     return texture_glb(
-        AVIF_HEADER,
+        AVIF_BYTES,
         "image/avif",
         None,
         "textured-avif",
@@ -2402,10 +2433,10 @@ def selftest() -> int:
             == hashlib.sha256(data_uri_glb).digest(),
             "the data-uri fixture is byte for byte",
         )
-        # The AVIF refusal fixture: the extension names an image/avif image and
-        # the base source names a PNG fallback, so a reader that dropped the
-        # extension would draw the fallback. The bytes are an ISO-BMFF ftyp
-        # header, not a decodable file: the mime is what is refused.
+        # The AVIF fixture: the extension names an image/avif image and the
+        # base source names a PNG fallback, so a reader that dropped the
+        # extension would draw the fallback. The image is a real 64x64 lossless
+        # AVIF, so a reader that follows the extension has pixels to decode.
         expect(
             committed("avif") == ROOT / "packages/midori-web/scenes/texture-avif.glb",
             "the avif fixture is the web component's scenes/texture-avif.glb",
@@ -2428,8 +2459,13 @@ def selftest() -> int:
             "the extension names the AVIF image; the fallback is a PNG",
         )
         expect(
-            embedded_image(avif_glb, 0) == AVIF_HEADER,
-            "the AVIF image's bytes are the ftyp header and nothing else",
+            hashlib.sha256(AVIF_BYTES).hexdigest()
+            == "8848e29f4d8f8289fe25011f61e5a11353f81538b3390266fad15bce6529ff62",
+            "the AVIF image is the upstream lossless-sub8x8-palette.avif",
+        )
+        expect(
+            embedded_image(avif_glb, 0) == AVIF_BYTES,
+            "the AVIF image's bytes are that file, byte for byte",
         )
         expect(
             embedded_image(avif_glb, 1)[:8] == bytes([137, 80, 78, 71, 13, 10, 26, 10]),

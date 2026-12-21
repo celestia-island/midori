@@ -8,8 +8,9 @@
 //! canvas, which is what `tools/wasip2_closure.py` holds it to.
 //!
 //! What it draws in this cut: one `model.gltf` (a single primitive, PBR
-//! metallic-roughness with the material's base-colour PNG, JPEG or WebP decoded
-//! to RGBA8 and sampled at `TEXCOORD_0` through an `SRGB8_ALPHA8` texture so the
+//! metallic-roughness with the material's base-colour PNG, JPEG, WebP or AVIF
+//! decoded to RGBA8 and sampled at `TEXCOORD_0` through an `SRGB8_ALPHA8`
+//! texture so the
 //! texels arrive linear, multiplied by the material's linear `baseColorFactor`
 //! when the file names a texture or factor — a material-less file keeps the
 //! document's `color`; its `metallicRoughnessTexture` (linear: G roughness, B
@@ -33,9 +34,9 @@
 //! fetches nothing for it. Shadows, environments and the interface kinds are the
 //! next slices; a KTX2 image is refused by name (a `.ktx2` in glTF is Basis
 //! Universal, whose ETC1S/UASTC transcoder is not in this component's wasm
-//! footprint), as is an AVIF image (AV1 needs a dav1d/libaom-class C/C++
-//! decoder the same footprint cannot carry) and an image `mimeType` no decoder
-//! here reads;
+//! footprint), as is an image `mimeType` no decoder here reads. AVIF is
+//! decoded: AV1 needs a decoder, and this component carries a pure-Rust one
+//! (`avif-rust`), not a C/C++ dav1d/libaom;
 //! a textureless model binds a 1×1 white texture so the one program's sampler
 //! has no branch. `scene::frame` takes a `pose_of`, a `morph_of`, a
 //! `joints_of` and a `model_of` lookup: `tracks::Tracks` answers the first from
