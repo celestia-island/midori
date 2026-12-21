@@ -35,6 +35,21 @@ the reader can decode, which is what makes the refusal, not the bytes, the
 thing under test. Neither is a real KTX2 file: a Basis Universal texture would
 need a transcoder the component does not carry.
 
+`texture-data-uri` is the other fixture whose pixels are not in the BIN chunk:
+its `images[0]` is `{"uri": "data:image/png;base64,<payload>"}` — an RFC 2397
+data URI holding the same 8x8 checker the embedded fixture carries. Its payload
+is the standard library's `base64.b64encode` (this tool only has to encode), so
+the glb has no companion file and needs no fetch; a reader that decodes it
+draws exactly the picture `texture.glb` draws.
+
+`avif` is the AVIF refusal fixture: an `EXT_texture_avif` extension names an
+image whose `mimeType` is `"image/avif"`, beside a PNG fallback the base
+`source` names. The image bytes are the start of an ISO-BMFF `ftyp` box, not a
+decodable AVIF file: the reader refuses at the mime — before the bytes — and the
+fallback is what a reader that ignored the extension would silently draw. AVIF
+needs a dav1d/libaom-class decoder the component does not budget for. It is not
+a real AVIF file, the same shape as the KTX2 fixtures.
+
 The sphere is UV-sphere geometry (no textures, so normals alone), with one
 material: `metallic = 1.0`, low roughness, a neutral base colour. That is the
 one material a `StandardMaterial` needs to show what an environment map is
@@ -49,6 +64,7 @@ not be used.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import math
@@ -76,11 +92,13 @@ FIXTURES = {
     "texture-jpeg": "packages/midori-web/scenes/texture-jpeg.glb",
     "texture-factor": "packages/midori-web/scenes/texture-factor.glb",
     "texture-external": "packages/midori-web/scenes/texture-external.glb",
+    "texture-data-uri": "packages/midori-web/scenes/texture-data-uri.glb",
     "pbr": "packages/midori-web/scenes/pbr.glb",
     "webp": "packages/midori-web/scenes/texture-webp.glb",
     "webp-ext": "packages/midori-web/scenes/texture-webp-ext.glb",
     "ktx2": "packages/midori-web/scenes/texture-ktx2.glb",
     "ktx2-basisu": "packages/midori-web/scenes/texture-ktx2-basisu.glb",
+    "avif": "packages/midori-web/scenes/texture-avif.glb",
 }
 
 
@@ -111,6 +129,8 @@ def bytes_of(fixture: str) -> bytes:
         return build_texture_factor()
     if fixture == "texture-external":
         return build_texture_external()
+    if fixture == "texture-data-uri":
+        return build_texture_data_uri()
     if fixture == "pbr":
         return build_pbr()
     if fixture == "webp":
@@ -121,6 +141,8 @@ def bytes_of(fixture: str) -> bytes:
         return build_texture_ktx2()
     if fixture == "ktx2-basisu":
         return build_texture_ktx2_basisu()
+    if fixture == "avif":
+        return build_texture_avif()
     return build(metallic=0.0, roughness=0.75, base=0.55)
 
 
@@ -860,6 +882,14 @@ WEBP_4X4 = bytes.fromhex(
 #: (no transcoder in the component), not KTX2 files any decoder could draw.
 KTX2_IDENTIFIER = bytes.fromhex("ab4b5458203230bb0d0a1a0a")
 
+#: The AVIF fixture's image bytes: the start of an ISO-BMFF `ftyp` box with the
+#: `avif` major brand and a second `avif` compatible brand — twenty bytes, not a
+#: decodable AVIF file. The reader refuses at `mimeType: "image/avif"` before
+#: it looks at them (the same shape as the KTX2 fixtures); the bytes are what a
+#: real AVIF file would start with, so a reader that sniffed the brand could
+#: answer the same refusal.
+AVIF_HEADER = bytes.fromhex("0000001466747970617669660000000061766966")
+
 #: The `EXT_texture_webp` fixture's fallback texel: a colour no quadrant of
 #: `WEBP_4X4` is (those are pure red, green, blue and white), so a reader that
 #: drew the fallback cannot be mistaken for one that drew the extension's image.
@@ -926,10 +956,10 @@ def texture_glb(
     texture_object: dict | None = None,
 ) -> bytes:
     """The glTF binary with one base-colour texture: a quad, TEXCOORD_0, and an
-    image embedded in the BIN chunk — or, when `external` is a file name,
+    image embedded in the BIN chunk — or, when `external` is a URI, a
     ``images[0] = {"uri": external}`` with no image bytes and no mimeType (the
-    shape external exporters write), and the image is the companion file that
-    name points at.
+    shape external exporters write), and the pixels are what that URI points
+    at: a file beside the glb, or a `data:` URI's own payload.
 
     The quad is two triangles in the XY plane wound so +Z is its front (the side
     a scene's camera looks from, as the skin fixture's is). `image` is the
@@ -1210,6 +1240,49 @@ def build_texture_ktx2_basisu() -> bytes:
             "sampler": 0,
             "source": 0,
             "extensions": {"KHR_texture_basisu": {"source": 0}},
+        },
+    )
+
+
+def build_texture_data_uri() -> bytes:
+    """The data-URI fixture: the checker quad whose image is an RFC 2397
+    `data:` URI rather than bytes in the BIN chunk.
+
+    `images[0]` is `{"uri": "data:image/png;base64,<payload>"}` — no
+    bufferView, no mimeType — and the payload is the same 8x8 checker
+    `texture.glb` embeds. A reader that decodes the URI draws the picture the
+    embedded fixture draws; a reader that only knows bufferView and files has
+    nothing to fetch and nothing to draw. The URI's own mediatype is the
+    declaration; standard base64 with padding is what the encoder writes.
+    """
+    image = png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel)
+    uri = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+    return texture_glb(image, "image/png", None, "textured-data-uri", external=uri)
+
+
+def build_texture_avif() -> bytes:
+    """The AVIF refusal fixture: `EXT_texture_avif` names an image whose
+    mimeType is `image/avif`, over a PNG fallback the base `source` names.
+
+    The extension names `images[0]` (the AVIF header) and `source` names
+    `images[1]` (a green PNG) — the pair a writer emits when the extension is
+    optional. A reader that ignored the extension would draw the fallback and
+    nothing would say so; the component reads the extension, reaches the
+    `image/avif` image and refuses by name. The bytes are not a real AVIF file
+    (no decoder in the component would read one); the mime is what the reader
+    refuses, before the bytes, exactly like the KTX2 fixture.
+    """
+    fallback = png_rgba(2, 2, lambda x, y: (0, 255, 0, 255))
+    return texture_glb(
+        AVIF_HEADER,
+        "image/avif",
+        None,
+        "textured-avif",
+        extra_images=[(fallback, "image/png")],
+        texture_object={
+            "sampler": 0,
+            "source": 1,
+            "extensions": {"EXT_texture_avif": {"source": 0}},
         },
     )
 
@@ -2300,6 +2373,72 @@ def selftest() -> int:
             == hashlib.sha256(basisu_glb).digest(),
             "the basisu fixture is byte for byte",
         )
+        # The data-URI fixture: the same checker quad, but images[0] is a
+        # `data:image/png;base64,...` URI with no bufferView and no mimeType, so
+        # the pixels are in the JSON and nothing is fetched. The payload is
+        # standard base64 (validated here with validate=True) of the checker the
+        # embedded fixture carries.
+        expect(
+            committed("texture-data-uri")
+            == ROOT / "packages/midori-web/scenes/texture-data-uri.glb",
+            "the data-uri fixture is the web component's scenes/texture-data-uri.glb",
+        )
+        data_uri_glb = bytes_of("texture-data-uri")
+        data_uri_len = struct.unpack("<I", data_uri_glb[12:16])[0]
+        data_uri_doc = json.loads(data_uri_glb[20 : 20 + data_uri_len])
+        expect(list(data_uri_doc["images"][0]) == ["uri"], "images[0] is a uri alone")
+        data_uri = data_uri_doc["images"][0]["uri"]
+        expect(data_uri.startswith("data:image/png;base64,"), "the uri is a base64 PNG data URI")
+        payload = base64.b64decode(data_uri.split(",", 1)[1], validate=True)
+        expect(payload[:8] == bytes([137, 80, 78, 71, 13, 10, 26, 10]), "the payload starts like a PNG")
+        expect(payload == png_rgba(TEXTURE_SIDE, TEXTURE_SIDE, checker_texel), "and is the embedded fixture's checker")
+        expect(
+            [view.get("target") for view in data_uri_doc["bufferViews"]]
+            == [34962, 34962, 34962, 34963],
+            "the BIN chunk stays the geometry alone",
+        )
+        expect(
+            hashlib.sha256(build_texture_data_uri()).digest()
+            == hashlib.sha256(data_uri_glb).digest(),
+            "the data-uri fixture is byte for byte",
+        )
+        # The AVIF refusal fixture: the extension names an image/avif image and
+        # the base source names a PNG fallback, so a reader that dropped the
+        # extension would draw the fallback. The bytes are an ISO-BMFF ftyp
+        # header, not a decodable file: the mime is what is refused.
+        expect(
+            committed("avif") == ROOT / "packages/midori-web/scenes/texture-avif.glb",
+            "the avif fixture is the web component's scenes/texture-avif.glb",
+        )
+        avif_glb = bytes_of("avif")
+        avif_len = struct.unpack("<I", avif_glb[12:16])[0]
+        avif_doc = json.loads(avif_glb[20 : 20 + avif_len])
+        expect(
+            avif_doc["textures"][0]
+            == {
+                "sampler": 0,
+                "source": 1,
+                "extensions": {"EXT_texture_avif": {"source": 0}},
+            },
+            "the texture carries the extension over a base source",
+        )
+        expect(
+            [image["mimeType"] for image in avif_doc["images"]]
+            == ["image/avif", "image/png"],
+            "the extension names the AVIF image; the fallback is a PNG",
+        )
+        expect(
+            embedded_image(avif_glb, 0) == AVIF_HEADER,
+            "the AVIF image's bytes are the ftyp header and nothing else",
+        )
+        expect(
+            embedded_image(avif_glb, 1)[:8] == bytes([137, 80, 78, 71, 13, 10, 26, 10]),
+            "and the fallback really is a PNG",
+        )
+        expect(
+            hashlib.sha256(build_texture_avif()).digest() == hashlib.sha256(avif_glb).digest(),
+            "the avif fixture is byte for byte",
+        )
     # The checked-in fixtures are still what this tool writes: checked against
     # the tree itself, not a scratch copy.
     expect(main(["sphere", "--check"]) == EXIT_OK, "the committed metal.glb matches")
@@ -2332,6 +2471,11 @@ def selftest() -> int:
         "the committed texture-webp-ext.glb matches",
     )
     expect(main(["ktx2", "--check"]) == EXIT_OK, "the committed texture-ktx2.glb matches")
+    expect(
+        main(["texture-data-uri", "--check"]) == EXIT_OK,
+        "the committed texture-data-uri.glb matches",
+    )
+    expect(main(["avif", "--check"]) == EXIT_OK, "the committed texture-avif.glb matches")
     expect(
         main(["ktx2-basisu", "--check"]) == EXIT_OK,
         "the committed texture-ktx2-basisu.glb matches",

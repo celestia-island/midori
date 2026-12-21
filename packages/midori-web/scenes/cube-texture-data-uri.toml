@@ -1,0 +1,42 @@
+# A textured quad whose image is a `data:` URI INSIDE the glb:
+# `texture-data-uri.glb` (written by `python3 tools/make_glb.py texture-data-uri`)
+# writes `images[0] = {"uri": "data:image/png;base64,..."}`, so the pixels are
+# in the glTF JSON itself — no companion file and no second fetch. The reader
+# decodes the URI at parse time (RFC 2397, base64 payload) and installs the
+# pixels in the material slot exactly as an embedded bufferView image; only the
+# scene and the glb are ever asked for.
+#
+# The image is the checker `texture.glb` embeds (2x2-texel red and blue cells),
+# so the quad's centre reads the same purple that fixture proves the sampler
+# computes; `data-texture` reports `8x8` on the canvas.
+schema = 1
+id = "cube-texture-data-uri"
+
+[window]
+width = 640
+height = 400
+background = "#0b1020"
+
+[camera]
+mode = "3d"
+fov = 45.0
+position = [0.0, 0.0, 8.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "sun"
+kind = "light.directional"
+[nodes.transform]
+x = 2.5
+y = 5.0
+z = 4.0
+[nodes.config]
+color = "#ffffff"
+intensity = 3.0
+look_at = [0.0, 0.0, 0.0]
+
+[[nodes]]
+id = "quad"
+kind = "model.gltf"
+[nodes.config]
+asset = "texture-data-uri.glb"

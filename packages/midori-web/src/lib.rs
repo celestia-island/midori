@@ -28,10 +28,14 @@
 //! (`gltf::Model::external_images`), `load` fetches each one through the same
 //! `ResourceContext` as the scene and the glb, and
 //! `gltf::install_external_images` decodes it into its slot before the mesh is
-//! uploaded. Shadows, environments, `data:` image URIs and the interface kinds
-//! are the next slices; a KTX2 image is refused by name instead (a `.ktx2` in
-//! glTF is Basis Universal, whose ETC1S/UASTC transcoder is not in this
-//! component's wasm footprint), as is an image `mimeType` no decoder here reads;
+//! uploaded. An image written as a `data:` URI (RFC 2397, base64) has its bytes
+//! in the glb's own JSON, so the reader decodes it at parse time and the chain
+//! fetches nothing for it. Shadows, environments and the interface kinds are the
+//! next slices; a KTX2 image is refused by name (a `.ktx2` in glTF is Basis
+//! Universal, whose ETC1S/UASTC transcoder is not in this component's wasm
+//! footprint), as is an AVIF image (AV1 needs a dav1d/libaom-class C/C++
+//! decoder the same footprint cannot carry) and an image `mimeType` no decoder
+//! here reads;
 //! a textureless model binds a 1×1 white texture so the one program's sampler
 //! has no branch. `scene::frame` takes a `pose_of`, a `morph_of`, a
 //! `joints_of` and a `model_of` lookup: `tracks::Tracks` answers the first from
