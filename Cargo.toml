@@ -73,7 +73,7 @@ publish = false
 # 两组都带 `default_platform`，其中 `bevy_gilrs`（手柄）→ gilrs → libudev-sys 在构建期要系统的
 # `libudev.pc`，构建机上没有；`bevy_clipboard` / `sysinfo_plugin` 首迭代也用不上。下面是这两组
 # 去掉这三项后的显式清单——升级 Bevy 时对照 `bevy/Cargo.toml` 的 `[features]` 重新核对。
-bevy = { version = "0.20", default-features = false, features = [
+bevy = { version = "^0.20", default-features = false, features = [
     # default_app
     "default_app",
     # default_platform（去 bevy_gilrs / bevy_clipboard / sysinfo_plugin）
@@ -121,7 +121,7 @@ bevy = { version = "0.20", default-features = false, features = [
 ] }
 # The editor's immediate-mode UI. Its 0.43 line is the one that pins Bevy
 # ^0.20, which is why the version is not "latest".
-bevy_egui = { version = "0.43", default-features = false, features = ["default_fonts", "render"] }
+bevy_egui = { version = "^0.43", default-features = false, features = ["default_fonts", "render"] }
 # Rigid bodies. `simd8` and `parallel` are deliberately off: both make the
 # solver's order depend on the machine, and a simulation whose order depends on
 # the machine is one whose steps are not reproducible.
@@ -132,8 +132,8 @@ bevy_egui = { version = "0.43", default-features = false, features = ["default_f
 # it costs two transitive dependencies, and the ten-thousand-step trace is
 # unchanged by it. The mistake was reading a `f64` name in a `#[cfg]` deny-list
 # lint as a feature requirement.)
-rapier3d = { version = "0.36", default-features = false, features = ["dim3", "std", "f32", "enhanced-determinism"] }
-clap = { version = "4", features = ["derive"] }
+rapier3d = { version = "^0.36", default-features = false, features = ["dim3", "std", "f32", "enhanced-determinism"] }
+clap = { version = "^4", features = ["derive"] }
 midori = { path = ".", version = "^0.1" }
 midori-audio = { path = "packages/midori-audio", version = "^0.1" }
 midori-engine = { path = "packages/midori-engine", version = "^0.1" }
@@ -150,10 +150,10 @@ midori-plugin-shape = { path = "packages/midori-shape", version = "^0.1" }
 midori-plugin-sound = { path = "packages/midori-sound", version = "^0.1" }
 midori-plugin-ui = { path = "packages/midori-ui", version = "^0.1" }
 midori-scene = { path = "packages/midori-scene", version = "^0.1" }
-semver = "1"
-serde = { version = "1", features = ["derive"] }
-thiserror = "2"
-toml = "1"
+semver = "^1"
+serde = { version = "^1", features = ["derive"] }
+thiserror = "^2"
+toml = "^1"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
