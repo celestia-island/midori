@@ -2655,11 +2655,23 @@ fn decode_avif_rgba8(image: usize, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), 
         .map_err(|_| GlbError::Avif(image, "the width does not fit a u32".into()))?;
     let height = u32::try_from(decoded.height)
         .map_err(|_| GlbError::Avif(image, "the height does not fit a u32".into()))?;
+    check_decoded_extent(image, width, height)?;
+    let pixels = rgba8_len_checked(image, width, height, decoded.rgba)?;
+    Ok((width, height, pixels))
+}
+
+/// The decode-time extent check. The container's `ispe` is the cheap pre-decode
+/// refusal, but a grid image has no `ispe` of its own — its size only exists
+/// after composition — so the decoded dimensions get the same budget.
+///
+/// MUT:avif-decoded-extent-unchecked -- dropping this call lets a grid image
+/// past MAX_TEXTURE through with its pixels allocated; the grid case below is
+/// the one witness.
+fn check_decoded_extent(image: usize, width: u32, height: u32) -> Result<(), GlbError> {
     if width > MAX_TEXTURE || height > MAX_TEXTURE {
         return Err(GlbError::TooLargeImage(image, width, height, MAX_TEXTURE));
     }
-    let pixels = rgba8_len_checked(image, width, height, decoded.rgba)?;
-    Ok((width, height, pixels))
+    Ok(())
 }
 
 /// The node that draws `mesh`: its index and its JSON. The first one, when a
@@ -7234,6 +7246,21 @@ mod tests {
         assert_ne!(texel(&texture.pixels, 64, 0, 0), [0, 255, 0, 255]);
     }
 
+    /// The decode-time extent check on its own: a grid image has no ispe of
+    /// its own, so its size only exists after composition and the container
+    /// pre-decode check cannot see it. check_decoded_extent is that second
+    /// line, and a single overflowing side has to hit it.
+    ///
+    /// MUT:avif-decoded-extent-unchecked -- `||` -> `&&` accepts a single
+    /// overflowing side and reds these cases; a grid image cannot be built
+    /// from a fixture this repo owns, so the seam is called directly.
+    #[test]
+    fn an_avif_decoded_past_the_budget_is_refused_after_decoding() {
+        assert!(check_decoded_extent(0, 64, 64).is_ok());
+        assert!(check_decoded_extent(0, MAX_TEXTURE + 1, 64).is_err());
+        assert!(check_decoded_extent(0, 64, MAX_TEXTURE + 1).is_err());
+    }
+
     // The AVIF sniff is the ISO-BMFF `ftyp` type at bytes 4..8 plus an `avif`
     // or `avis` major brand at bytes 8..12, and nothing else: a different major
     // brand (a HEIF file's `mif1`, say) is not an AVIF promise, the box type
@@ -7262,6 +7289,17 @@ mod tests {
         head[8..12].copy_from_slice(b"avif");
         head[4..8].copy_from_slice(b"meta");
         assert!(!is_avif(&head), "the box type has to be ftyp");
+        // The 12-byte floor: a prefix long enough to hold the box type but not
+        // the brand must answer false rather than read past its end. (Eight
+        // bytes short-circuits on the box type, so it cannot pin the floor.)
+        //
+        // MUT:avif-short-header-read -- lowering the floor to 8 reads
+        // bytes[8..12] of a 9..11-byte slice and panics here.
+        for len in 9..12 {
+            head[4..8].copy_from_slice(b"ftyp");
+            let prefix = &head[..len];
+            assert!(!is_avif(prefix), "{len} bytes are not a header");
+        }
         assert!(!is_avif(&head[..8]), "eight bytes are not a header");
         assert!(!is_avif(&[]));
         // The committed fixture's own bytes sniff as AVIF.
@@ -7333,6 +7371,28 @@ mod tests {
             (texture.width, texture.height),
             (4, 4),
             "EXT_texture_webp answers before EXT_texture_avif"
+        );
+        // Both extensions when the file also carries a basisu texture: the
+        // basisu refusal is the one this reader answers, so a file that offers
+        // KTX2 first is not silently decoded as AVIF.
+        //
+        // MUT:avif-before-basisu -- moving the EXT_texture_avif arm above the
+        // KHR_texture_basisu arm decodes the AVIF and reds this case.
+        let spec = TexSpec {
+            images: vec![avif.clone(), b"not a ktx2".to_vec()],
+            image_mimes: Some(vec!["image/avif", "image/ktx2"]),
+            ..TexSpec::default()
+        };
+        let bytes = tex_glb_with_textures(
+            &spec,
+            r#"[{"sampler":0,"source":0,"extensions":{"EXT_texture_avif":{"source":0},"KHR_texture_basisu":{"source":1}}}]"#,
+        );
+        assert!(
+            matches!(
+                read_glb(&bytes).unwrap_err(),
+                GlbError::BasisUniversalUnsupported(_, _)
+            ),
+            "KHR_texture_basisu answers before EXT_texture_avif"
         );
         // A side past the budget is refused from the container's own extent,
         // before the AV1 decoder allocates anything.
