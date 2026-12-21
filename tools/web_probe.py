@@ -487,11 +487,16 @@ def selftest() -> int:
     # comparing the signed sum reds [131,29,127] ±2 (+3 and -3 cancel).
     # MUT:web-centre-rounded — comparing rounded channels reds [128.4,32,127] ±0.
     # MUT:web-centre-bounds — accepting a fourth value, a negative channel, a
-    # bool, or a tolerance outside 0..255 reds the four-value, negative, bool
-    # and ±255 rows below.
+    # bool, or refusing the legal ±255 tolerance reds the four-value, negative,
+    # bool and ±255 rows below. Accepting 256 is reds by the ±256 row instead.
     centres = [
         ([128, 32, 127], (128, 32, 127), 0, EXIT_OK),
         ([148, 148, 148], (128, 32, 127), 0, EXIT_FAILED),
+        # The legal endpoints themselves: a guard narrowed to `0 < c <= 255`
+        # or `0 <= c < 255` would refuse the CLI's own `--expect-centre 0,0,0`
+        # / `255,255,255` while every table row above stayed green.
+        ([0, 0, 0], (0, 0, 0), 0, EXIT_OK),
+        ([255, 255, 255], (255, 255, 255), 0, EXIT_OK),
         ([129, 32, 127], (128, 32, 127), 0, EXIT_FAILED),
         ([129, 32, 127], (128, 32, 127), 1, EXIT_OK),
         # Below the expectation as well as above it: a comparison that forgot
