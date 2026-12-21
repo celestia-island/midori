@@ -46,6 +46,15 @@ zune-jpeg = "^0.5"
 # animated WebP. See `gltf::decode_webp_rgba8` and `GlbError::Ktx2NeedsTranscode`.
 image-webp = "^0.2"
 
+# A glTF image may be a `data:` URI (RFC 2397) whose payload is base64 —
+# what exporters and hand-written scenes write instead of a file. `base64` is
+# pure Rust, MIT OR Apache-2.0 (both on `deny.toml`'s allow-list), and has no
+# dependencies at all; only its decoder is used, and the payload goes straight
+# into the same PNG/JPEG/WebP decoders the embedded and fetched images use. A
+# non-base64 (URL-encoded) payload is refused by name instead of decoded. See
+# `gltf::decode_data_uri`.
+base64 = "^0.22"
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The WIT bindings and the platform that drives them. Taken from git until the
 # 0.7 line with the WebGL 2 half is on crates.io (tairitsu #268).

@@ -16,6 +16,7 @@
 //!    a text fetch would decode the binary into U+FFFD;
 //! 3. `gltf::read_glb` on those bytes: the model, and the external images' list
 //!    (each one's material slot, relative `uri`, sampler and declared mimeType);
+//!    a `data:` URI image is decoded here instead, so it never joins the list;
 //! 4. each external image in `Model::external_images` order, resolved against
 //!    the glb's own directory (`asset::external_url_of`), one request at a
 //!    time;
@@ -38,9 +39,10 @@
 //! publishes its URL on `data-error` and leaves the canvas blank rather than
 //! drawing the model with a fallback where the file said an image. (Each
 //! external image is decoded into its slot as it arrives; nothing is UPLOADED
-//! or drawn until all of them are in, and a failure publishes and returns.) A `data:`
-//! URI and every other scheme are refused at parse time (step 3) by name
-//! (`gltf`'s docs hold the rules); a cross-origin fetch is the page's and the
+//! or drawn until all of them are in, and a failure publishes and returns.) A
+//! `data:` URI image is already decoded by the time step 4 runs, so the chain
+//! requests nothing for it; every other scheme is refused at parse time (step
+//! 3) by name (`gltf`'s docs hold the rules); a cross-origin fetch is the page's and the
 //! host's business — this chain asks the context for a relative path, and
 //! whatever `fetch` answers is the host's answer.
 #![forbid(unsafe_code)]
@@ -456,5 +458,38 @@ mod tests {
             error.starts_with("scene: "),
             "the document's refusal is named as a scene: {error}"
         );
+    }
+
+    /// The data-URI fixture: the same scene shape, whose glb carries its image
+    /// in the JSON as a `data:` URI instead of a file beside it.
+    const DATA_SCENE: &str = include_str!("../scenes/cube-texture-data-uri.toml");
+    const DATA_GLB: &[u8] = include_bytes!("../scenes/texture-data-uri.glb");
+
+    // A data URI costs no request: the reader decodes the payload while it
+    // parses the glb, so the chain asks for the scene and the glb and stops.
+    // The fetch table has no data-URI entry to answer and the model is complete.
+    //
+    // MUT:load-data-uri-fetched — recording a data URI as an external image (so
+    // the chain requests its text as a URL) reds the fetch order and the model;
+    // MUT:load-data-uri-slot-empty — dropping the parsed slot reds the texture
+    // assertion.
+    #[test]
+    fn a_data_uri_image_costs_no_request() {
+        let (fetch, seen) = table(vec![
+            ("cube-texture-data-uri.toml", DATA_SCENE.as_bytes().to_vec()),
+            ("texture-data-uri.glb", DATA_GLB.to_vec()),
+        ]);
+        let resources = Rc::new(RefCell::new(ResourceContext::new(fetch)));
+        let loaded = run(&resources, "cube-texture-data-uri.toml")
+            .expect("the scene and the glb are all it needs");
+        assert_eq!(
+            *seen.borrow(),
+            ["cube-texture-data-uri.toml", "texture-data-uri.glb"],
+            "the data URI is decoded while the glb is read, so it is never asked for"
+        );
+        assert!(loaded.model.external_images.is_empty());
+        let texture = loaded.model.texture.expect("the data URI's image");
+        assert_eq!((texture.width, texture.height), (8, 8));
+        assert_eq!(&texture.pixels[..4], &[255, 0, 0, 255]);
     }
 }

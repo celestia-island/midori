@@ -91,13 +91,31 @@
 //! leading slash, a Windows drive letter, a UNC path), a `..` segment
 //! ([`GlbError::ExternalUriTraversal`], with `%2e` / `%2f` / `%5c` read as
 //! the characters they encode so a server that decodes before resolving cannot
-//! be walked out of), a `data:` URI ([`GlbError::ExternalUriData`] — base64
-//! embedding is a later slice) and every other scheme
+//! be walked out of) and every other scheme
 //! ([`GlbError::ExternalUriScheme`] — an `http(s)` mirror is the page's
 //! `resource-rewrite` hook, not a URL this reader resolves) are refused by
 //! name. An image is embedded OR a uri (glTF's `oneOf`); a file that writes
 //! both is read as the embedded image — the order three.js's loader checks — so
 //! no request is made for a uri that sits beside a bufferView.
+//!
+//! A `uri` that is a `data:` URI is not fetched either, because its bytes are
+//! already in the file: the reader parses RFC 2397
+//! (`data:<mediatype>[;base64],<payload>`), decodes a base64 payload in place
+//! and fills the material slot exactly as an embedded image does — no
+//! [`ExternalImage`], no request, and none of the path rules above, because a
+//! data URI is not a path (`..` or a leading slash in its text is payload,
+//! not a way out of the directory). Only the `;base64` payload is read: a
+//! URL-encoded payload is refused by name
+//! ([`GlbError::ExternalUriDataEncoding`]) because its quoting and escaping
+//! buy nothing over base64, which is what glTF exporters write. A URI with no
+//! comma, a payload that is not valid base64, and a payload that is none of the
+//! three formats when no type is declared are each refused by name
+//! ([`GlbError::ExternalUriData`], [`GlbError::ExternalUriDataBase64`],
+//! [`GlbError::ExternalUriDataFormat`]). The data URI's own media type decides
+//! the decoder; when it writes none, the image's `mimeType` does; when neither
+//! is written, the decoded bytes are sniffed. That is the same order a fetched
+//! file follows — a declared type is honoured, and a file that lies about its
+//! bytes fails in the named decoder rather than being sniffed into another one.
 //!
 //! What it does not read is refused by name: a `mimeType` that is neither PNG,
 //! JPEG nor WebP ([`GlbError::UnsupportedMime`]), an external image whose
@@ -114,6 +132,15 @@
 //! Basis Universal, whose ETC1S/UASTC data needs the transcoder this component
 //! does not ship (its wasm size), so the file is asked to export PNG, JPEG or
 //! WebP.
+//!
+//! An AVIF image — `mimeType: "image/avif"`, a data URI whose media type is
+//! `image/avif`, or a texture carrying `EXT_texture_avif` that names such an
+//! image — is refused by name ([`GlbError::UnsupportedMime`]), and the
+//! message says why: AVIF is AV1 in an ISO-BMFF container, so decoding it takes
+//! a dav1d/libaom-class C/C++ decoder this component does not budget into its
+//! wasm footprint — the same class of reason KTX2 is refused. The extension is
+//! read only to find the image it names; a reader that ignored it would use the
+//! base `source` fallback, which is a different picture.
 //!
 //! The same chain serves the material slots layered over the base colour:
 //!
@@ -154,6 +181,7 @@
 #![forbid(unsafe_code)]
 
 use crate::math::Mat4;
+use base64::Engine as _;
 
 /// How many morph targets one mesh may carry, which is also how many attribute
 /// slots the shader gives them (`a_morph0..3` at locations 2..=5).
@@ -425,8 +453,10 @@ pub enum ImageSlot {
 /// read them.
 ///
 /// The `uri` is the path the file wrote, already checked (`read_glb` refuses an
-/// absolute path, a `..` segment, a `data:` URI and every other scheme by
-/// name); resolving it against the glb's own directory is the caller's job,
+/// absolute path, a `..` segment and every other scheme by name). A `data:`
+/// URI never becomes an `ExternalImage`: its bytes are already in the file, so
+/// it is decoded at parse time and fills its slot before the fetch chain runs.
+/// Resolving the `uri` against the glb's own directory is the caller's job,
 /// because only the caller knows the URL the glb was fetched from
 /// (`asset::external_url_of`).
 #[allow(missing_docs)] // a field is its own name
@@ -501,9 +531,10 @@ pub struct Model {
     pub emissive_factor: [f32; 3],
     /// The material slots whose image the file names by `uri` — files beside
     /// the glb, not bytes in it, in the file's slot order. Empty for every file
-    /// whose images are embedded (all the fixtures before this slice). Each
-    /// entry's slot stays `None` here until [`install_external_images`] decodes
-    /// the fetched file into it; this list itself stays as provenance.
+    /// whose images are embedded, and for a `data:` URI (decoded at parse time
+    /// instead). Each entry's slot stays `None` here until
+    /// [`install_external_images`] decodes the fetched file into it; this list
+    /// itself stays as provenance.
     pub external_images: Vec<ExternalImage>,
     /// Every `animations[]` entry the file carries, in the file's order. Empty
     /// for a file with none (or no `animations` key); `clip` chooses the one a
@@ -749,9 +780,17 @@ pub enum GlbError {
     )]
     ExternalUriTraversal(usize, String),
     #[error(
-        "image {0}'s uri {1:?} is a data: URI; this reader fetches a file beside the glb (base64 embedding is a later slice)"
+        "image {0}'s uri is a malformed data: URI; RFC 2397 is `data:<mediatype>[;base64],<payload>`"
     )]
-    ExternalUriData(usize, String),
+    ExternalUriData(usize),
+    #[error(
+        "image {0}'s data: URI payload is not base64; this reader reads base64 payloads only (a URL-encoded payload's quoting and escaping are not worth their ambiguity, and base64 is what glTF exporters write)"
+    )]
+    ExternalUriDataEncoding(usize),
+    #[error("image {0}'s data: URI payload does not decode as base64: {1}")]
+    ExternalUriDataBase64(usize, String),
+    #[error("image {0}'s data: URI payload is neither a PNG, a JPEG nor a WebP")]
+    ExternalUriDataFormat(usize),
     #[error(
         "image {0}'s uri {1:?} names a scheme; this reader fetches a path relative to the glb's directory (a mirror is the page's resource-rewrite hook)"
     )]
@@ -760,7 +799,9 @@ pub enum GlbError {
     ExternalImageFormat(usize, String),
     #[error("the model names {0} external image(s); {1} were fetched")]
     ExternalImageCount(usize, usize),
-    #[error("image {0} is {1:?}; this reader decodes image/png, image/jpeg and image/webp")]
+    #[error(
+        "image {0} is {1:?}; this reader decodes image/png, image/jpeg and image/webp (AVIF is AV1 in an ISO-BMFF container, so decoding it would take a dav1d/libaom-class C/C++ decoder this component does not budget into its wasm footprint — the same class of reason KTX2 is refused by name)"
+    )]
     UnsupportedMime(usize, String),
     #[error(
         "image {0} is KTX2; a glTF KTX2 texture is KHR_texture_basisu, and its Basis Universal data needs the ETC1S/UASTC transcoder this component does not ship (its wasm size), so export PNG, JPEG or WebP instead"
@@ -1263,6 +1304,8 @@ pub fn read_glb(bytes: &[u8]) -> Result<Model, GlbError> {
 /// reason it cannot be drawn is the missing transcoder. A declared type that
 /// does not match its bytes fails in that type's decoder instead of being
 /// sniffed into another one.
+/// (A `data:` URI image never appears in the list: the reader decoded it while
+/// it parsed the glb, so there is nothing to fetch and nothing to install.)
 pub fn install_external_images(model: &mut Model, fetched: &[Vec<u8>]) -> Result<(), GlbError> {
     if fetched.len() != model.external_images.len() {
         return Err(GlbError::ExternalImageCount(
@@ -1305,33 +1348,63 @@ pub fn install_external_images(model: &mut Model, fetched: &[Vec<u8>]) -> Result
 fn decode_external(entry: &ExternalImage, bytes: &[u8]) -> Result<Texture, GlbError> {
     let mime = match entry.mime {
         Some(mime) => mime,
-        None if bytes.starts_with(&PNG_SIGNATURE) => "image/png",
-        None if bytes.starts_with(&JPEG_SOI) => "image/jpeg",
-        None if is_webp(bytes) => "image/webp",
-        // Before the unknown-format refusal: the bytes say what the file is,
-        // and what it is needs a transcoder, not a different decoder.
-        None if bytes.starts_with(&KTX2_SIGNATURE) => {
-            return Err(GlbError::Ktx2NeedsTranscode(entry.image));
-        }
-        None => {
-            return Err(GlbError::ExternalImageFormat(
-                entry.image,
-                entry.uri.clone(),
-            ));
-        }
+        None => match sniff_image(bytes) {
+            Some(mime) => mime,
+            // Before the unknown-format refusal: the bytes say what the file
+            // is, and what it is needs a transcoder, not a different decoder.
+            None if bytes.starts_with(&KTX2_SIGNATURE) => {
+                return Err(GlbError::Ktx2NeedsTranscode(entry.image));
+            }
+            None => {
+                return Err(GlbError::ExternalImageFormat(
+                    entry.image,
+                    entry.uri.clone(),
+                ));
+            }
+        },
     };
-    let (width, height, pixels) = match mime {
-        "image/png" => decode_png_rgba8(entry.image, bytes)?,
-        "image/jpeg" => decode_jpeg_rgba8(entry.image, bytes)?,
-        "image/webp" => decode_webp_rgba8(entry.image, bytes)?,
-        _ => return Err(GlbError::UnsupportedMime(entry.image, mime.to_owned())),
-    };
+    let (width, height, pixels) = decode_image_bytes(entry.image, mime, bytes)?;
     Ok(Texture {
         width,
         height,
         pixels,
         sampler: entry.sampler,
     })
+}
+
+/// Decode an image whose type is already decided, by one of the three decoders
+/// this component carries. One function so an embedded image, a fetched file
+/// and a `data:` URI payload cannot drift apart; a type outside the three is
+/// refused here, before any decoder sees the bytes.
+fn decode_image_bytes(
+    image: usize,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<(u32, u32, Vec<u8>), GlbError> {
+    match mime {
+        "image/png" => decode_png_rgba8(image, bytes),
+        "image/jpeg" => decode_jpeg_rgba8(image, bytes),
+        "image/webp" => decode_webp_rgba8(image, bytes),
+        _ => Err(GlbError::UnsupportedMime(image, mime.to_owned())),
+    }
+}
+
+/// The format `bytes` start with, by the three signatures a file this reader
+/// decodes can carry: the PNG signature, the JPEG `SOI` marker or the WebP
+/// RIFF wrapper. `None` for anything else — the caller names it (a fetched
+/// file by its path, a data URI by its image index) — and a KTX2 identifier is
+/// caught before this, because its refusal says what is missing rather than
+/// that the format is unknown.
+fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        Some("image/png")
+    } else if bytes.starts_with(&JPEG_SOI) {
+        Some("image/jpeg")
+    } else if is_webp(bytes) {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 /// Whether `bytes` start with the WebP RIFF wrapper — `RIFF` at byte 0 and the
@@ -1601,14 +1674,19 @@ impl MaterialRead {
 /// pixel is decoded: a field that is present but not the shape it needs
 /// (`Malformed`), a material or texture or image index that names nothing, a
 /// texture with no `source`, a `uri` image whose path leaves the glb's
-/// directory or names a scheme (`ExternalUri*`), a `mimeType` that is neither
-/// PNG, JPEG nor WebP (an `image/ktx2` is [`GlbError::Ktx2NeedsTranscode`], and
-/// a `KHR_texture_basisu` texture is [`GlbError::BasisUniversalUnsupported`]), a
-/// missing `bufferView` on an image that names no `uri`, a
-/// factor that is not the numbers glTF's schema calls for (`Malformed`), and
-/// (in the decoders) an interlaced PNG or a side past [`MAX_TEXTURE`]. An
-/// image written as a relative `uri` is not refused: it is recorded in
-/// `external_images` for the caller to fetch and install.
+/// directory or names a non-data scheme (`ExternalUri*`), a `mimeType` that is
+/// neither PNG, JPEG nor WebP (an `image/ktx2` is
+/// [`GlbError::Ktx2NeedsTranscode`]; an `image/avif` is refused by name with
+/// its reason; a `KHR_texture_basisu` texture is
+/// [`GlbError::BasisUniversalUnsupported`]; an `EXT_texture_avif` texture is
+/// followed to the image it names, which is then refused as AVIF), a `data:`
+/// URI that is not the base64 form or whose payload does not decode
+/// (`ExternalUriData*`), a missing `bufferView` on an image that names no
+/// `uri`, a factor that is not the numbers glTF's schema calls for
+/// (`Malformed`), and (in the decoders) an interlaced PNG or a side past
+/// [`MAX_TEXTURE`]. An image written as a relative `uri` is not refused: it is
+/// recorded in `external_images` for the caller to fetch and install, and a
+/// `data:` URI is decoded in place instead.
 ///
 /// `has_uv` is whether the primitive carries `TEXCOORD_0`: a texture with no
 /// coordinates samples one texel at every vertex, so the pair is refused
@@ -1724,8 +1802,9 @@ fn read_material(json: &Json, bin: &[u8], has_uv: bool) -> Result<MaterialRead, 
     Ok(material_read)
 }
 
-/// What one texture slot's read answered: the decoded image, or the relative
-/// `uri` of a file beside the glb that the caller must fetch and install.
+/// What one texture slot's read answered: the decoded image (bytes embedded in
+/// the glb or carried by a `data:` URI's payload), or the relative `uri` of a
+/// file beside the glb that the caller must fetch and install.
 enum SlotTexture {
     Embedded(Texture),
     External {
@@ -1736,31 +1815,15 @@ enum SlotTexture {
     },
 }
 
-/// Refuse an image `uri` that names anything but a relative file inside the
-/// glb's own directory. The rules, and why:
-///
-/// - an absolute path — a leading `/` (`/etc/passwd`, `//host/x`), a leading
-///   backslash (`\\host\x`) or a Windows drive (`C:/x`) — names a file
-///   outside the page's directory tree, so it is refused by name;
-/// - a scheme — a `:` before the first separator. `data:` is refused as
-///   itself (base64 embedding is a later slice); every other scheme (an
-///   absolute `http(s)` URL) is refused as a scheme, because this reader
-///   resolves a relative path only — a mirror is the page's
-///   `resource-rewrite` hook;
-/// - a `..` segment, after reading `%2e`, `%2f` and `%5c` as `.`, `/` and
-///   backslash so a server that percent-decodes before resolving cannot be
-///   walked out of. The percent-decoded form is used ONLY for this test; the
-///   recorded `uri` is the file's own text;
-/// - an empty uri: nothing to fetch, and a request for `""` would mean the
-///   page itself.
-fn check_external_uri(image: usize, uri: &str) -> Result<String, GlbError> {
-    // WHATWG URL parsing removes leading/trailing C0 controls and spaces, and
-    // strips every TAB/LF/CR ANYWHERE in the string, before the scheme or path
-    // is looked at. Validating the raw text let `"/etc/passwd"`, `"\\t//host/x"`
-    // and `"glb/.\\t./secret.png"` through: each looks relative here and absolute
-    // (or a traversal) to the browser that fetches it. So the normalisation the
-    // fetch will do is done HERE first, and the normalised string is what gets
-    // checked and recorded — the recorded uri and the requested URL are one text.
+/// The text a fetch would actually request: WHATWG URL parsing removes
+/// leading/trailing C0 controls and spaces, and strips every TAB/LF/CR
+/// ANYWHERE in the string, before the scheme or path is looked at. Validating
+/// the raw text let `"/etc/passwd"`, `"\\t//host/x"` and
+/// `"glb/.\\t./secret.png"` through: each looks relative to this reader and
+/// absolute (or a traversal) to the browser that fetches it. So the
+/// normalisation the fetch will do is done here first, and the normalised
+/// string is what gets checked, parsed and recorded.
+fn normalise_external_uri(uri: &str) -> Result<String, GlbError> {
     let trimmed = uri.trim_matches(|c: char| c <= ' ');
     let normalised: String = trimmed
         .chars()
@@ -1769,6 +1832,28 @@ fn check_external_uri(image: usize, uri: &str) -> Result<String, GlbError> {
     if normalised.is_empty() {
         return Err(GlbError::Malformed("image.uri"));
     }
+    Ok(normalised)
+}
+
+/// Refuse an image `uri` that names anything but a relative file inside the
+/// glb's own directory. The rules, and why:
+///
+/// - an absolute path — a leading `/` (`/etc/passwd`, `//host/x`), a leading
+///   backslash (`\\host\x`) or a Windows drive (`C:/x`) — names a file
+///   outside the page's directory tree, so it is refused by name;
+/// - a scheme — a `:` before the first separator. A `data:` URI never reaches
+///   this check: it is decoded as a data URI before the path rules run, because
+///   a data URI is not a path. Every other scheme (an absolute `http(s)` URL)
+///   is refused as a scheme, because this reader resolves a relative path only
+///   — a mirror is the page's `resource-rewrite` hook;
+/// - a `..` segment, after reading `%2e`, `%2f` and `%5c` as `.`, `/` and
+///   backslash so a server that percent-decodes before resolving cannot be
+///   walked out of. The percent-decoded form is used ONLY for this test; the
+///   recorded `uri` is the file's own text;
+/// - an empty uri: nothing to fetch, and a request for `""` would mean the
+///   page itself.
+fn check_external_uri(image: usize, uri: &str) -> Result<String, GlbError> {
+    let normalised = normalise_external_uri(uri)?;
     let absolute = normalised.starts_with('/')
         || normalised.starts_with('\\')
         || matches!(normalised.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
@@ -1776,13 +1861,8 @@ fn check_external_uri(image: usize, uri: &str) -> Result<String, GlbError> {
         return Err(GlbError::ExternalUriAbsolute(image, normalised));
     }
     let head = normalised.split(['/', '\\']).next().unwrap_or("");
-    if let Some((scheme, _)) = head.split_once(':') {
-        let scheme = scheme.to_ascii_lowercase();
-        return Err(if scheme == "data" {
-            GlbError::ExternalUriData(image, normalised)
-        } else {
-            GlbError::ExternalUriScheme(image, normalised)
-        });
+    if head.contains(':') {
+        return Err(GlbError::ExternalUriScheme(image, normalised));
     }
     let decoded = normalised
         .to_ascii_lowercase()
@@ -1795,11 +1875,148 @@ fn check_external_uri(image: usize, uri: &str) -> Result<String, GlbError> {
     Ok(normalised)
 }
 
+/// The body of a `data:` URI — everything after `data:` — or `None` for a
+/// relative path or another scheme. The scheme is read the way the path check
+/// reads one (a `:` before the first separator) and compared ASCII
+/// case-insensitively: URL schemes are case-insensitive, and a browser resolves
+/// `DATA:` exactly like `data:`.
+fn data_uri_body(uri: &str) -> Option<&str> {
+    let head = uri.split(['/', '\\']).next().unwrap_or("");
+    let (scheme, _) = head.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("data") {
+        return None;
+    }
+    Some(&uri[scheme.len() + 1..])
+}
+
+/// The media type and payload of a `data:` URI body
+/// (`<mediatype>[;base64],<payload>`), or the refusal.
+///
+/// The media type may be empty (RFC 2397's shorthand): this reader then takes
+/// the `images[i].mimeType`, and with none there either, sniffs the decoded
+/// bytes. `;base64` is what makes a payload readable. It is looked for at the
+/// end of the metadata, ASCII case-insensitively and after spaces, the way a
+/// browser parses the flag; parameters a real media type may carry
+/// (`;charset=...`) are dropped at the first `;`, because none of them changes
+/// which decoder reads the bytes. A body with no comma is malformed; a body
+/// whose metadata does not end in `;base64` carries a URL-encoded payload,
+/// which is refused by name rather than decoded: percent-decoding has to choose
+/// what an unescaped `%`, a space or a `+` means, and base64 — what glTF
+/// exporters write into a data URI — has none of those choices.
+fn data_uri_parts(image: usize, body: &str) -> Result<(&str, &str), GlbError> {
+    let Some((meta, payload)) = body.split_once(',') else {
+        return Err(GlbError::ExternalUriData(image));
+    };
+    let meta = meta.trim_matches(|c: char| c <= ' ');
+    let (mediatype, base64) = match meta.rfind(';') {
+        Some(at) => {
+            let flag = meta[at + 1..].trim_start_matches(' ');
+            (&meta[..at], flag.eq_ignore_ascii_case("base64"))
+        }
+        None => (meta, false),
+    };
+    if !base64 {
+        return Err(GlbError::ExternalUriDataEncoding(image));
+    }
+    let mediatype = mediatype
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| c <= ' ');
+    let payload = payload.trim_matches(|c: char| c <= ' ');
+    Ok((mediatype, payload))
+}
+
+/// The decoder a `data:` URI's own media type names. The type is lowered first
+/// (MIME types are case-insensitive, and a browser lowercases a data URI's
+/// type); `image/ktx2` keeps its own refusal so the reason is the missing
+/// transcoder, and every other type this reader does not carry is refused by
+/// name.
+fn data_uri_mime(image: usize, mediatype: &str) -> Result<&'static str, GlbError> {
+    match mediatype.to_ascii_lowercase().as_str() {
+        "image/png" => Ok("image/png"),
+        "image/jpeg" => Ok("image/jpeg"),
+        "image/webp" => Ok("image/webp"),
+        "image/ktx2" => Err(GlbError::Ktx2NeedsTranscode(image)),
+        other => Err(GlbError::UnsupportedMime(image, other.to_string())),
+    }
+}
+
+/// The `mimeType` an `images[i]` entry declares, when it declares one this
+/// reader decodes: `image/png`, `image/jpeg` or `image/webp`. `image/ktx2` is
+/// the KTX2 refusal, and any other value is refused by name. `None` is the
+/// usual shape of a `uri` image, where the bytes (or a data URI's own media
+/// type) decide.
+fn image_mime(image: usize, entry: &Json) -> Result<Option<&'static str>, GlbError> {
+    match entry.get("mimeType") {
+        None => Ok(None),
+        Some(Json::String(mime)) if mime == "image/png" => Ok(Some("image/png")),
+        Some(Json::String(mime)) if mime == "image/jpeg" => Ok(Some("image/jpeg")),
+        Some(Json::String(mime)) if mime == "image/webp" => Ok(Some("image/webp")),
+        Some(Json::String(mime)) if mime == "image/ktx2" => {
+            Err(GlbError::Ktx2NeedsTranscode(image))
+        }
+        Some(Json::String(mime)) => Err(GlbError::UnsupportedMime(image, mime.clone())),
+        Some(_) => Err(GlbError::Malformed("image.mimeType")),
+    }
+}
+
+/// One `data:` URI image, decoded in place: the payload bytes go through the
+/// same three decoders an embedded or fetched image uses, and the sampler the
+/// glb's `textures[i].sampler` names is kept. Nothing is fetched and no slot
+/// is left pending.
+///
+/// The data URI's media type is the declaration — glTF says a data URI's
+/// mediatype MUST match the encoded content — and it wins over the image's own
+/// `mimeType`; when the URI writes none, the `images[i].mimeType` decides;
+/// when neither is written, the decoded bytes are sniffed. A declaration is
+/// honoured rather than sniffed over: a data URI that says `image/png` and
+/// holds JPEG bytes fails in the PNG decoder, the rule a fetched file's
+/// declared type follows. The payload is taken literally as base64 text, so a
+/// hand-escaped payload fails by name ([`GlbError::ExternalUriDataBase64`])
+/// rather than being sniffed, and a payload that starts like KTX2 is refused as
+/// KTX2 before it is called an unknown format, the order the fetch path uses.
+fn decode_data_uri(
+    image: usize,
+    body: &str,
+    entry: &Json,
+    sampler: Sampler,
+) -> Result<Texture, GlbError> {
+    let (mediatype, payload) = data_uri_parts(image, body)?;
+    let mime = if mediatype.is_empty() {
+        image_mime(image, entry)?
+    } else {
+        Some(data_uri_mime(image, mediatype)?)
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|error| GlbError::ExternalUriDataBase64(image, error.to_string()))?;
+    let (width, height, pixels) = match mime {
+        Some(mime) => decode_image_bytes(image, mime, &bytes)?,
+        None => {
+            let mime = match sniff_image(&bytes) {
+                Some(mime) => mime,
+                None if bytes.starts_with(&KTX2_SIGNATURE) => {
+                    return Err(GlbError::Ktx2NeedsTranscode(image));
+                }
+                None => return Err(GlbError::ExternalUriDataFormat(image)),
+            };
+            decode_image_bytes(image, mime, &bytes)?
+        }
+    };
+    Ok(Texture {
+        width,
+        height,
+        pixels,
+        sampler,
+    })
+}
+
 /// Which image a `textures[i]` entry draws: the extension that replaces the
 /// image, or `source`.
 ///
 /// glTF lets a texture carry extensions that name a different image than
-/// `source` does, and this reader reads two:
+/// `source` does, and this reader reads three:
 ///
 /// - `EXT_texture_webp` — an image whose bytes are a WebP. This reader decodes
 ///   WebP, so the extension's `source` is the texture, whether or not a base
@@ -1814,16 +2031,24 @@ fn check_external_uri(image: usize, uri: &str) -> Result<String, GlbError> {
 ///   never heard of the extension, and silently drawing that lower-resolution
 ///   fallback would draw a different picture than the file's own texture with
 ///   nothing to say why.
-/// - when a texture carries both, `EXT_texture_webp` wins: it is the one this
-///   reader can decode, and the order the JSON object writes its keys in is no
+/// - `EXT_texture_avif` — an AVIF image (AV1 in an ISO-BMFF container). This
+///   component carries no AV1 decoder, so the extension is followed only to
+///   find the image it names: that image is then refused by name
+///   ([`GlbError::UnsupportedMime`]) at its `image/avif` type or data URI,
+///   rather than the base `source` fallback being silently drawn — the same
+///   reasoning as `KHR_texture_basisu`.
+/// - when a texture carries several, `EXT_texture_webp` wins: it is the one
+///   this reader can decode. Of the two it cannot decode, `KHR_texture_basisu`
+///   answers before `EXT_texture_avif`, so a file carrying both is refused for
+///   the basisu reason. The order the JSON object writes its keys in is no
 ///   priority.
 /// - no extension and no `source` — [`GlbError::ImageSource`], as before.
 ///
 /// The extension only names the image; the image's own `mimeType` (or a
-/// fetched file's bytes) still decides the decoder, so an extension naming a
-/// PNG decodes as PNG. A value that is the wrong shape is `Malformed` rather
-/// than ignored: `texture.extensions` must be an object when it is there, and
-/// so must the two extension objects.
+/// fetched file's bytes, or a data URI's media type) still decides the decoder,
+/// so an extension naming a PNG decodes as PNG. A value that is the wrong shape
+/// is `Malformed` rather than ignored: `texture.extensions` must be an
+/// object when it is there, and so must the extension objects.
 fn texture_image_index(texture: &Json, texture_index: usize) -> Result<usize, GlbError> {
     let extensions = match texture.get("extensions") {
         None => {
@@ -1850,20 +2075,30 @@ fn texture_image_index(texture: &Json, texture_index: usize) -> Result<usize, Gl
         Some(_) => return Err(GlbError::Malformed("KHR_texture_basisu")),
         None => {}
     }
+    match extensions.get("EXT_texture_avif") {
+        Some(avif @ Json::Object(_)) => {
+            return index_of(avif, "source", "EXT_texture_avif.source")?
+                .ok_or(GlbError::ImageSource(texture_index));
+        }
+        Some(_) => return Err(GlbError::Malformed("EXT_texture_avif")),
+        None => {}
+    }
     index_of(texture, "source", "texture.source")?.ok_or(GlbError::ImageSource(texture_index))
 }
 
 /// One texture reference of the material: its `index`, its `texCoord` (only 0
 /// is read), the image the texture names — its `EXT_texture_webp` source when
 /// the extension is present, otherwise `source` (see [`texture_image_index`]) —
-/// decoded to RGBA8 when embedded, or recorded as a relative `uri` when the
-/// image is a file beside the glb — and the sampler that reads it. `slot` names the field in the refusals —
-/// every slot goes through this one chain, so a file that breaks it is refused
-/// with the field that named it.
+/// decoded to RGBA8 when embedded, decoded in place when the image is a
+/// `data:` URI (RFC 2397's base64 payload; see [`decode_data_uri`]), or recorded
+/// as a relative `uri` when the image is a file beside the glb — and the
+/// sampler that reads it. `slot` names the field in the refusals — every slot
+/// goes through this one chain, so a file that breaks it is refused with the
+/// field that named it.
 ///
 /// The sampler is read before the image branch: it lives in the glb's JSON,
-/// not in the image bytes, so an external image keeps it until the fetched
-/// file is decoded (`install_external_images`).
+/// not in the image bytes, so an external image keeps it until the fetched file
+/// is decoded (`install_external_images`), and a data URI's decode keeps it too.
 fn read_texture_slot(
     json: &Json,
     bin: &[u8],
@@ -1908,20 +2143,15 @@ fn read_texture_slot(
     // that writes both is read as the embedded image, the order three.js's
     // loader checks, and the uri is then neither recorded nor fetched.
     if let (Some(uri), None) = (uri, view_index) {
-        let uri = check_external_uri(image_index, uri)?;
-        let mime = match image.get("mimeType") {
-            None => None,
-            Some(Json::String(mime)) if mime == "image/png" => Some("image/png"),
-            Some(Json::String(mime)) if mime == "image/jpeg" => Some("image/jpeg"),
-            Some(Json::String(mime)) if mime == "image/webp" => Some("image/webp"),
-            Some(Json::String(mime)) if mime == "image/ktx2" => {
-                return Err(GlbError::Ktx2NeedsTranscode(image_index));
-            }
-            Some(Json::String(mime)) => {
-                return Err(GlbError::UnsupportedMime(image_index, mime.clone()));
-            }
-            Some(_) => return Err(GlbError::Malformed("image.mimeType")),
-        };
+        let normalised = normalise_external_uri(uri)?;
+        // A data URI's bytes are in the file: decode it here, fill the slot and
+        // never hand it to the fetch chain.
+        if let Some(body) = data_uri_body(&normalised) {
+            let texture = decode_data_uri(image_index, body, image, sampler)?;
+            return Ok(SlotTexture::Embedded(texture));
+        }
+        let uri = check_external_uri(image_index, &normalised)?;
+        let mime = image_mime(image_index, image)?;
         return Ok(SlotTexture::External {
             image: image_index,
             uri,
@@ -1941,14 +2171,7 @@ fn read_texture_slot(
     }
     let view_index = view_index.ok_or(GlbError::ImageWithoutData(image_index))?;
     let image_data = image_bytes(json, bin, image_index, view_index)?;
-    let (width, height, pixels) = match mime {
-        "image/png" => decode_png_rgba8(image_index, image_data)?,
-        "image/jpeg" => decode_jpeg_rgba8(image_index, image_data)?,
-        "image/webp" => decode_webp_rgba8(image_index, image_data)?,
-        // Unreachable after the mime check above; the match still has to say
-        // what an unknown type does rather than fall through to a default.
-        _ => return Err(GlbError::UnsupportedMime(image_index, mime.to_owned())),
-    };
+    let (width, height, pixels) = decode_image_bytes(image_index, mime, image_data)?;
     Ok(SlotTexture::Embedded(Texture {
         width,
         height,
@@ -2995,6 +3218,7 @@ fn read_mat4(bytes: &[u8]) -> Vec<Mat4> {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
 
     #[test]
     fn parses_the_repository_s_own_cube() {
@@ -4358,7 +4582,7 @@ mod tests {
         /// `mime` on every image.
         image_mimes: Option<Vec<&'static str>>,
         /// A uri instead of an embedded bufferView (and no image bytes).
-        uri: Option<&'static str>,
+        uri: Option<String>,
         /// The sampler: None writes no samplers and no sampler on the texture;
         /// Some((json, index)) writes one sampler and names it by index.
         sampler: Option<(String, usize)>,
@@ -4487,7 +4711,7 @@ mod tests {
             format!(r#"{{"bufferView":{index},"componentType":5123,"count":6,"type":"SCALAR"}}"#),
         ]
         .join(",");
-        let images = if let Some(uri) = spec.uri {
+        let images = if let Some(uri) = spec.uri.as_deref() {
             // The uri is written into a JSON string: a backslash is its JSON
             // escape, so a Windows-style path in the spec reaches the reader as
             // the same text the spec named (and not as JSON's unescaping of it).
@@ -5447,7 +5671,7 @@ mod tests {
         // patch cannot grow the JSON chunk).
         let spec = TexSpec {
             images: vec![png_of(2, 2, 0, |_, _| [1, 2, 3, 255])],
-            uri: Some("albedo.png"),
+            uri: Some("albedo.png".to_string()),
             uri_mime: false,
             ..TexSpec::default()
         };
@@ -5501,7 +5725,7 @@ mod tests {
     #[test]
     fn an_external_image_uri_is_recorded_for_the_caller() {
         let spec = TexSpec {
-            uri: Some("albedo.png"),
+            uri: Some("albedo.png".to_string()),
             uri_mime: false,
             ..TexSpec::default()
         };
@@ -5525,7 +5749,7 @@ mod tests {
         );
         // A declared mimeType is carried to the decode.
         let declared = read_glb(&tex_glb(&TexSpec {
-            uri: Some("albedo.png"),
+            uri: Some("albedo.png".to_string()),
             ..TexSpec::default()
         }))
         .unwrap();
@@ -5541,7 +5765,7 @@ mod tests {
         });
         let spec = TexSpec {
             images: vec![image.clone()],
-            uri: Some("albedo.png"),
+            uri: Some("albedo.png".to_string()),
             uri_mime: false,
             ..TexSpec::default()
         };
@@ -5568,10 +5792,9 @@ mod tests {
     // absolute cases; MUT:external-uri-traversal-accepted - dropping the `..`
     // test reds `../albedo.png`; MUT:external-uri-percent-not-decoded -
     // dropping the `%2e` expansion reds the two percent-encoded cases;
-    // MUT:external-uri-data-named-scheme - mapping `data:` to the generic
-    // scheme error reds the data case; MUT:external-uri-scheme-accepted -
-    // dropping the scheme test records `https://...` and reds the two scheme
-    // cases.
+    // MUT:external-uri-scheme-accepted - dropping the scheme test records
+    // `https://...` and reds the two scheme cases. (A `data:` URI is not a
+    // path and never reaches this check; the data-URI tests cover that.)
     #[test]
     fn a_uri_that_leaves_the_glbs_directory_is_refused_by_name() {
         let cases = [
@@ -5633,14 +5856,6 @@ mod tests {
                 GlbError::ExternalUriTraversal(0, "glb/../secret.png".into()),
             ),
             (
-                "\tdata:image/png;base64,AAAA",
-                GlbError::ExternalUriData(0, "data:image/png;base64,AAAA".into()),
-            ),
-            (
-                "data:image/png;base64,AAAA",
-                GlbError::ExternalUriData(0, "data:image/png;base64,AAAA".into()),
-            ),
-            (
                 "https://example.invalid/albedo.png",
                 GlbError::ExternalUriScheme(0, "https://example.invalid/albedo.png".into()),
             ),
@@ -5651,7 +5866,7 @@ mod tests {
         ];
         for (uri, expected) in cases {
             let spec = TexSpec {
-                uri: Some(uri),
+                uri: Some(uri.to_string()),
                 uri_mime: false,
                 ..TexSpec::default()
             };
@@ -5660,7 +5875,7 @@ mod tests {
         // An empty uri is nothing to fetch, and a request for it would mean the
         // page itself.
         let spec = TexSpec {
-            uri: Some(""),
+            uri: Some("".to_string()),
             uri_mime: false,
             ..TexSpec::default()
         };
@@ -5678,7 +5893,7 @@ mod tests {
             "my..albedo.png",
         ] {
             let spec = TexSpec {
-                uri: Some(uri),
+                uri: Some(uri.to_string()),
                 uri_mime: false,
                 ..TexSpec::default()
             };
@@ -5697,7 +5912,7 @@ mod tests {
     #[test]
     fn an_image_with_both_a_buffer_view_and_a_uri_is_read_embedded() {
         let spec = TexSpec {
-            uri: Some("albedo.png"),
+            uri: Some("albedo.png".to_string()),
             uri_also_embedded: true,
             ..TexSpec::default()
         };
@@ -5709,6 +5924,16 @@ mod tests {
         let texture = model.texture.expect("the embedded image is what is drawn");
         assert_eq!((texture.width, texture.height), (2, 2));
         assert_eq!(&texture.pixels[..4], &[255, 0, 0, 255]);
+        // The same rule covers a data URI: the embedded bytes are the image,
+        // and the URI beside them is not decoded (or even read).
+        let spec = TexSpec {
+            uri: Some("data:not-a-uri".to_string()),
+            uri_also_embedded: true,
+            ..TexSpec::default()
+        };
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        assert!(model.external_images.is_empty());
+        assert_eq!(model.texture.unwrap().width, 2);
     }
 
     /// A model with no mesh and no animations: the shape
@@ -5885,7 +6110,7 @@ mod tests {
     #[test]
     fn an_external_images_format_comes_from_its_bytes_when_undeclared() {
         let undeclared = read_glb(&tex_glb(&TexSpec {
-            uri: Some("albedo.jpg"),
+            uri: Some("albedo.jpg".to_string()),
             uri_mime: false,
             ..TexSpec::default()
         }))
@@ -5926,7 +6151,7 @@ mod tests {
         // A declared mimeType wins over the bytes: a PNG declared JPEG goes to
         // the JPEG decoder and fails there.
         let declared = read_glb(&tex_glb(&TexSpec {
-            uri: Some("albedo.jpg"),
+            uri: Some("albedo.jpg".to_string()),
             mime: "image/jpeg",
             ..TexSpec::default()
         }))
@@ -5938,7 +6163,7 @@ mod tests {
         assert!(matches!(error, GlbError::Jpeg(0, _)), "{error:?}");
         // A declared image/webp is carried to the decode, like PNG and JPEG.
         let declared_webp = read_glb(&tex_glb(&TexSpec {
-            uri: Some("albedo.webp"),
+            uri: Some("albedo.webp".to_string()),
             mime: "image/webp",
             ..TexSpec::default()
         }))
@@ -5956,7 +6181,7 @@ mod tests {
         // An unsupported declared mimeType is refused at parse time, before any
         // fetch: the bytes could not change the answer.
         let spec = TexSpec {
-            uri: Some("albedo.gif"),
+            uri: Some("albedo.gif".to_string()),
             mime: "image/gif",
             ..TexSpec::default()
         };
@@ -5995,11 +6220,302 @@ mod tests {
         }
     }
 
+    /// A `data:` URI holding `bytes` under `mime`, base64 with padding — the
+    /// shape an exporter writes and the form the reader decodes.
+    fn data_uri(mime: &str, bytes: &[u8]) -> String {
+        format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    // A `data:` URI's payload is base64 and reaches the same three decoders an
+    // embedded image does: the slot is filled while the glb is parsed, so
+    // nothing is recorded for the fetch chain and no request follows. The
+    // declared type picks the decoder and the pixels prove the payload (not its
+    // header) is what was decoded.
+    //
+    // MUT:data-uri-not-decoded — leaving the slot empty (or recording an
+    // external entry) reds every assertion here; MUT:data-uri-payload-dropped —
+    // passing the base64 text rather than the decoded bytes to a decoder reds
+    // all three formats; MUT:data-uri-decoders-shared — mapping every type to
+    // PNG reds the JPEG and WebP cases.
+    #[test]
+    fn a_data_uri_with_a_base64_payload_decodes_every_image_format() {
+        let png = png_of(2, 2, 0, |x, y| {
+            if x == y {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            }
+        });
+        let png_model = read_glb(&tex_glb(&TexSpec {
+            uri: Some(data_uri("image/png", &png)),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert!(png_model.external_images.is_empty(), "nothing to fetch");
+        let texture = png_model.texture.expect("the data URI's image");
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(
+            texture.pixels,
+            vec![
+                255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255
+            ]
+        );
+        let jpeg = read_glb(&tex_glb(&TexSpec {
+            uri: Some(data_uri("image/jpeg", JPEG_4X4)),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap()
+        .texture
+        .expect("the JPEG data URI");
+        assert_eq!((jpeg.width, jpeg.height), (4, 4));
+        assert_eq!(jpeg.pixels.len(), 4 * 4 * 4);
+        let webp = read_glb(&tex_glb(&TexSpec {
+            uri: Some(data_uri("image/webp", WEBP_4X4)),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap()
+        .texture
+        .expect("the WebP data URI");
+        assert_eq!((webp.width, webp.height), (4, 4));
+        assert_eq!(&webp.pixels[..8], &[255, 0, 0, 255, 255, 0, 0, 255]);
+        // No type in the URI and none in the image: the decoded bytes are
+        // sniffed, the order a fetched file with no declared type follows.
+        let sniffed = read_glb(&tex_glb(&TexSpec {
+            uri: Some(format!("data:;base64,{}", STANDARD.encode(WEBP_4X4))),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap()
+        .texture
+        .expect("the sniffed data URI");
+        assert_eq!((sniffed.width, sniffed.height), (4, 4));
+    }
+
+    // The committed fixture is the checker `texture.glb` draws, but its image
+    // is a `data:` URI in the glb's JSON rather than bytes in the BIN chunk.
+    // Reading the file proves the whole path — parse, base64, decode, slot —
+    // with nothing queued for the fetch chain.
+    //
+    // MUT:data-uri-fixture-mime — writing the URI's mediatype as image/jpeg in
+    // make_glb.py reds the decode; MUT:data-uri-fixture-not-base64 — writing a
+    // URL-encoded payload reds the read with ExternalUriDataEncoding.
+    #[test]
+    fn the_committed_data_uri_fixture_draws_its_checker() {
+        let model = read_glb(include_bytes!("../scenes/texture-data-uri.glb")).unwrap();
+        assert!(
+            model.external_images.is_empty(),
+            "a data URI is decoded while the glb is read, not fetched"
+        );
+        let texture = model.texture.expect("the data URI's image");
+        assert_eq!((texture.width, texture.height), (8, 8));
+        let texel = |x: usize, y: usize| -> [u8; 4] {
+            let at = (x + y * 8) * 4;
+            let mut out = [0u8; 4];
+            out.copy_from_slice(&texture.pixels[at..at + 4]);
+            out
+        };
+        for y in 0..8 {
+            for x in 0..8 {
+                let expected = if ((x / 2) + (y / 2)) % 2 == 0 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
+                assert_eq!(texel(x, y), expected, "texel ({x}, {y})");
+            }
+        }
+    }
+
+    // The data URI's own media type wins over the image's `mimeType`; when the
+    // URI writes none, the image's declaration decides; when neither is
+    // written, the bytes are sniffed. A declaration is honoured rather than
+    // sniffed over, so a URI that lies about its bytes fails in the decoder it
+    // named — the rule a fetched file's declared type follows.
+    //
+    // MUT:data-uri-mime-ignored — decoding by the image's type instead of the
+    // URI's reds the first case; MUT:data-uri-mime-not-honoured — sniffing over
+    // a declared type reds the two Jpeg refusals; MUT:data-uri-fallback-dropped
+    // — ignoring `images[].mimeType` when the URI has no type reds the second
+    // Jpeg refusal.
+    #[test]
+    fn a_data_uris_type_comes_from_its_uri_then_the_image_then_the_bytes() {
+        let png = png_of(2, 2, 0, |_, _| [255, 0, 0, 255]);
+        // The URI says PNG and the image says JPEG: the URI's type wins and
+        // the PNG decodes.
+        let model = read_glb(&tex_glb(&TexSpec {
+            uri: Some(data_uri("image/png", &png)),
+            mime: "image/jpeg",
+            uri_mime: true,
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(
+            model.texture.expect("the URI's PNG").pixels,
+            [255, 0, 0, 255].repeat(4)
+        );
+        // The URI says JPEG over PNG bytes: the declaration is honoured, so the
+        // failure is the JPEG decoder's and not a sniffed PNG.
+        let error = read_glb(&tex_glb(&TexSpec {
+            uri: Some(data_uri("image/jpeg", &png)),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap_err();
+        assert!(matches!(error, GlbError::Jpeg(0, _)), "{error:?}");
+        // The URI writes no type, so the image's mimeType decides — again the
+        // declaration is honoured and the JPEG decoder reports the mismatch.
+        let error = read_glb(&tex_glb(&TexSpec {
+            uri: Some(format!("data:;base64,{}", STANDARD.encode(&png))),
+            mime: "image/jpeg",
+            uri_mime: true,
+            ..TexSpec::default()
+        }))
+        .unwrap_err();
+        assert!(matches!(error, GlbError::Jpeg(0, _)), "{error:?}");
+        // Neither declares a type: the bytes are sniffed, and a JPEG is read by
+        // the JPEG decoder without any declaration.
+        let sniffed = read_glb(&tex_glb(&TexSpec {
+            uri: Some(format!("data:;base64,{}", STANDARD.encode(JPEG_4X4))),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(sniffed.texture.expect("the sniffed JPEG").width, 4);
+    }
+
+    // Every data URI form this reader cannot read is refused by name: a body
+    // with no comma, a URL-encoded (non-base64) payload, a payload that is not
+    // valid base64, a declared type this reader does not carry (KTX2 keeps its
+    // own refusal; AVIF is refused by name), and a payload that is none of the
+    // three formats when no type is declared.
+    //
+    // MUT:data-uri-encoding-accepted — treating `;base64` as optional reds the
+    // encoding cases; MUT:data-uri-base64-unchecked — returning the raw payload
+    // text reds the bad-base64 case; MUT:data-uri-format-unmapped — calling an
+    // unknown payload PNG reds the format case; MUT:data-uri-ktx2-not-named —
+    // answering ExternalUriDataFormat for KTX2 bytes reds the KTX2 case.
+    #[test]
+    fn a_data_uri_this_reader_cannot_read_is_refused_by_name() {
+        let spec = |uri: String| TexSpec {
+            uri: Some(uri),
+            uri_mime: false,
+            ..TexSpec::default()
+        };
+        // No comma: the body is not `<mediatype>[;base64],<payload>`.
+        assert_eq!(
+            read_glb(&tex_glb(&spec("data:image/png;base64".to_string()))).unwrap_err(),
+            GlbError::ExternalUriData(0)
+        );
+        // A URL-encoded payload, with or without a media type.
+        for uri in [
+            "data:image/png,hello%20world",
+            "data:,a%2Fb",
+            "data:text/plain;charset=utf-8,abc",
+        ] {
+            assert_eq!(
+                read_glb(&tex_glb(&spec(uri.to_string()))).unwrap_err(),
+                GlbError::ExternalUriDataEncoding(0),
+                "{uri}"
+            );
+        }
+        // A declared base64 payload that is not base64.
+        for payload in ["!!!!", "A", "AAAAA"] {
+            let uri = format!("data:image/png;base64,{payload}");
+            let error = read_glb(&tex_glb(&spec(uri.clone()))).unwrap_err();
+            assert!(
+                matches!(error, GlbError::ExternalUriDataBase64(0, _)),
+                "{uri}: {error:?}"
+            );
+        }
+        // A type this reader does not decode, refused before the payload is
+        // looked at; KTX2 keeps its own refusal and its own message.
+        for (mime, expected) in [
+            (
+                "image/avif",
+                GlbError::UnsupportedMime(0, "image/avif".to_string()),
+            ),
+            (
+                "text/plain",
+                GlbError::UnsupportedMime(0, "text/plain".to_string()),
+            ),
+            ("image/ktx2", GlbError::Ktx2NeedsTranscode(0)),
+        ] {
+            let uri = data_uri(mime, b"payload");
+            assert_eq!(
+                read_glb(&tex_glb(&spec(uri))).unwrap_err(),
+                expected,
+                "{mime}"
+            );
+        }
+        // No type anywhere: unknown bytes are a format refusal, and the KTX2
+        // identifier is still refused as KTX2 before that.
+        let unknown = format!("data:;base64,{}", STANDARD.encode(b"not an image"));
+        assert_eq!(
+            read_glb(&tex_glb(&spec(unknown))).unwrap_err(),
+            GlbError::ExternalUriDataFormat(0)
+        );
+        let ktx2 = format!("data:;base64,{}", STANDARD.encode(KTX2_IDENTIFIER));
+        assert_eq!(
+            read_glb(&tex_glb(&spec(ktx2))).unwrap_err(),
+            GlbError::Ktx2NeedsTranscode(0)
+        );
+    }
+
+    // A data URI is not a path: the path rules (a `..` segment, a leading
+    // slash, a non-data scheme) do not run on it, and path-shaped text inside
+    // its metadata changes nothing. The scheme is read case-insensitively, as a
+    // URL scheme is.
+    //
+    // MUT:data-uri-path-checked — running `check_external_uri` before the data
+    // branch reds both URIs (the path check sees a scheme and refuses).
+    #[test]
+    fn a_data_uri_is_not_a_path() {
+        let png = png_of(2, 2, 0, |_, _| [1, 2, 3, 255]);
+        let mut uri = String::from("data:image/png;name=../../secret;base64,");
+        uri.push_str(&STANDARD.encode(&png));
+        let model = read_glb(&tex_glb(&TexSpec {
+            uri: Some(uri),
+            uri_mime: false,
+            ..TexSpec::default()
+        }))
+        .unwrap();
+        assert_eq!(
+            model.texture.expect("the data URI is not a path").pixels,
+            [1, 2, 3, 255].repeat(4)
+        );
+        // The scheme is ASCII case-insensitive.
+        let upper = data_uri("image/png", &png).replace("data:", "DATA:");
+        assert!(
+            read_glb(&tex_glb(&TexSpec {
+                uri: Some(upper),
+                uri_mime: false,
+                ..TexSpec::default()
+            }))
+            .is_ok()
+        );
+    }
+
     // The KTX2 identifier: `«KTX 20»\r\n\x1a\n`, twelve bytes. A test constant
     // rather than one the reader exports: the tests below say what a file that
     // starts with it is refused as.
     const KTX2_IDENTIFIER: &[u8] = &[
         0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
+    ];
+
+    // The AVIF fixture's image header: an ISO-BMFF `ftyp` box with the `avif`
+    // major brand and a second `avif` compatible brand (twenty bytes). It is not
+    // a decodable AVIF file — the mime is what the reader refuses — but it is
+    // what a real file starts with, so a reader that sniffed the brand could
+    // answer the same refusal.
+    const AVIF_HEADER: &[u8] = &[
+        0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00,
+        0x00, 0x61, 0x76, 0x69, 0x66,
     ];
 
     /// A `tex_glb` whose `textures` array is written as `textures` — the one
@@ -6425,6 +6941,78 @@ mod tests {
         }
     }
 
+    // An AVIF image is refused by name, and a texture carrying
+    // `EXT_texture_avif` is followed to the image it names rather than drawing
+    // the PNG fallback its base `source` names. The committed fixture is that
+    // shape; the bytes are an ISO-BMFF `ftyp` header, not a decodable AVIF
+    // file — the mime is what is refused, before the bytes, as with KTX2.
+    //
+    // MUT:avif-extension-dropped — dropping the EXT_texture_avif arm decodes the
+    // fallback PNG and reds the fixture; MUT:avif-extension-fallback-first —
+    // preferring `source` over the extension decodes the fallback too;
+    // MUT:avif-mime-read-as-png — mapping image/avif to PNG reds the mime case.
+    #[test]
+    fn an_avif_texture_is_refused_by_name() {
+        let error = read_glb(include_bytes!("../scenes/texture-avif.glb")).unwrap_err();
+        assert_eq!(
+            error,
+            GlbError::UnsupportedMime(0, "image/avif".to_string())
+        );
+        let message = error.to_string();
+        assert!(message.contains("AVIF"), "{message}");
+        assert!(message.contains("dav1d/libaom"), "{message}");
+        assert!(message.contains("KTX2"), "{message}");
+        // A plain image/avif with no extension is the same refusal.
+        let spec = TexSpec {
+            mime: "image/avif",
+            ..TexSpec::default()
+        };
+        assert_eq!(
+            read_glb(&tex_glb(&spec)).unwrap_err(),
+            GlbError::UnsupportedMime(0, "image/avif".to_string())
+        );
+        // The extension only names an image: when it names a PNG the PNG is
+        // decoded, whatever the base source names.
+        let spec = TexSpec {
+            images: vec![
+                AVIF_HEADER.to_vec(),
+                png_of(2, 2, 0, |_, _| [0, 255, 0, 255]),
+            ],
+            image_mimes: Some(vec!["image/avif", "image/png"]),
+            ..TexSpec::default()
+        };
+        let bytes = tex_glb_with_textures(
+            &spec,
+            r#"[{"sampler":0,"source":0,"extensions":{"EXT_texture_avif":{"source":1}}}]"#,
+        );
+        let texture = read_glb(&bytes).unwrap().texture.unwrap();
+        assert_eq!(texture.pixels, [0, 255, 0, 255].repeat(4));
+        // Malformed shapes are refused by name.
+        let spec = TexSpec {
+            images: vec![
+                png_of(2, 2, 0, |_, _| [9, 9, 9, 255]),
+                png_of(2, 2, 0, |_, _| [8, 8, 8, 255]),
+            ],
+            ..TexSpec::default()
+        };
+        for (textures, expected) in [
+            (
+                r#"[{"source":0,"extensions":{"EXT_texture_avif":7}}]"#,
+                GlbError::Malformed("EXT_texture_avif"),
+            ),
+            (
+                r#"[{"source":0,"extensions":{"EXT_texture_avif":{"source":"0"}}}]"#,
+                GlbError::Malformed("EXT_texture_avif.source"),
+            ),
+            (
+                r#"[{"source":0,"extensions":{"EXT_texture_avif":{}}}]"#,
+                GlbError::ImageSource(0),
+            ),
+        ] {
+            let bytes = tex_glb_with_textures(&spec, textures);
+            assert_eq!(read_glb(&bytes).unwrap_err(), expected, "{textures}");
+        }
+    }
     // A KTX2 image is refused by name wherever a file can say so: the embedded
     // `mimeType`, a `uri` image that declares it (at parse time, before any
     // fetch), and fetched bytes that start with the KTX2 identifier. The
@@ -6457,7 +7045,7 @@ mod tests {
         // A uri image that declares image/ktx2 is refused at parse time: the
         // bytes could not change the answer.
         let spec = TexSpec {
-            uri: Some("albedo.ktx2"),
+            uri: Some("albedo.ktx2".to_string()),
             mime: "image/ktx2",
             ..TexSpec::default()
         };
@@ -6468,7 +7056,7 @@ mod tests {
         // Fetched bytes that start with the identifier, no declared mime: the
         // bytes decide and they name the reason.
         let mut model = read_glb(&tex_glb(&TexSpec {
-            uri: Some("albedo.ktx2"),
+            uri: Some("albedo.ktx2".to_string()),
             uri_mime: false,
             ..TexSpec::default()
         }))
@@ -6482,7 +7070,7 @@ mod tests {
         // to the unknown-format refusal instead (the fixture never matches by
         // accident on its first bytes alone).
         let mut model = read_glb(&tex_glb(&TexSpec {
-            uri: Some("albedo.ktx2"),
+            uri: Some("albedo.ktx2".to_string()),
             uri_mime: false,
             ..TexSpec::default()
         }))
