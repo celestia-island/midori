@@ -46,6 +46,16 @@ zune-jpeg = "^0.5"
 # animated WebP. See `gltf::decode_webp_rgba8` and `GlbError::Ktx2NeedsTranscode`.
 image-webp = "^0.2"
 
+# A glb's AVIFs — the `image/avif` mimeType, the bytes a `uri` file sniffs as,
+# and the image an `EXT_texture_avif` texture names — decoded to RGBA8 inside
+# the component. `avif-rust` is pure Rust (MIT) and carries its own AVIF
+# (ISO-BMFF) container reader and AV1 still-image decoder, so the
+# `wasm32-wasip2` closure stays free of bindgen and of a C/C++ dav1d/libaom.
+# It is an experimental decoder: the upstream suite checks it against an
+# FFmpeg oracle (dav1d/libaom), not byte for byte. What it does not read, this
+# reader refuses by name; see `gltf::decode_avif_rgba8`.
+avif-rust = "0.3"
+
 # A glTF image may be a `data:` URI (RFC 2397) whose payload is base64 —
 # what exporters and hand-written scenes write instead of a file. `base64` is
 # pure Rust, MIT OR Apache-2.0 (both on `deny.toml`'s allow-list), and has no
