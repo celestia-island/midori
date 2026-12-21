@@ -84,7 +84,7 @@ tairitsu-vdom = { git = "https://github.com/celestia-island/tairitsu", branch = 
 # The native renderer's maths, to check this crate's against it rather than
 # against a hand-typed expansion of the same formula (the first cut of the euler
 # test copied the implementation and agreed with itself).
-glam = { version = "0.30", default-features = false, features = ["std"] }
+glam = { version = "^0.30", default-features = false, features = ["std"] }
 [package.metadata.tairitsu]
 app-name = "midori web"
 

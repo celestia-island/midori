@@ -22,7 +22,7 @@ midori-plugin = { workspace = true }
 # getrandom needs to reach a browser's own entropy, and it is what lets this
 # crate build for the web at all — measured: without it, `cargo check --target
 # wasm32-unknown-unknown` stops here and nowhere else.
-getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom = { version = "^0.4", features = ["wasm_js"] }
 hmac = "0.12"
 schemars = "0.8"
 serde = { workspace = true }
