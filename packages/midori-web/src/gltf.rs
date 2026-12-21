@@ -6241,6 +6241,53 @@ mod tests {
     // all three formats; MUT:data-uri-decoders-shared — mapping every type to
     // PNG reds the JPEG and WebP cases.
     #[test]
+    /// The engine demands canonical padding: a payload with the padding
+    /// stripped is refused by name, not silently accepted (the PR's honest
+    /// boundary; the mut seat measured an indifferent engine surviving).
+    ///
+    /// MUT:data-uri-padding-indifferent — switching to an indifferent engine
+    /// reds the refusal assertion.
+    #[test]
+    fn a_data_uri_without_canonical_padding_is_refused_by_name() {
+        use base64::engine::general_purpose::STANDARD;
+        let unpadded = STANDARD.encode(WEBP_4X4);
+        let unpadded = unpadded.trim_end_matches('=');
+        let spec = TexSpec {
+            images: vec![WEBP_4X4.to_vec()],
+            uri: Some(format!("data:image/png;base64,{unpadded}")),
+            uri_mime: false,
+            ..TexSpec::default()
+        };
+        let problem = read_glb(&tex_glb(&spec)).unwrap_err();
+        assert!(
+            matches!(problem, GlbError::ExternalUriDataBase64(_, _)),
+            "a payload without canonical padding is refused by name: {problem}"
+        );
+    }
+
+    /// A repeated `;base64` flag is idempotent: the payload decodes exactly
+    /// once (the mut seat measured double-decoding surviving the suite).
+    ///
+    /// MUT:data-uri-double-flag-double-decodes — treating the second flag as
+    /// another layer reds the decoded-pixels assertion.
+    #[test]
+    fn a_repeated_base64_flag_decodes_the_payload_once() {
+        use base64::engine::general_purpose::STANDARD;
+        let spec = TexSpec {
+            images: vec![png_of(2, 2, 0, |_, _| [1, 2, 3, 255])],
+            uri: Some(format!(
+                "data:image/png;base64;base64,{}",
+                STANDARD.encode(png_of(2, 2, 0, |_, _| [1, 2, 3, 255]))
+            )),
+            uri_mime: false,
+            ..TexSpec::default()
+        };
+        let model = read_glb(&tex_glb(&spec)).unwrap();
+        let texture = model.texture.expect("the double flag decodes once");
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(&texture.pixels[..8], &[1, 2, 3, 255, 1, 2, 3, 255]);
+    }
+
     fn a_data_uri_with_a_base64_payload_decodes_every_image_format() {
         let png = png_of(2, 2, 0, |x, y| {
             if x == y {
