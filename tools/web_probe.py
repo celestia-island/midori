@@ -27,19 +27,19 @@ clear it).
 Browser instance discipline (workspace rule 10.6). The rule says a browser
 lane probes an already-running CDP endpoint (`/json/version`) and reuses it
 before starting an instance, and that an instance it must start gets a fixed
-persistent profile and a fixed port. Against shirabe 0.3.0, the version this
-lane pins:
+persistent profile and a fixed port. What the installed shirabe supports:
 
-- **Persistent profile: available.** 0.3.0 reads `SHIRABE_PROFILE_DIR` and
-  passes `--user-data-dir`, so the probe sets it (`--profile-dir`, default
-  `target/web-probe-profile` beside the dist) and consecutive runs share one
-  browser profile instead of starting from a scratch one. A rejected value
-  (shirabe refuses unknown `owner kind`s) fails the child, which surfaces as
-  the usual health-check timeout.
-- **No CDP reuse yet.** `shirabe debug --help` in 0.3.0 still has only
+- **Persistent profile: used when the binary supports it.** 0.3.0 reads
+  `SHIRABE_PROFILE_DIR` and passes `--user-data-dir`, so the probe exports it
+  (`--profile-dir`, default `<cache>/midori/web-probe-profile-<dist name>`).
+  Older releases ignore the variable rather than refusing it, so the lane runs
+  the same either way; the profile is simply not kept. A malformed value on a
+  0.3.0 binary does not fail the health check: `/health` answers, the refusal
+  shows up on `/navigate` as 503, and this probe surfaces it after retrying.
+- **No CDP reuse yet.** `shirabe debug --help` in 0.3.0 still offers only
   `--port`, `--url` and `--proxy`; `/json/version` is used only to send
   `Browser.close`, and the debug HTTP API is shirabe's own surface, not CDP.
-  Reusing an existing CDP endpoint remains an upstream gap.
+  Reusing an already-running endpoint remains an upstream gap.
 - The debug API port stays a free port unless `--port` pins it. Several
   probes share a host and shirabe keeps a machine-wide tab lease for the same
   reason: two probes on one fixed port would collide and turn a shared host
@@ -60,6 +60,7 @@ Exit codes: 0 the cube is on the canvas and the loop runs, 1 not, 2 could not ru
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import functools
 import http.server
 import json
@@ -632,31 +633,55 @@ def selftest() -> int:
         return EXIT_ENV
 
     # The persistent-profile seam (rule 10.6): the child must carry the profile
-    # directory in its environment, and a caller that names none must still get a
-    # profile beside its dist rather than an unset variable.
+    # directory in its environment, the default must stay out of the served dist
+    # (and out of the cargo target tree), and the wiring in `main` must actually
+    # pass it — a deleted `env=` argument is invisible to a table test, so the
+    # source is pinned the way the centre block is pinned above.
     #
     # MUT:probe-profile-not-exported — dropping the env entry reds the first case;
     # MUT:probe-profile-default-lost — returning None for the default reds the
-    # second.
+    # second; MUT:probe-profile-wiring-dropped — deleting the `env=` argument
+    # reds the source pin; MUT:probe-profile-parent-env-lost — building the
+    # child env from `base_env or {}` reds the PATH case.
     checks += 1
     env = probe_child_env('/tmp/probe-profile', base_env={})
     if env.get('SHIRABE_PROFILE_DIR') != '/tmp/probe-profile':
-        print('selftest: the child environment carries the profile directory', file=sys.stderr)
+        print("selftest: the child environment carries the profile directory", file=sys.stderr)
         return EXIT_ENV
-    checks += 1
-    default = probe_profile_dir(None, '/tmp/dist-web/index.html')
-    if default != os.path.abspath('/tmp/dist-web/web-probe-profile'):
-        print(f'selftest: the default profile sits beside the dist: {default}', file=sys.stderr)
-        return EXIT_ENV
-    checks += 1
-    explicit = probe_profile_dir('/tmp/pinned', '/tmp/dist-web/index.html')
-    if explicit != os.path.abspath('/tmp/pinned'):
-        print(f'selftest: an explicit profile directory wins: {explicit}', file=sys.stderr)
-        return EXIT_ENV
+    # The parent environment survives: the child needs PATH to find shirabe.
     checks += 1
     kept = probe_child_env('/tmp/probe-profile', base_env={'PATH': '/bin'})
     if kept.get('PATH') != '/bin':
-        print('selftest: the child environment keeps the parent environment', file=sys.stderr)
+        print("selftest: the child environment keeps the parent environment", file=sys.stderr)
+        return EXIT_ENV
+    # A directory-shaped dist (the only shape `--dist` accepts) defaults to the
+    # cache, never inside the dist it serves.
+    checks += 1
+    cached = probe_profile_dir(None, '/tmp/dist-web')
+    if os.path.basename(cached) != 'web-probe-profile-dist-web' or '/tmp/dist-web' in cached:
+        print(f'selftest: the default profile stays out of the dist: {cached}', file=sys.stderr)
+        return EXIT_ENV
+    checks += 1
+    explicit = probe_profile_dir('/tmp/pinned', '/tmp/dist-web')
+    if explicit != os.path.abspath('/tmp/pinned'):
+        print(f'selftest: an explicit profile directory wins: {explicit}', file=sys.stderr)
+        return EXIT_ENV
+    # The wiring is source-pinned: a table test cannot see `main` dropping the
+    # argument (the deleted-centre-block lesson, above).
+    checks += 1
+    own_source = Path(__file__).read_text(encoding="utf-8")
+    # The pin's own text contains the call once, so the real wiring makes two:
+    # a deleted `env=` line drops the count to one and this check fails.
+    if own_source.count("env=probe_child_env(profile_dir)") != 2:
+        print("selftest: main hands the child its profile environment", file=sys.stderr)
+        return EXIT_ENV
+    checks += 1
+    if own_source.count("probe_profile_dir(args.profile_dir, dist)") != 2:
+        print("selftest: main passes the resolved dist to the profile helper", file=sys.stderr)
+        return EXIT_ENV
+    checks += 1
+    if own_source.count("return os.path.abspath(explicit)") != 2:
+        print("selftest: an explicit profile directory is made absolute", file=sys.stderr)
         return EXIT_ENV
 
     # The dist server's scene replacement: a real throwaway directory and the
@@ -754,12 +779,19 @@ def selftest() -> int:
 def probe_profile_dir(explicit, dist):
     """The persistent browser profile the child keeps across probe runs.
 
-    `--profile-dir` wins; otherwise it sits beside the dist, so one dist
-    (one component) keeps one profile while another dist keeps its own.
+    `--profile-dir` wins. Otherwise the profile lives in the user's cache
+    directory keyed by the dist's own name: inside the dist would hand the
+    profile to the page the probe serves (same origin, cookies and storage
+    readable), and beside it inside `target/` would let `cargo clean` delete
+    the very thing a "persistent" profile is for.
     """
     if explicit:
         return os.path.abspath(explicit)
-    return os.path.abspath(os.path.join(os.path.dirname(dist), "web-probe-profile"))
+    dist = os.path.abspath(dist)
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache"
+    )
+    return os.path.join(cache, "midori", "web-probe-profile-" + os.path.basename(dist))
 
 
 def probe_child_env(profile_dir, base_env=None):
@@ -1047,7 +1079,8 @@ def main() -> int:
         "--profile-dir",
         help="SHIRABE_PROFILE_DIR for the child browser (shirabe >= 0.3.0); "
         "a persistent profile shared by consecutive runs, default: "
-        "<dist>/../web-probe-profile",
+        "$XDG_CACHE_HOME/midori/web-probe-profile-<dist name> "
+        "(or ~/.cache/...), never inside the dist it serves",
     )
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument(
@@ -1137,10 +1170,10 @@ def main() -> int:
     debug_port = args.port or free_port()
     base = f"http://127.0.0.1:{debug_port}"
     # Rule 10.6's first step, printed so the gap is visible in every run: a CDP
-    # endpoint that is already up cannot be reused by shirabe 0.2.2, so the
-    # probe records what it found and starts its own browser below.
+    # endpoint that is already up cannot be reused by shirabe 0.3.0 either, so
+    # the probe records what it found and starts its own browser below.
     print(cdp_probe_line(args.cdp_port, cdp_version(args.cdp_port)), file=sys.stderr)
-    profile_dir = probe_profile_dir(args.profile_dir, args.dist)
+    profile_dir = probe_profile_dir(args.profile_dir, dist)
     browser = subprocess.Popen(
         [args.shirabe_bin, "debug", "--port", str(debug_port)],
         stdout=subprocess.DEVNULL,
