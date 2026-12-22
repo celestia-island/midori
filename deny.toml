@@ -8,7 +8,12 @@ all-features = true
 [advisories]
 # 共享 advisory 库（与家族各仓同值）：任务级 CARGO_HOME 下 cargo-deny 默认会去联网拉取，
 # 指到这里可离线复跑。漏洞（vulnerability）默认即拒，无需声明。
-db-path = "~/.cargo/advisory-db"
+# cargo-deny treats db-path as the PARENT directory and looks for
+# advisory-db-<url-hash>/ inside it. Pointing it at a checkout itself made the
+# tool fail with "failed to get 'FETCH_HEAD' metadata" (observed with cargo-deny
+# 0.20.2 offline) instead of reading a database. advisory-dbs/ is the layout
+# cargo-deny maintains itself.
+db-path = "~/.cargo/advisory-dbs"
 # unmaintained / unsound 取**作用域**（all / workspace / transitive / none），不是严重度。
 unmaintained = "workspace"
 unsound = "workspace"
