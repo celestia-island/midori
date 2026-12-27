@@ -164,4 +164,41 @@ cliente dice que ha terminado, y entonces la ventana se cierra. Un anfitrión qu
 prefiera usar un transporte HTTP o websocket implementa el mismo bucle; nada en
 los verbos cambia.
 
+## La cara HTTP
+
+El mismo wire responde también en un escucha HTTP/1.1 mínimo, para los
+conectores que abren una conexión por llamada: `midori run --serve-mcp-http
+127.0.0.1:3024`, junto a `--serve-mcp` o en su lugar. Las dos caras comparten
+la misma escena, y cada una guarda un servidor propio. Una llamada es un
+`POST /mcp` cuyo cuerpo es exactamente un objeto JSON-RPC, y la respuesta es
+un objeto JSON, `Content-Type: application/json` — nunca un flujo de eventos,
+así que un cliente que lee `resp.json()` no necesita nada más. Un mensaje que
+no pide respuesta se responde con `204` y sin cuerpo; `GET /health` responde
+`200` para una sonda de arranque; cualquier otro método en `/mcp` es `405`;
+cualquier otra ruta es `404`; una solicitud que no se puede analizar es
+`400`; un cuerpo mayor de 8 MiB es `413`. El cuerpo se lee solo por su
+`Content-Length`.
+
+El escucha acepta solo direcciones loopback, y este primer corte no toma
+ninguna credencial: es para los conectores de esta máquina. Una dirección que
+no es loopback se rechaza antes de que se abra la ventana.
+
+Un proceso es un servidor, mientras viva el escucha, y eso es lo que hace que
+dos eras se comporten en una cara de POST sin relación entre sí. Un conector
+que abre con `initialize` pone *toda la cara* en la semántica más vieja, la del
+apretón de manos, y cada POST posterior se sirve así — la era se queda fija, y
+ningún POST en esta cara lleva el `_meta` que diría otra cosa. Para el único
+consumidor loopback para el que existe esta cara, esa es la forma correcta. El
+precio es `object.destroy`. La semántica vieja interrumpe con una pregunta el
+verbo que necesita el acuerdo de una persona, y en esta cara la pregunta *es*
+la respuesta: el POST que llamó al verbo se responde con una petición
+`elicitation/create` — un objeto que lleva `method` y no lleva `result`. Un
+conector sin estado — un POST, una respuesta leída — no puede llevar la
+confirmación a término, y un cliente que lee `result` tomará la pregunta por
+un éxito; un conector que nunca dijo que puede preguntar se rechaza sin más.
+Un cliente que hace lo contrario — enviar la pregunta como la respuesta
+JSON-RPC del siguiente POST — sí lleva el verbo a término: el wire liquida una
+respuesta que llega en un POST posterior igual que una que llega en la misma
+conexión.
+
 Véase también: [la línea de comandos](cli.md) · [arquitectura](architecture.md)

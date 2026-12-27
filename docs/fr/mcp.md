@@ -167,4 +167,41 @@ le client dit qu'il a fini, et la fenêtre se ferme alors. Un hôte qui préfèr
 transport HTTP ou websocket implémente la même boucle ; rien dans les verbes ne
 change.
 
+## La face HTTP
+
+Le même wire répond aussi sur un écouteur HTTP/1.1 minimal, pour les
+connecteurs qui ouvrent une connexion par appel : `midori run --serve-mcp-http
+127.0.0.1:3024`, avec `--serve-mcp` ou à sa place. Les deux faces partagent la
+même scène, et chacune garde un serveur à elle. Un appel est un `POST /mcp`
+dont le corps est exactement un objet JSON-RPC, et la réponse est un objet
+JSON, `Content-Type: application/json` — jamais un flux d'événements, si bien
+qu'un client qui lit `resp.json()` n'a besoin de rien d'autre. Un message qui
+ne demande pas de réponse reçoit `204` sans corps ; `GET /health` répond
+`200` à une sonde de démarrage ; toute autre méthode sur `/mcp` est `405` ;
+tout autre chemin est `404` ; une requête impossible à analyser est `400` ;
+un corps de plus de 8 Mio est `413`. Le corps n'est lu que par son
+`Content-Length`.
+
+L'écouteur n'accepte que des adresses loopback, et ce premier tranchant ne
+prend aucun identifiant : il est pour les connecteurs de cette machine. Une
+adresse qui n'est pas loopback est refusée avant que la fenêtre s'ouvre.
+
+Un processus est un serveur, tant que l'écouteur vit, et c'est ce qui fait que
+deux ères se comportent sur une face de POST sans lien entre eux. Un connecteur
+qui ouvre avec `initialize` met *toute la face* sur la sémantique plus ancienne,
+celle de la poignée de main, et chaque POST suivant est servi ainsi — l'ère
+reste collée, et aucun POST sur cette face ne porte le `_meta` qui dirait autre
+chose. Pour l'unique consommateur loopback pour qui cette face existe, c'est la
+bonne forme. Le prix est `object.destroy`. La sémantique ancienne interrompt par une
+question le verbe qui exige l'accord d'une personne, et sur cette face la
+question *est* la réponse : le POST qui a appelé le verbe reçoit pour réponse
+une requête `elicitation/create` — un objet qui porte un `method` et pas de
+`result`. Un connecteur sans état — un POST, une réponse lue — ne peut mener
+la confirmation à son terme, et un client qui lit `result` prendra la question
+pour un succès ; un connecteur qui n'a jamais dit qu'il pouvait demander est
+refusé net. Un client qui fait l'inverse — renvoyer la question comme réponse
+JSON-RPC du POST suivant — mène bien le verbe à son terme : le wire conclude
+une réponse arrivée dans un POST ultérieur comme il conclut une réponse arrivée
+sur la même connexion.
+
 Voir aussi : [la ligne de commande](cli.md) · [architecture](architecture.md)
