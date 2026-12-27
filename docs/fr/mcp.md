@@ -171,7 +171,7 @@ change.
 
 Le même wire répond aussi sur un écouteur HTTP/1.1 minimal, pour les
 connecteurs qui ouvrent une connexion par appel : `midori run --serve-mcp-http
-127.0.0.1:3023`, avec `--serve-mcp` ou à sa place. Les deux faces partagent la
+127.0.0.1:3024`, avec `--serve-mcp` ou à sa place. Les deux faces partagent la
 même scène, et chacune garde un serveur à elle. Un appel est un `POST /mcp`
 dont le corps est exactement un objet JSON-RPC, et la réponse est un objet
 JSON, `Content-Type: application/json` — jamais un flux d'événements, si bien
@@ -192,9 +192,16 @@ qui ouvre avec `initialize` met *toute la face* sur la sémantique plus ancienne
 celle de la poignée de main, et chaque POST suivant est servi ainsi — l'ère
 reste collée, et aucun POST sur cette face ne porte le `_meta` qui dirait autre
 chose. Pour l'unique consommateur loopback pour qui cette face existe, c'est la
-bonne forme. Le prix est `object.destroy` : sur la sémantique ancienne la
-question est une requête sur la même connexion, à laquelle aucun POST suivant
-ne peut répondre, si bien qu'un connecteur entré par la poignée de main ne peut jamais
-mener ce verbe à son terme.
+bonne forme. Le prix est `object.destroy`. La sémantique ancienne interrompt par une
+question le verbe qui exige l'accord d'une personne, et sur cette face la
+question *est* la réponse : le POST qui a appelé le verbe reçoit pour réponse
+une requête `elicitation/create` — un objet qui porte un `method` et pas de
+`result`. Un connecteur sans état — un POST, une réponse lue — ne peut mener
+la confirmation à son terme, et un client qui lit `result` prendra la question
+pour un succès ; un connecteur qui n'a jamais dit qu'il pouvait demander est
+refusé net. Un client qui fait l'inverse — renvoyer la question comme réponse
+JSON-RPC du POST suivant — mène bien le verbe à son terme : le wire conclude
+une réponse arrivée dans un POST ultérieur comme il conclut une réponse arrivée
+sur la même connexion.
 
 Voir aussi : [la ligne de commande](cli.md) · [architecture](architecture.md)

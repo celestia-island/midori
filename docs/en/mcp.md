@@ -157,7 +157,7 @@ changes.
 ## The HTTP face
 
 The same wire answers on a minimal HTTP/1.1 listener too, for the connectors
-that open one connection per call: `midori run --serve-mcp-http 127.0.0.1:3023`,
+that open one connection per call: `midori run --serve-mcp-http 127.0.0.1:3024`,
 beside `--serve-mcp` or instead of it. The two faces share the one scene, and
 each keeps a server of its own. A call is one `POST /mcp` whose body is exactly
 one JSON-RPC object, and the answer is one JSON object, `Content-Type:
@@ -178,8 +178,15 @@ makes two eras behave on a face of unrelated POSTs. A connector that opens with
 every later POST is served that way — the era is sticky, and no POST on this
 face carries the `_meta` that would say otherwise. For the single loopback
 consumer this face exists for, that is the right shape. The price is
-`object.destroy`: on the older semantics the question is a request on the same
-connection, which no later POST can answer, so a connector that handshakes its
-way in can never carry that verb out.
+`object.destroy`. The older semantics interrupt a verb that needs a person's
+agreement with a question, and over this face the question *is* the answer: the
+POST that called the verb is answered with an `elicitation/create` request —
+an object that carries a `method` and no `result`. A stateless connector, one
+POST and one response read, cannot complete the confirmation, and one that
+reads `result` will take the question for a success; a connector that never
+said it can ask is refused outright instead. A client that does the reverse —
+sending the question on as the next POST's JSON-RPC response — does complete
+the verb: the wire settles an answer arriving in a later POST the same way it
+settles one arriving on the same connection.
 
 See also: [the command line](cli.md) · [architecture](architecture.md)

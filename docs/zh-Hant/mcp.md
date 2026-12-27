@@ -138,7 +138,7 @@ pub const PROTOCOL_REVISION: &str = "2026-07-28";
 ## HTTP 面
 
 同一條 wire 也在一個最小的 HTTP/1.1 監聽器上應答，服務於每次呼叫開一條連線的連接器：
-`midori run --serve-mcp-http 127.0.0.1:3023`，與 `--serve-mcp` 同開或取代它。兩個面共享
+`midori run --serve-mcp-http 127.0.0.1:3024`，與 `--serve-mcp` 同開或取代它。兩個面共享
 同一個場景，各自持有一個自己的協定伺服器。一次呼叫就是一個 `POST /mcp`，請求主體恰好是
 一個 JSON-RPC 物件，答案是單一 JSON 物件、`Content-Type: application/json`——絕不是
 事件流，所以讀 `resp.json()` 的用戶端不需要任何別的東西。不要求回答的訊息以 `204`
@@ -152,8 +152,11 @@ pub const PROTOCOL_REVISION: &str = "2026-07-28";
 一個行程就是一個伺服器，與監聽器同壽命——這正是讓兩個時代在一堆互不相關的 POST 上
 各安其位的東西。以 `initialize` 開場的連接器把*整個面*放到較舊的、基於握手的語意上，
 此後的每個 POST 都按這種方式服務——時代是黏的，而這個面上的任何 POST 都不帶會說反話的
-`_meta`。對這片面所服務的那個單一 loopback 消費者，這是對的形狀。代價是 `object.destroy`：
-在較舊的語意下，問題是一條連線上的一個請求，之後的任何 POST 都無法回答它，所以以握手
-進場的連接器永遠無法把那個動詞做完。
+`_meta`。對這片面所服務的那個單一 loopback 消費者，這是對的形狀。代價是 `object.destroy`。較舊的語意會用一個問題打斷需要本人同意的動詞，而在這個面上
+問題*就是*應答：呼叫那個動詞的 POST 被用一個 `elicitation/create` 請求回答——一個帶
+`method` 而沒有 `result` 的物件。無狀態連接器（一次 POST、讀一個回應、不讀請求物件）
+無法完成確認，讀 `result` 的用戶端會把問題當成成功；從未聲明自己能提問的連接器則被
+直接拒絕。反過來做的用戶端——把那個問題作為下一個 POST 的 JSON-RPC 回應送回——確實
+能把動詞做完：wire 結算後到的答案，與結算同一條連線上到的答案方式相同。
 
 另見：[命令列](cli.md) · [架構](architecture.md)

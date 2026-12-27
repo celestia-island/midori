@@ -168,7 +168,7 @@ los verbos cambia.
 
 El mismo wire responde también en un escucha HTTP/1.1 mínimo, para los
 conectores que abren una conexión por llamada: `midori run --serve-mcp-http
-127.0.0.1:3023`, junto a `--serve-mcp` o en su lugar. Las dos caras comparten
+127.0.0.1:3024`, junto a `--serve-mcp` o en su lugar. Las dos caras comparten
 la misma escena, y cada una guarda un servidor propio. Una llamada es un
 `POST /mcp` cuyo cuerpo es exactamente un objeto JSON-RPC, y la respuesta es
 un objeto JSON, `Content-Type: application/json` — nunca un flujo de eventos,
@@ -189,8 +189,16 @@ que abre con `initialize` pone *toda la cara* en la semántica más vieja, la de
 apretón de manos, y cada POST posterior se sirve así — la era se queda fija, y
 ningún POST en esta cara lleva el `_meta` que diría otra cosa. Para el único
 consumidor loopback para el que existe esta cara, esa es la forma correcta. El
-precio es `object.destroy`: en la semántica vieja la pregunta es una petición
-en la misma conexión, que ningún POST posterior puede contestar, así que un
-conector que entra apretando manos nunca puede llevar ese verbo a término.
+precio es `object.destroy`. La semántica vieja interrumpe con una pregunta el
+verbo que necesita el acuerdo de una persona, y en esta cara la pregunta *es*
+la respuesta: el POST que llamó al verbo se responde con una petición
+`elicitation/create` — un objeto que lleva `method` y no lleva `result`. Un
+conector sin estado — un POST, una respuesta leída — no puede llevar la
+confirmación a término, y un cliente que lee `result` tomará la pregunta por
+un éxito; un conector que nunca dijo que puede preguntar se rechaza sin más.
+Un cliente que hace lo contrario — enviar la pregunta como la respuesta
+JSON-RPC del siguiente POST — sí lleva el verbo a término: el wire liquida una
+respuesta que llega en un POST posterior igual que una que llega en la misma
+conexión.
 
 Véase también: [la línea de comandos](cli.md) · [arquitectura](architecture.md)
