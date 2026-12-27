@@ -1,4 +1,5 @@
-//! The object-level tool surface: ten tools over a scene document.
+//! The object-level tool surface: ten verbs over a scene document, and one
+//! that photographs it.
 //!
 //! A model that can read a scene can describe it; a model that can *change* it
 //! needs a different thing — a small, closed set of verbs with typed arguments,
@@ -11,9 +12,9 @@
 //!
 //! | verb | what it does |
 //! |---|---|
-//! | `scene.describe` | the scene's id, revision, digest, camera and object count |
+//! | `scene.describe` | the scene's id, revision, digest, cameras and object count |
 //! | `object.get` | one object, by id |
-//! | `object.query` | objects filtered by kind and one config field |
+//! | `object.query` | objects filtered by id, kind and one config field |
 //! | `scene.diff` | what changed between two revisions |
 //! | `object.spawn` | a node from a kind, a config and a transform |
 //! | `object.update` | a patch to one object, against an expected revision |
@@ -21,6 +22,12 @@
 //! | `object.destroy` | a tombstone, but only with a confirmation |
 //! | `scene.transaction` | several operations, all or none, one revision |
 //! | `scene.history` | list, undo, redo — one revision at a time |
+//!
+//! `scene.shot` stands beside them. It changes nothing and needs no
+//! revision; what it needs is a renderer, and this crate still works on
+//! documents alone — the picture comes from whoever opened the scene, which
+//! wires a [`ShotShooter`]. Without one the verb refuses rather than
+//! pretends.
 //!
 //! Four rules make it safe to hand to a model:
 //!
@@ -115,6 +122,9 @@ pub struct GetArgs {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryArgs {
+    /// Only this object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Only objects of this kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -296,6 +306,34 @@ pub struct HistoryArgs {
     pub op: String,
 }
 
+/// What a shot may be asked for.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShotArgs {
+    /// Which `[[cameras]]` entry to shoot. Left out means the scene's own
+    /// window camera, at the window's size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    /// The instant to shoot, in seconds from the start of the timeline. Left
+    /// out means the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<f64>,
+    /// The digest the caller read most recently; refuses when the document is
+    /// no longer the one that was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_digest: Option<String>,
+    /// The name the PNG is written under, as one file beside the scene. Left
+    /// out means `shot-<at>.png`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_path: Option<String>,
+    /// Put the picture itself in the answer, as `png_b64`. Left out, the
+    /// answer carries only the digest and where the file stands — a session
+    /// that reads a scene does not need every picture of it in the
+    /// transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<bool>,
+}
+
 /// Why a tool refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolError {
@@ -349,6 +387,38 @@ pub enum ToolError {
         /// The most one transaction may carry.
         max: usize,
     },
+    /// No camera carries that id.
+    NoSuchCamera {
+        /// The id that was asked for.
+        id: String,
+        /// The ids the scene does carry, so the caller can correct itself.
+        available: Vec<String>,
+    },
+    /// The time a shot is taken at cannot pin a clock.
+    UnpinnedTime {
+        /// What was wrong.
+        why: String,
+    },
+    /// A shot named a digest the scene is no longer at.
+    StaleDigest {
+        /// The digest the caller shot against.
+        expected: String,
+        /// The digest the scene is at.
+        current: String,
+    },
+    /// The name a shot is written under cannot name one file beside the
+    /// scene.
+    BadOutPath {
+        /// What was wrong.
+        why: String,
+    },
+    /// A shot needs a renderer, and this scene was opened without one.
+    NoShooter,
+    /// The renderer could not take the shot.
+    ShotFailed {
+        /// What went wrong, in the renderer's own words.
+        why: String,
+    },
 }
 
 impl fmt::Display for ToolError {
@@ -378,6 +448,34 @@ impl fmt::Display for ToolError {
             Self::TooManyOperations { count, max } => {
                 write!(f, "{count} operations in one transaction; at most {max}")
             }
+            Self::NoSuchCamera { id, available } => {
+                write!(f, "no camera has id `{id}`")?;
+                if available.is_empty() {
+                    write!(
+                        f,
+                        ": this scene names no `[[cameras]]` entry, so only the window camera \\
+                         can be shot — call again without `camera`"
+                    )
+                } else {
+                    write!(
+                        f,
+                        ": the `[[cameras]]` entries are {}",
+                        available.join(", ")
+                    )
+                }
+            }
+            Self::UnpinnedTime { why } => write!(f, "the shot cannot be pinned to a time: {why}"),
+            Self::StaleDigest { expected, current } => write!(
+                f,
+                "expected the document to hash {expected}, but it hashes {current}: re-read it \\
+                 (`scene.describe`) and try again"
+            ),
+            Self::BadOutPath { why } => write!(f, "the shot's file name cannot be used: {why}"),
+            Self::NoShooter => write!(
+                f,
+                "a shot needs a renderer, and this scene was opened without one"
+            ),
+            Self::ShotFailed { why } => write!(f, "the shot could not be taken: {why}"),
         }
     }
 }
@@ -449,7 +547,7 @@ pub const MAX_TRANSACTION_OPS: usize = 20;
 /// The default number of objects one query returns.
 pub const DEFAULT_QUERY_LIMIT: usize = 50;
 
-/// The ten verbs, each with a schema derived from its argument type.
+/// The verbs, each with a schema derived from its argument type.
 pub fn tools() -> Vec<ToolSpec> {
     fn spec<T: JsonSchema>(name: &str, description: &str, annotations: Annotations) -> ToolSpec {
         ToolSpec {
@@ -511,6 +609,11 @@ pub fn tools() -> Vec<ToolSpec> {
             "List the revisions, undo one, or redo one.",
             Annotations::changing(),
         ),
+        spec::<ShotArgs>(
+            "scene.shot",
+            "One picture of the scene as it stands: its digest and where the PNG stands, or the picture itself with `inline`. Needs a renderer on the server.",
+            Annotations::reading(),
+        ),
     ]
 }
 
@@ -521,6 +624,42 @@ pub fn tools() -> Vec<ToolSpec> {
 /// of the plugin that raised it. The caller captures the registry and the
 /// scene's directory; this crate never sees either.
 pub type Checker = Arc<dyn Fn(&SceneDocument) -> Vec<SceneIssue> + Send + Sync>;
+
+/// One picture of the scene: the PNG's bytes, its size, and where it stands.
+#[derive(Debug)]
+pub struct ShotImage {
+    /// The PNG, as written.
+    pub png: Vec<u8>,
+    /// The picture's width, in pixels.
+    pub width: u32,
+    /// The picture's height, in pixels.
+    pub height: u32,
+    /// The file the picture stands in — the path the answer's `out_path`
+    /// names.
+    pub out_path: String,
+}
+
+/// Renders one frame of a scene document.
+///
+/// The verbs work on the document; this is the one thing they cannot do
+/// alone. Whoever opens the scene with a renderer wires it here (see
+/// [`SceneState::set_shooter`]); without one, `scene.shot` refuses rather
+/// than pretends. The shooter is handed the document as it stands — not a
+/// path — and the name to write under: a scene's pictures belong beside the
+/// scene, because the renderer reads the scene's own files from the scene's
+/// own directory.
+pub trait ShotShooter: Send + Sync {
+    /// Renders `document` from `camera` (the window camera when `None`) at
+    /// `at` seconds, writes the PNG beside the scene under `out_path`, and
+    /// says what went wrong in its own words when it could not.
+    fn shoot(
+        &self,
+        document: &SceneDocument,
+        camera: Option<&str>,
+        at: Option<f64>,
+        out_path: &str,
+    ) -> Result<ShotImage, String>;
+}
 
 /// One change to the document, as it happened.
 ///
@@ -560,6 +699,9 @@ pub struct SceneState {
     edits: u64,
     /// Every change, in order, with the revision and digest it left behind.
     changes: Vec<Change>,
+    /// The renderer a shot runs, when the caller wired one in. Nothing here
+    /// renders by itself: this crate works on documents alone.
+    shooter: Option<Arc<dyn ShotShooter>>,
 }
 
 impl fmt::Debug for SceneState {
@@ -580,6 +722,7 @@ impl fmt::Debug for SceneState {
             .field("admitted", &self.admitted)
             .field("edits", &self.edits)
             .field("changes", &self.changes)
+            .field("shot_shooter", &self.shooter.is_some())
             .finish()
     }
 }
@@ -604,6 +747,7 @@ impl SceneState {
             checker: None,
             edits: 0,
             changes: Vec::new(),
+            shooter: None,
         }
     }
 
@@ -652,6 +796,16 @@ impl SceneState {
         &self.changes
     }
 
+    /// Wires the renderer a shot runs. See [`ShotShooter`].
+    pub fn set_shooter(&mut self, shooter: Arc<dyn ShotShooter>) {
+        self.shooter = Some(shooter);
+    }
+
+    /// The shooter wired in, when there is one.
+    pub fn shooter(&self) -> Option<&Arc<dyn ShotShooter>> {
+        self.shooter.as_ref()
+    }
+
     /// Replaces the document with one that was read from somewhere else — a
     /// scene file that changed on disk — through the same gate a write passes.
     ///
@@ -692,6 +846,7 @@ impl SceneState {
             "object.destroy" => self.destroy(arguments),
             "scene.transaction" => self.transaction(arguments),
             "scene.history" => self.history_op(arguments),
+            "scene.shot" => self.shot(arguments),
             other => Err(ToolError::NoSuchTool {
                 name: other.to_owned(),
             }),
@@ -709,7 +864,89 @@ impl SceneState {
             "digest_algorithm": DIGEST_ALGORITHM,
             "objects": self.objects().count(),
             "camera": self.document.camera.as_ref().map(|camera| format!("{:?}", camera.mode)),
+            // The scene's other eyes. Additive: a client written before
+            // this key keeps reading the answer it always read.
+            "cameras": self
+                .document
+                .cameras
+                .iter()
+                .map(|camera| {
+                    json!({
+                        "id": camera.id,
+                        "width": camera.width,
+                        "height": camera.height,
+                        "mode": format!("{:?}", camera.mode),
+                    })
+                })
+                .collect::<Vec<_>>(),
         }))
+    }
+
+    /// Takes one picture of the scene as it stands, with the shooter the
+    /// caller wired in. The document is not changed and no revision is
+    /// consumed: a picture is not an edit.
+    fn shot(&mut self, arguments: Value) -> Result<Value, ToolError> {
+        let args: ShotArgs = parse(arguments)?;
+        // Refuse before anything is rendered: a shot of a document the
+        // caller has not read is an answer about a picture nobody asked
+        // for, and a picture costs a render.
+        let digest = self.digest();
+        if let Some(expected) = &args.expect_digest
+            && *expected != digest
+        {
+            return Err(ToolError::StaleDigest {
+                expected: expected.clone(),
+                current: digest.clone(),
+            });
+        }
+        let at = pinned_time(args.at)?;
+        let camera = match &args.camera {
+            Some(id) => {
+                if self.document.cameras.iter().all(|camera| &camera.id != id) {
+                    return Err(ToolError::NoSuchCamera {
+                        id: id.clone(),
+                        available: self
+                            .document
+                            .cameras
+                            .iter()
+                            .map(|camera| camera.id.clone())
+                            .collect(),
+                    });
+                }
+                Some(id.clone())
+            }
+            None => None,
+        };
+        let name = shot_out_path(args.out_path.as_deref(), at)?;
+        let shooter = self.shooter.clone().ok_or(ToolError::NoShooter)?;
+        // The document is handed over as it stands, under this lock; the
+        // answer names the revision and the digest it read with, so the
+        // picture can be pinned to a document.
+        let document = self.document.clone();
+        let revision = self.revision;
+        let image = shooter
+            .shoot(&document, camera.as_deref(), at, &name)
+            .map_err(|why| ToolError::ShotFailed { why })?;
+        let mut body = json!({
+            "scene_digest": digest,
+            "revision": revision,
+            "camera": camera,
+            "at": at.unwrap_or(0.0),
+            "width": image.width,
+            "height": image.height,
+            "mime": "image/png",
+            "bytes": image.png.len(),
+            "shot_digest": format!("{}:{}", DIGEST_ALGORITHM, sha256_hex(&image.png)),
+            "out_path": image.out_path,
+        });
+        if args.inline.unwrap_or(false) {
+            // Only when asked for: the answer the default gives — a digest
+            // and a path — is what a session that reads a scene needs, and
+            // every picture in a transcript is one a reader must skip.
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            body["png_b64"] = json!(STANDARD.encode(image.png));
+        }
+        Ok(body)
     }
 
     fn get(&mut self, arguments: Value) -> Result<Value, ToolError> {
@@ -722,9 +959,18 @@ impl SceneState {
 
     fn query(&mut self, arguments: Value) -> Result<Value, ToolError> {
         let args: QueryArgs = parse(arguments)?;
+        // An id that names nothing is not an empty answer but a refusal: the
+        // caller asked for one object, and `object.get` refuses the same
+        // question the same way.
+        if let Some(wanted) = &args.id
+            && self.find(wanted).is_none()
+        {
+            return Err(ToolError::NoSuchObject { id: wanted.clone() });
+        }
         let limit = args.limit.unwrap_or(DEFAULT_QUERY_LIMIT);
         let found: Vec<Value> = self
             .objects()
+            .filter(|node| args.id.as_ref().is_none_or(|id| &node.id == id))
             .filter(|node| args.kind.as_ref().is_none_or(|kind| &node.kind == kind))
             .filter(|node| match (&args.config_key, &args.config_value) {
                 (Some(key), Some(wanted)) => node
@@ -1058,6 +1304,61 @@ pub fn digest_of(document: &SceneDocument) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// The hex of the SHA-256 of some bytes. A shot's digest names the picture's
+/// bytes, not the document's: two engines that agree on the document can
+/// still disagree on a pixel, and a picture is its bytes.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// The time a shot is taken at. A time that is not a finite number of
+/// seconds cannot pin a clock, and a shot that cannot be pinned is not a
+/// picture of an instant.
+fn pinned_time(at: Option<f64>) -> Result<Option<f64>, ToolError> {
+    match at {
+        Some(value) if value.is_finite() => Ok(Some(value)),
+        Some(value) => Err(ToolError::UnpinnedTime {
+            why: format!("{value} is not a finite number of seconds from the timeline's start"),
+        }),
+        None => Ok(None),
+    }
+}
+
+/// The name a shot is written under: one file beside the scene, and the one
+/// format this surface names. Unnamed, the shot names itself by its instant,
+/// so two shots of the same instant land in one file and a shot of another
+/// instant does not overwrite them.
+fn shot_out_path(out_path: Option<&str>, at: Option<f64>) -> Result<String, ToolError> {
+    let name = match out_path {
+        Some(name) => name.to_owned(),
+        None => return Ok(format!("shot-{}.png", at.unwrap_or(0.0))),
+    };
+    if name.is_empty() {
+        return Err(ToolError::BadOutPath {
+            why: "the name is empty".to_owned(),
+        });
+    }
+    if name.contains(['/', '\\']) {
+        return Err(ToolError::BadOutPath {
+            why: format!("`{name}` names a directory; a shot is one file beside the scene"),
+        });
+    }
+    match name.rsplit('.').next() {
+        Some(extension) if extension.eq_ignore_ascii_case("png") => Ok(name),
+        Some(extension) => Err(ToolError::BadOutPath {
+            why: format!(
+                "`{extension}` names a format this surface does not write; a shot is a `.png`",
+            ),
+        }),
+        None => Err(ToolError::BadOutPath {
+            why: "the name has no `.png` extension".to_owned(),
+        }),
+    }
+}
+
 /// One scene node as the tool surface reports it.
 fn node_json(node: &SceneNode) -> Value {
     let transform = node.transform.map(|written| {
@@ -1386,9 +1687,9 @@ color = "#e6edf3"
     }
 
     #[test]
-    fn there_are_ten_tools_and_every_schema_is_derived_from_a_type() {
+    fn every_tool_is_listed_and_every_schema_is_derived_from_a_type() {
         let tools = tools();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1403,6 +1704,7 @@ color = "#e6edf3"
                 "object.destroy",
                 "scene.transaction",
                 "scene.history",
+                "scene.shot",
             ]
         );
         for tool in &tools {
@@ -1416,7 +1718,11 @@ color = "#e6edf3"
             ("object.get", vec!["id"]),
             (
                 "object.query",
-                vec!["kind", "config_key", "config_value", "limit"],
+                vec!["id", "kind", "config_key", "config_value", "limit"],
+            ),
+            (
+                "scene.shot",
+                vec!["camera", "at", "expect_digest", "out_path", "inline"],
             ),
             ("scene.diff", vec!["from_revision", "to_revision"]),
             (
@@ -1478,6 +1784,7 @@ color = "#e6edf3"
             "object.query",
             "scene.diff",
             "scene.validate",
+            "scene.shot",
         ];
         for tool in tools() {
             let hints = serde_json::to_value(tool.annotations).unwrap();
@@ -2261,5 +2568,335 @@ color = "#e6edf3"
         // A required argument that is missing is also named.
         let error = call(&mut state, "object.get", json!({})).unwrap_err();
         assert!(matches!(error, ToolError::BadArguments { .. }), "{error}");
+    }
+
+    /// A scene with two offscreen cameras, so a shot can be asked for an eye
+    /// the scene names and one it does not.
+    const WITH_CAMERAS: &str = r##"
+schema = 1
+id = "stereo"
+
+[camera]
+mode = "3d"
+position = [0.0, 0.0, 5.0]
+look_at = [0.0, 0.0, 0.0]
+
+[[cameras]]
+id = "left"
+mode = "3d"
+width = 320
+height = 200
+
+[[cameras]]
+id = "right"
+mode = "3d"
+width = 200
+height = 320
+
+[[nodes]]
+id = "plate"
+kind = "shape.rect"
+[nodes.config]
+size = [10.0, 10.0]
+"##;
+
+    /// A shooter that needs no renderer: it answers a picture of its own,
+    /// and the test's assertions are about what the verb does with it.
+    struct StubShooter {
+        png: Vec<u8>,
+        width: u32,
+        height: u32,
+    }
+
+    impl StubShooter {
+        fn stub() -> Arc<dyn ShotShooter> {
+            Arc::new(Self {
+                // One honest PNG: the 8-byte signature every PNG starts
+                // with, so a test that decodes can tell bytes from noise.
+                png: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+                width: 4,
+                height: 2,
+            })
+        }
+    }
+
+    impl ShotShooter for StubShooter {
+        fn shoot(
+            &self,
+            _document: &SceneDocument,
+            _camera: Option<&str>,
+            _at: Option<f64>,
+            out_path: &str,
+        ) -> Result<ShotImage, String> {
+            Ok(ShotImage {
+                png: self.png.clone(),
+                width: self.width,
+                height: self.height,
+                out_path: format!("/stub/{out_path}"),
+            })
+        }
+    }
+
+    fn shot_state() -> SceneState {
+        let mut state = state();
+        state.set_shooter(StubShooter::stub());
+        state
+    }
+
+    /// A shooter that remembers what it was asked for, so a test can pin what
+    /// the verb hands over — the camera, the instant, the name.
+    type Asked = (Option<String>, Option<f64>, String);
+
+    struct RecordingShooter {
+        asked: std::sync::Mutex<Vec<Asked>>,
+    }
+
+    impl ShotShooter for RecordingShooter {
+        fn shoot(
+            &self,
+            _document: &SceneDocument,
+            camera: Option<&str>,
+            at: Option<f64>,
+            out_path: &str,
+        ) -> Result<ShotImage, String> {
+            if let Ok(mut asked) = self.asked.lock() {
+                asked.push((camera.map(ToOwned::to_owned), at, out_path.to_owned()));
+            }
+            Ok(ShotImage {
+                png: vec![0],
+                width: 1,
+                height: 1,
+                out_path: out_path.to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_shot_hands_the_camera_and_the_instant_and_the_name_to_the_shooter() {
+        let mut state = SceneState::new(SceneDocument::parse(WITH_CAMERAS).unwrap());
+        let shooter = Arc::new(RecordingShooter {
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        state.set_shooter(Arc::clone(&shooter) as Arc<dyn ShotShooter>);
+        call(
+            &mut state,
+            "scene.shot",
+            json!({ "camera": "left", "at": 1.5, "out_path": "still.png" }),
+        )
+        .unwrap();
+        // Unnamed and unpinned: the eye and the instant are the shooter's
+        // to know about, not the answer's to invent.
+        call(&mut state, "scene.shot", json!({})).unwrap();
+        assert_eq!(
+            shooter.asked.lock().unwrap().clone(),
+            vec![
+                (Some("left".to_owned()), Some(1.5), "still.png".to_owned()),
+                (None, None, "shot-0.png".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shot_answers_the_digest_of_its_picture_and_inlines_nothing_by_default() {
+        let mut state = shot_state();
+        let shot = call(&mut state, "scene.shot", json!({})).unwrap();
+        assert_eq!(shot["revision"], 1);
+        assert_eq!(shot["scene_digest"], state.digest());
+        assert_eq!(shot["camera"], serde_json::Value::Null);
+        assert_eq!(shot["at"], 0.0);
+        assert_eq!(shot["mime"], "image/png");
+        assert_eq!(shot["width"], 4);
+        assert_eq!(shot["height"], 2);
+        assert_eq!(shot["bytes"], 8);
+        assert_eq!(shot["out_path"], "/stub/shot-0.png");
+        // The digest names the picture's bytes: sha256 of exactly what the
+        // shooter answered, spelled with the algorithm's own name.
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let expected = format!("sha256:{:x}", hasher.finalize());
+        assert_eq!(shot["shot_digest"], expected);
+        // Inline is a request, not a default: the answer carries no picture,
+        // because every picture in a transcript is one a reader must skip.
+        assert!(
+            shot.get("png_b64").is_none(),
+            "a shot that was not asked to inline carries no picture: {shot}"
+        );
+    }
+
+    #[test]
+    fn the_same_camera_and_time_shot_twice_hashes_the_same() {
+        let mut state = SceneState::new(SceneDocument::parse(WITH_CAMERAS).unwrap());
+        state.set_shooter(StubShooter::stub());
+        let arguments = json!({ "camera": "left", "at": 2.5 });
+        let first = call(&mut state, "scene.shot", arguments.clone()).unwrap();
+        let second = call(&mut state, "scene.shot", arguments).unwrap();
+        assert_eq!(first["shot_digest"], second["shot_digest"]);
+    }
+
+    #[test]
+    fn a_shot_asked_to_inline_answers_the_picture_it_hashed() {
+        let mut state = shot_state();
+        let shot = call(&mut state, "scene.shot", json!({ "inline": true })).unwrap();
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let decoded = STANDARD.decode(shot["png_b64"].as_str().unwrap()).unwrap();
+        let spelled = shot["shot_digest"].as_str().unwrap();
+        let hex = spelled.strip_prefix("sha256:").unwrap();
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(&decoded);
+        assert_eq!(&format!("{:x}", hasher.finalize()), hex);
+    }
+
+    #[test]
+    fn an_unknown_camera_is_named_with_the_ones_the_scene_has() {
+        let mut state = SceneState::new(SceneDocument::parse(WITH_CAMERAS).unwrap());
+        state.set_shooter(StubShooter::stub());
+        let error = call(&mut state, "scene.shot", json!({ "camera": "nope" })).unwrap_err();
+        let spelled = error.to_string();
+        assert!(spelled.contains("no camera has id `nope`"), "{spelled}");
+        // The ids the scene does carry, so a model can correct itself
+        // without a second round trip.
+        assert!(
+            spelled.contains("left") && spelled.contains("right"),
+            "{spelled}"
+        );
+    }
+
+    #[test]
+    fn a_shot_against_a_digest_the_scene_is_past_refuses() {
+        let mut state = shot_state();
+        let error = call(
+            &mut state,
+            "scene.shot",
+            json!({ "expect_digest": "0000000000000000000000000000000000000000000000000000000000000000" }),
+        )
+        .unwrap_err();
+        let spelled = error.to_string();
+        assert!(spelled.contains("000000"), "{spelled}");
+        assert!(spelled.contains(&state.digest()), "{spelled}");
+    }
+
+    #[test]
+    fn a_shot_at_a_time_no_clock_can_stand_at_refuses() {
+        // The helper is what the verb asks; a JSON number cannot carry a
+        // non-finite float, so the refusal is tested where it is decided.
+        let error = pinned_time(Some(f64::NAN)).unwrap_err();
+        assert!(error.to_string().contains("cannot be pinned"), "{error}");
+        let error = pinned_time(Some(f64::INFINITY)).unwrap_err();
+        assert!(error.to_string().contains("cannot be pinned"), "{error}");
+        // A finite time pins, and no time at all is the timeline's start.
+        assert_eq!(pinned_time(Some(1.5)).unwrap(), Some(1.5));
+        assert_eq!(pinned_time(None).unwrap(), None);
+    }
+
+    #[test]
+    fn a_shot_names_itself_by_its_instant_when_no_name_is_given() {
+        assert_eq!(shot_out_path(None, Some(2.5)).unwrap(), "shot-2.5.png");
+        assert_eq!(shot_out_path(None, None).unwrap(), "shot-0.png");
+    }
+
+    #[test]
+    fn a_shot_name_that_cannot_be_one_file_beside_the_scene_refuses() {
+        for broken in [
+            "shot.bmp",
+            "shot",
+            "no/such/dir/shot.png",
+            "../shot.png",
+            "/absolute/shot.png",
+            "sub\\shot.png",
+            ".",
+            "..",
+            "",
+        ] {
+            let error = shot_out_path(Some(broken), None).unwrap_err();
+            assert!(
+                matches!(error, ToolError::BadOutPath { .. }),
+                "{broken:?} should refuse, gave {error}"
+            );
+        }
+        // The one format this surface writes, spelled either way, is a name.
+        assert_eq!(shot_out_path(Some("still.PNG"), None).unwrap(), "still.PNG");
+    }
+
+    #[test]
+    fn a_shot_without_a_renderer_refuses_rather_than_pretends() {
+        let mut state = state();
+        let error = call(&mut state, "scene.shot", json!({})).unwrap_err();
+        assert!(matches!(error, ToolError::NoShooter), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "a shot needs a renderer, and this scene was opened without one"
+        );
+    }
+
+    #[test]
+    fn describe_lists_the_cameras_the_scene_names() {
+        let mut state = SceneState::new(SceneDocument::parse(WITH_CAMERAS).unwrap());
+        let described = call(&mut state, "scene.describe", json!({})).unwrap();
+        assert_eq!(
+            described["cameras"],
+            json!([
+                { "id": "left", "width": 320, "height": 200, "mode": "ThreeD" },
+                { "id": "right", "width": 200, "height": 320, "mode": "ThreeD" },
+            ]),
+            "{described}",
+        );
+    }
+
+    #[test]
+    fn describe_of_a_scene_without_cameras_answers_what_it_always_answered() {
+        // Golden, not a spot check: the whole answer. A client written
+        // before the `cameras` key keeps reading the fields it read; the one
+        // new key is an empty list where a scene names no camera.
+        let mut state = state();
+        let described = call(&mut state, "scene.describe", json!({})).unwrap();
+        assert_eq!(
+            described,
+            json!({
+                "id": "demo",
+                "revision": 1,
+                "digest": state.digest(),
+                "digest_algorithm": "sha256",
+                "objects": 2,
+                "camera": serde_json::Value::Null,
+                "cameras": [],
+            }),
+        );
+    }
+
+    #[test]
+    fn a_query_by_id_answers_one_object_and_refuses_one_that_is_not_there() {
+        let mut state = state();
+        let found = call(&mut state, "object.query", json!({ "id": "plate" })).unwrap();
+        let objects = found["objects"].as_array().unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["id"], "plate");
+        // An id that names nothing is object.get's refusal, not an empty
+        // answer: the caller asked for one object.
+        let error = call(&mut state, "object.query", json!({ "id": "nope" })).unwrap_err();
+        assert!(
+            matches!(&error, ToolError::NoSuchObject { id } if id == "nope"),
+            "{error}",
+        );
+        // A kind beside the id still filters: an id plus a kind it does not
+        // wear is an empty answer, the same filter the kind has always been.
+        let empty = call(
+            &mut state,
+            "object.query",
+            json!({ "id": "plate", "kind": "ui.text" }),
+        )
+        .unwrap();
+        assert_eq!(empty["objects"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_shot_never_moves_the_revision() {
+        let mut state = shot_state();
+        call(&mut state, "scene.shot", json!({ "inline": true })).unwrap();
+        call(&mut state, "scene.shot", json!({})).unwrap();
+        assert_eq!(state.revision(), 1);
+        assert_eq!(state.edits(), 0);
+        assert!(state.changes().is_empty());
     }
 }

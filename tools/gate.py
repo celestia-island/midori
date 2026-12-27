@@ -45,7 +45,7 @@ CARGO = os.environ.get("MIDORI_CARGO_BIN", "/mnt/work/runner-shared/cargo-home/b
 HOME = os.environ.get("MIDORI_CARGO_HOME", "/mnt/work/cargo-midori")
 TARGET = os.environ.get("MIDORI_TARGET", "/mnt/work/target-midori")
 TOOLS = [
-    "check_still", "board", "evidence", "still", "mcp_session", "av_sync",
+    "check_still", "board", "evidence", "still", "mcp_session", "mcp_shot", "av_sync",
     "reload", "profile", "cas", "determinism", "chest_scene", "film", "editor",
     "particles", "compute", "verify", "make_glb", "make_lit_glb", "three_examples",
     "capture_resize", "resize_lane", "capture_cubes", "export_cubes_glb", "lambert_probe",

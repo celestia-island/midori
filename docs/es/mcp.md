@@ -47,7 +47,7 @@ Una petición a la que le falta cualquiera de los dos se rechaza con `-32602`.
 Una revisión que este servidor no habla se rechaza con `-32022`, y la respuesta
 nombra las que sí habla. `server/discover` informa de `supportedVersions`, las
 capacidades (`{"tools": {}}`) e instrucciones para un modelo. `tools/list`
-responde las diez herramientas con `ttlMs` y `cacheScope` en la parte superior
+responde las once herramientas con `ttlMs` y `cacheScope` en la parte superior
 del resultado, no en `_meta`.
 
 Un resultado es `structuredContent` — el JSON propio del verbo — más ese mismo
@@ -55,13 +55,13 @@ JSON como un único bloque de texto para los clientes que solo leen texto. Un
 verbo que rechaza es un *resultado* con `isError: true`, porque un rechazo es
 cosa que el modelo debe corregir, no cosa que el transporte deba abandonar.
 
-## Los diez verbos
+## Los once verbos
 
 | Verbo | Intención | Rechaza |
 | --- | --- | --- |
-| `scene.describe` | Id, revisión, huella, modo de cámara, número de objetos. | Nada; solo lee. |
+| `scene.describe` | Id, revisión, huella, modo de cámara, número de objetos y las cámaras que nombra. | Nada; solo lee. |
 | `object.get` | Un objeto por id: clase, transformación, config. | Un id que ningún objeto tiene. |
-| `object.query` | Objetos por clase y un campo de config; 50 por defecto. | Nada; solo lee. |
+| `object.query` | Objetos por id, por clase y un campo de config; 50 por defecto. | Un id que ningún objeto tiene. |
 | `scene.diff` | Qué cambió entre dos revisiones. | Una revisión que no está en el historial. |
 | `object.spawn` | Un objeto nuevo: clase, config, posición. | Una revisión obsoleta, un id ya usado, una escritura rechazada. |
 | `object.update` | Claves de config existentes, o ejes. | Una revisión obsoleta, una clave que no tiene, una operación nula. |
@@ -69,10 +69,36 @@ cosa que el modelo debe corregir, no cosa que el transporte deba abandonar.
 | `object.destroy` | Un objeto, con su subárbol. | Una revisión obsoleta, un id ausente, ninguna confirmación. |
 | `scene.transaction` | Varias operaciones, todas o ninguna. | Una revisión obsoleta, más de 20 operaciones, una operación nula. |
 | `scene.history` | `list`, `undo` o `redo`. | Un paso más allá de cualquiera de los dos extremos del historial. |
+| `scene.shot` | Una imagen de la escena tal como está: su huella y el archivo; en línea a petición. | Una cámara que la escena no nombra, una huella que ya pasó, un nombre que no es un `.png` junto a la escena, o falta de renderizador acoplado. |
 
 `binding.attach` no está entre ellos. Necesita una fuente de datos a la que
 conectarse, y el motor todavía no tiene ninguna, así que el décimo verbo es
 `scene.validate` en lugar de un verbo que no hace nada.
+
+## Tomar una imagen
+
+`scene.shot` fotografía la escena tal como está y no consume ninguna revisión:
+la respuesta lleva la huella de la imagen (`sha256:` de los propios bytes del
+PNG — dos motores que coinciden en el documento pueden no coincidir en el
+píxel), la revisión y la huella del documento que leyó, la cámara, el instante,
+el tamaño y dónde está el archivo. Por omisión la imagen en sí queda fuera de
+la respuesta — una sesión que lee una escena no necesita cada imagen de ella en
+la transcripción — y `inline: true` la añade como `png_b64`.
+
+`camera` nombra una entrada de `[[cameras]]`; sin ella se fotografía la cámara
+de la ventana, al tamaño de la ventana. `at` fija el reloj de la escena, en
+segundos, exactamente como lo hace `midori render --at`: en la misma máquina,
+la misma cámara en el mismo instante da la misma huella, haga lo que haga el
+renderizador por lo demás. `expect_digest` rechaza la toma cuando el documento
+ya no es el que leyó quien llama. `out_path` nombra el archivo, un único `.png`
+junto a la escena; sin nombre, la imagen se nombra a sí misma `shot-<at>.png`,
+así que dos tomas de un mismo instante caen en un mismo archivo.
+
+Una toma necesita un renderizador. Este crate trabaja solo sobre documentos:
+quien abre la escena acopla uno — el binario detrás de `midori run --serve-mcp`
+fotografía con su propio carril `midori render --at`, lanzado como proceso hijo
+sobre una copia del documento escrita junto a la escena. Sin él, el verbo
+rechaza en lugar de fingir.
 
 ## Confirmación
 
