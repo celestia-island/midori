@@ -78,6 +78,8 @@ pub fn spawn_http(
             format!("`{addr}` names no address"),
         ));
     };
+    // The bind is refused before any window opens when a resolved address is
+    // not loopback: removing this gate reds the refusal test (MUT: M2, caught).
     if let Some(outside) = candidates
         .iter()
         .find(|candidate| !candidate.ip().is_loopback())
