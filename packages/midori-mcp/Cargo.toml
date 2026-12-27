@@ -1,6 +1,6 @@
 [package]
 name = "midori-mcp"
-description = "The object-level tool surface: ten tools over a scene document."
+description = "The object-level tool surface: verbs over a scene document, and one that photographs it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -252,18 +252,25 @@ def run(out: Path, timeout: int) -> int:
         with open(out / "stderr.log", "wb") as errors, open(
             out / "transcript.jsonl", "w", encoding="utf-8"
         ) as log:
-            process = subprocess.Popen(
-                command,
-                cwd=ROOT,
-                start_new_session=True,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=errors,
-                text=True,
-                encoding="utf-8",
-                bufsize=1,
-                env={**os.environ, **extra_env},
-            )
+            try:
+                process = subprocess.Popen(
+                    command,
+                    cwd=ROOT,
+                    start_new_session=True,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=errors,
+                    text=True,
+                    encoding="utf-8",
+                    bufsize=1,
+                    env={**os.environ, **extra_env},
+                )
+            except FileNotFoundError as error:
+                # The contract in the docstring says prerequisite, not
+                # traceback: no cargo, no lane.
+                print(f"mcp-shot: cannot run the binary's lane: {error}", file=sys.stderr)
+                shutil.rmtree(scratch, ignore_errors=True)
+                return EXIT_PREREQUISITE
             session = Session(
                 "modern",
                 Lines(process.stdout.fileno()),
@@ -329,7 +336,7 @@ def lane(session: Session, checks: Checks, scratch: Path) -> None:
     checks.expect(first["at"] == 1.5, f"at: {first['at']}")
     checks.expect(first["width"] == 320 and first["height"] == 200, f"size: {first}")
     checks.expect(first["mime"] == "image/png", f"mime: {first['mime']}")
-    checks.expect("png_b64" not in first, "the default answers no picture: {first}")
+    checks.expect("png_b64" not in first, f"the default answers no picture: {first}")
     out_path = Path(first["out_path"])
     checks.expect(out_path.is_file(), f"the file stands: {out_path}")
     on_disk = out_path.read_bytes()
@@ -366,6 +373,17 @@ def lane(session: Session, checks: Checks, scratch: Path) -> None:
     checks.expect(
         inlined["shot_digest"] == sha256_hex(decoded),
         "the inlined bytes hash to the digest they were given",
+    )
+
+    # A negative instant is renderable: the renderer reads `--at=-0.5` as
+    # one element, and the picture on disk hashes to the digest it was given.
+    before_zero = shot(session, checks, "left", -0.5)
+    checks.expect(before_zero["at"] == -0.5, f"negative at: {before_zero['at']}")
+    checks.expect(before_zero["width"] == 320, f"size: {before_zero}")
+    negative_file = Path(before_zero["out_path"]).read_bytes()
+    checks.expect(
+        before_zero["shot_digest"] == sha256_hex(negative_file),
+        "the negative instant's file hashes to its digest",
     )
 
     # A picture is not an edit: nothing above moved the revision.

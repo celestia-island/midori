@@ -2503,7 +2503,10 @@ fn render_command(
         .arg("--out")
         .arg(picture);
     if let Some(at) = at {
-        command.arg("--at").arg(format!("{at}"));
+        // One element, `--at=<t>`: a negative instant spelled as a separate
+        // element would be read by clap as an option, and the shot would die
+        // on a spelling, not on a time.
+        command.arg(format!("--at={at}"));
     }
     if let Some(camera) = camera {
         command.arg("--target").arg(camera);
@@ -4126,8 +4129,9 @@ intensity = 500.0
                 "/scene/.midori-shot-1.toml",
                 "--out",
                 "/scene/shot-1.5.png",
-                "--at",
-                "1.5",
+                // One element: a negative instant spelled as two would be
+                // read by clap as an option of its own.
+                "--at=1.5",
                 "--target",
                 "left",
             ],
@@ -4148,6 +4152,34 @@ intensity = 500.0
                 "--out",
                 "/scene/shot-0.png",
             ],
+        );
+    }
+
+    #[test]
+    fn a_negative_instant_is_one_argument_the_renderer_can_read() {
+        // MUT: 把 `--at={at}` 改回两元素 `.arg("--at").arg(format!("{at}"))` → 本测试必红
+        // （clap 把裸 `-1.5` 读成选项，渲染子进程 exit 2，动词只回 `ShotFailed`）。
+        let arguments = |command: &std::process::Command| -> Vec<String> {
+            command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect()
+        };
+        let negative = render_command(
+            Path::new("/bin/midori"),
+            Path::new("/scene/.midori-shot-4.toml"),
+            Path::new("/scene/shot.png"),
+            None,
+            Some(-1.5),
+        );
+        let arguments = arguments(&negative);
+        assert!(
+            arguments.contains(&"--at=-1.5".to_owned()),
+            "the instant is one element the renderer can read: {arguments:?}"
+        );
+        assert!(
+            !arguments.contains(&"-1.5".to_owned()),
+            "no bare `-1.5` for clap to read as an option: {arguments:?}"
         );
     }
 
