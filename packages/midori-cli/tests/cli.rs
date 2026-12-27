@@ -484,7 +484,9 @@ fn start_xvfb() -> Option<(Xvfb, String)> {
 /// lane runs the windowed binary (the serving face shows the scene it is
 /// being fed edits for), so it needs a screen: the session's `DISPLAY` when
 /// there is one, an `Xvfb` of the test's own otherwise — taken down, and
-/// its process reaped, before the test returns.
+/// its process reaped, before the test returns. Skipping the face's spawn
+/// in `main.rs` reds this test (MUT: M6, caught): nothing then answers on
+/// the port, and the readiness loop runs out.
 #[test]
 fn the_http_face_serves_the_wire_to_a_connector() {
     let mut xvfb = None;
@@ -585,7 +587,9 @@ fn the_http_face_serves_the_wire_to_a_connector() {
 
 /// A non-loopback address is refused before anything opens: the refusal is
 /// the exit status and the words that say why, and no window is ever asked
-/// for — which is why this test needs no display.
+/// for — which is why this test needs no display. Removing the loopback gate
+/// in `spawn_http` reds this test (MUT: M2, caught): the bind then succeeds
+/// and the refusal never comes.
 #[test]
 fn a_non_loopback_http_face_is_refused_before_any_window() {
     let output = midori(&[
