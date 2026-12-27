@@ -16,6 +16,10 @@ workspace = true
 
 [dependencies]
 midori-plugin = { workspace = true }
+# The inline picture travels as base64, the spelling a text field needs.
+# Already in the tree through bevy; this names it so the answer cannot
+# invent its own spelling of bytes.
+base64 = "^0.22"
 # The key a confirmation is signed under. SHA-256 is already here for the
 # digest; HMAC is its standard keyed form, and is not written by hand.
 # The confirmation token's key: 32 bytes from the OS. `wasm_js` is the feature

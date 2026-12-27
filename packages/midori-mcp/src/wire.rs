@@ -96,7 +96,8 @@ existing config keys, or the axes of a position (an axis you leave out keeps its
 that would leave the scene with a problem it does not have — a kind no plugin owns, a value a plugin \
 refuses, a position that is not finite — is refused and costs no revision; `scene.validate` says \
 what is wrong. Removing an object asks the user to confirm. `scene.history` undoes and redoes, one \
-revision at a time.";
+revision at a time. A picture: `scene.shot` renders the scene as it stands and answers the PNG's \
+digest and its file, the picture itself only when asked with `inline`.";
 
 /// The codes an answer can carry: JSON-RPC 2.0's own, and the one the protocol
 /// reserves for a version it does not speak.
@@ -1263,13 +1264,17 @@ color = "#e6edf3"
     }
 
     #[test]
-    fn tools_list_is_the_ten_verbs_and_shows_no_confirmation_string() {
+    fn tools_list_is_the_verbs_and_shows_no_confirmation_string() {
         let mut server = Server::new().unwrap();
         let mut state = fresh();
         let (result, error) = answered(&mut server, &mut state, &modern("tools/list", json!({})));
         assert!(error.is_null(), "{error}");
         let listed = result["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 10, "exactly ten, as the design settled on");
+        assert_eq!(
+            listed.len(),
+            11,
+            "the ten document verbs and the one that photographs"
+        );
         let names: Vec<&str> = listed
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
@@ -1287,6 +1292,7 @@ color = "#e6edf3"
                 "object.destroy",
                 "scene.transaction",
                 "scene.history",
+                "scene.shot",
             ]
         );
         for tool in listed {
@@ -1799,7 +1805,7 @@ color = "#e6edf3"
         // No `_meta` is needed now, and no result says what it is.
         let (result, error) = answered(&mut server, &mut state, &older("tools/list", json!({})));
         assert!(error.is_null(), "{error}");
-        assert_eq!(result["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 11);
         assert!(result.get("resultType").is_none());
         assert!(
             result.get("ttlMs").is_none(),

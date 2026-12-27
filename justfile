@@ -40,6 +40,7 @@ tools-selftest:
     python3 tools/evidence.py --selftest
     python3 tools/still.py --selftest
     python3 tools/mcp_session.py --selftest
+    python3 tools/mcp_shot.py --selftest
     python3 tools/av_sync.py --selftest
     python3 tools/reload.py --selftest
     python3 tools/profile.py --selftest

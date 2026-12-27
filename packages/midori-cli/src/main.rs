@@ -770,6 +770,11 @@ fn execute(cli: Cli) -> Result<Status, CliError> {
                     live: Arc::clone(&live),
                     stop: Arc::clone(&stop),
                 };
+                // A shot photographs the document as it stands, with the
+                // renderer this binary runs, in the scene's own directory.
+                if serve_mcp && let Some(root) = &assets {
+                    live.set_shot_shooter(midori_cli::mcp_shot_shooter(root.clone()));
+                }
                 let mut app = build_app_serving_in(
                     scene.clone(),
                     Arc::clone(&registry),

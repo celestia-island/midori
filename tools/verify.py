@@ -1133,6 +1133,10 @@ def lanes() -> list[Lane]:
             "session (light refresh)",
             [python, "tools/mcp_session.py", "scenes/light/rig-refresh.session.toml"],
         ),
+        Lane(
+            "shot over the wire",
+            [python, "tools/mcp_shot.py"],
+        ),
         Lane("a/v 30 s", [python, "tools/av_sync.py", "scenes/av/timeline.av.toml"]),
         Lane("a/v buses", [python, "tools/av_sync.py", "scenes/av/mixed.av.toml"]),
         # M0's "ten minutes and it has not drifted" — a measurement taken once by

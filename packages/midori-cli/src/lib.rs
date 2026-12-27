@@ -972,16 +972,33 @@ fn write_still(image: &Image, path: &Path) -> Result<(), String> {
     if let Some(problem) = still_path_problem(path) {
         return Err(problem);
     }
+    let bytes = encode_png(image)?;
+    write_whole(path, "png", |partial| std::fs::write(partial, &bytes))
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Encodes a captured frame as an 8-bit PNG, and says so when it cannot.
+///
+/// Only 8-bit output is written; a frame in another depth is converted. This
+/// is the one encoder every picture this program writes goes through, so a
+/// shot's digest describes bytes the still lane can write byte for byte.
+fn encode_png(image: &Image) -> Result<Vec<u8>, String> {
     let frame = image
         .clone()
         .try_into_dynamic()
         .map_err(|error| format!("the captured frame is not an image: {error}"))?
         // Only 8-bit output is written; a frame in another depth is converted.
         .to_rgba8();
-    write_whole(path, "png", |partial| {
-        frame.save(partial).map_err(std::io::Error::other)
-    })
-    .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    // Bevy names the format in its own alphabet; the encoder the frame writes
+    // with is the image crate's, and this is the one bridge between them.
+    let Some(format) = bevy::image::ImageFormat::Png.as_image_crate_format() else {
+        return Err("png is not a format this build knows".to_owned());
+    };
+    frame
+        .write_to(&mut buffer, format)
+        .map_err(|error| format!("cannot encode the frame as a png: {error}"))?;
+    Ok(buffer.into_inner())
 }
 
 /// How a capture ended, from whether its frame could be written. Only a
@@ -2332,6 +2349,18 @@ impl LiveScene {
     pub fn current(&self) -> (SceneDocument, u64, String) {
         self.with(|state| (state.document().clone(), state.revision(), state.digest()))
     }
+
+    /// Wires the renderer a `scene.shot` runs. Without one the verb refuses:
+    /// this library works on documents, and the picture comes from whoever
+    /// opened the scene.
+    pub fn set_shot_shooter(&self, shooter: Arc<dyn midori_mcp::ShotShooter>) {
+        self.with(|state| state.set_shooter(shooter));
+    }
+
+    /// The shooter wired in, when there is one.
+    pub fn shot_shooter(&self) -> Option<Arc<dyn midori_mcp::ShotShooter>> {
+        self.with(|state| state.shooter().cloned())
+    }
 }
 
 /// What an application needs to show a scene that is being edited.
@@ -2354,6 +2383,162 @@ pub fn live_scene(
 ) -> LiveScene {
     LiveScene::new(scene)
         .checked_by(move |document| validate_scene_in(document, &registry, assets.clone()).issues)
+}
+
+/// The shot shooter a serving scene is given: this program's own render lane,
+/// run as a child process.
+///
+/// A shot photographs the document as it stands, and the document the tools
+/// hold is not the file on disk — it may carry edits the file has not seen.
+/// So the shooter writes the document into the scene's own directory first
+/// (the asset server reads nothing outside it), photographs *that* with
+/// `midori render --at`, reads the picture back, and takes its temporary
+/// scene file with it when it goes. The picture itself stands in the file
+/// `scene.shot` named, written whole or not at all.
+struct RenderShooter {
+    /// The scene's own directory: where the temporary document and the
+    /// picture are written.
+    root: PathBuf,
+    /// This binary, however this process was started: a child of itself.
+    exe: PathBuf,
+}
+
+impl RenderShooter {
+    /// Runs the render lane on the temporary scene file, and says what went
+    /// wrong in the renderer's own words when it could not.
+    fn take(
+        &self,
+        scene_file: &Path,
+        picture: &Path,
+        camera: Option<&str>,
+        at: Option<f64>,
+    ) -> Result<(), String> {
+        let output = render_command(&self.exe, scene_file, picture, camera, at)
+            .output()
+            .map_err(|error| format!("cannot run {}: {error}", self.exe.display()))?;
+        if !output.status.success() {
+            // The renderer's own refusal is the readable part of the answer,
+            // and it prints its reason at the end; keep the tail.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            let start = lines.len().saturating_sub(6);
+            return Err(format!(
+                "{} refused the shot: {}",
+                self.exe.display(),
+                lines[start..].join("\n").trim(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl midori_mcp::ShotShooter for RenderShooter {
+    fn shoot(
+        &self,
+        document: &SceneDocument,
+        camera: Option<&str>,
+        at: Option<f64>,
+        out_path: &str,
+    ) -> Result<midori_mcp::ShotImage, String> {
+        // Defence in depth: the surface refuses a name that walks; this side
+        // refuses a picture that would land outside the scene's directory
+        // however it was spelled.
+        let picture = self.root.join(out_path);
+        // One file directly in the scene's directory: the name carries no
+        // directory of its own, so the picture cannot land outside however
+        // it is spelled (a prefix check alone would let a `..` keep it).
+        if picture.parent() != Some(self.root.as_path()) {
+            return Err(format!(
+                "{out_path} would land outside the scene's directory"
+            ));
+        }
+        // The document of this instant, as a scene file the render lane can
+        // be given. Written through the same whole-or-nothing write a still
+        // is: half a scene file photographs nothing.
+        let text = toml::to_string(document)
+            .map_err(|error| format!("the shot's scene cannot be written: {error}"))?;
+        let stamp = write_stamp(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos()),
+            WRITES_SO_FAR.fetch_add(1, Ordering::Relaxed),
+        );
+        let scene_file = self.root.join(format!(".midori-shot-{stamp}.toml"));
+        write_whole(&scene_file, "toml", |partial| {
+            std::fs::write(partial, &text)
+        })
+        .map_err(|error| format!("cannot write {}: {error}", scene_file.display()))?;
+        let taken = self.take(&scene_file, &picture, camera, at);
+        // The temporary document was only ever the shot's. The picture is
+        // not: it stands where `scene.shot` said it would.
+        let _ = std::fs::remove_file(&scene_file);
+        let png = taken.and_then(|()| {
+            std::fs::read(&picture)
+                .map_err(|error| format!("cannot read {}: {error}", picture.display()))
+        })?;
+        let (width, height) = size_of_png(&png)?;
+        Ok(midori_mcp::ShotImage {
+            png,
+            width,
+            height,
+            out_path: picture.to_string_lossy().into_owned(),
+        })
+    }
+}
+
+/// The command a shot runs: `midori render <scene> --out <picture>`, at the
+/// instant the shot asked for, from the camera it named. One place, so what
+/// a test reads is what a shot runs.
+fn render_command(
+    exe: &Path,
+    scene_file: &Path,
+    picture: &Path,
+    camera: Option<&str>,
+    at: Option<f64>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("render")
+        .arg(scene_file)
+        .arg("--out")
+        .arg(picture);
+    if let Some(at) = at {
+        command.arg("--at").arg(format!("{at}"));
+    }
+    if let Some(camera) = camera {
+        command.arg("--target").arg(camera);
+    }
+    command
+}
+
+/// A picture's size, read from its own bytes: the truth about what was
+/// written, not the size the scene asked for. Every PNG keeps it in the
+/// same place — the signature, then IHDR, then width and height, each a
+/// big-endian four-byte number — and this program's own encoder wrote it.
+fn size_of_png(png: &[u8]) -> Result<(u32, u32), String> {
+    let signature: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let number = |at: usize| {
+        png.get(at..at + 4)
+            .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    if !png.starts_with(&signature) || png.get(12..16) != Some(b"IHDR") {
+        return Err("the shot's picture is not a png this build wrote".to_owned());
+    }
+    match (number(16), number(20)) {
+        (Some(width), Some(height)) => Ok((width, height)),
+        _ => Err("the shot's picture has no size in it".to_owned()),
+    }
+}
+
+/// The shooter a `--serve-mcp` scene is given: [`RenderShooter`] rooted at
+/// the scene's own directory, photographing with this binary. A shot is
+/// therefore exactly what `midori render` does — the same lane the `render`
+/// command runs — aimed by the tool surface.
+pub fn mcp_shot_shooter(root: PathBuf) -> Arc<dyn midori_mcp::ShotShooter> {
+    Arc::new(RenderShooter {
+        root,
+        exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("midori")),
+    })
 }
 
 /// How many changes the window has shown.
@@ -3917,6 +4102,130 @@ intensity = 500.0
             .collect();
         assert_eq!(left, ["still.png"], "no empty file that looks like a still");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shot_runs_the_render_lane_the_arguments_say() {
+        let arguments = |command: &std::process::Command| -> Vec<String> {
+            command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect()
+        };
+        let named = render_command(
+            Path::new("/bin/midori"),
+            Path::new("/scene/.midori-shot-1.toml"),
+            Path::new("/scene/shot-1.5.png"),
+            Some("left"),
+            Some(1.5),
+        );
+        assert_eq!(
+            arguments(&named),
+            [
+                "render",
+                "/scene/.midori-shot-1.toml",
+                "--out",
+                "/scene/shot-1.5.png",
+                "--at",
+                "1.5",
+                "--target",
+                "left",
+            ],
+        );
+        // No camera and no instant: the plain still of the timeline's start.
+        let plain = render_command(
+            Path::new("/bin/midori"),
+            Path::new("/scene/.midori-shot-2.toml"),
+            Path::new("/scene/shot-0.png"),
+            None,
+            None,
+        );
+        assert_eq!(
+            arguments(&plain),
+            [
+                "render",
+                "/scene/.midori-shot-2.toml",
+                "--out",
+                "/scene/shot-0.png",
+            ],
+        );
+    }
+
+    #[test]
+    fn the_still_lane_and_the_shot_answer_the_same_bytes() {
+        // One encoder: the digest a shot answers describes bytes the still
+        // lane can write too, and the size a shot reports is the picture's
+        // own, read back from the bytes.
+        let frame = frame_of(3, 2);
+        let bytes = encode_png(&frame).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(size_of_png(&bytes).unwrap(), (3, 2));
+    }
+
+    #[test]
+    fn a_shot_picture_outside_the_scene_directory_refuses_at_the_shooter() {
+        // Defence in depth: the surface refuses a name that walks, and the
+        // shooter refuses one that lands outside however it arrived.
+        let dir = scratch("shot-escape");
+        let shooter = RenderShooter {
+            root: dir.clone(),
+            exe: PathBuf::from("midori"),
+        };
+        let document = SceneDocument::parse(
+            "schema = 1\nid = \"s\"\n[[nodes]]\nid = \"n\"\nkind = \"ui.node\"\n",
+        )
+        .unwrap();
+        use midori_mcp::ShotShooter as _;
+        let error = shooter
+            .shoot(&document, None, None, "../escape.png")
+            .unwrap_err();
+        assert!(error.contains("outside the scene's directory"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A shooter that needs no renderer: it answers a picture of its own,
+    /// so the wire-up can be tested without spawning a child process.
+    struct StubShot;
+
+    impl midori_mcp::ShotShooter for StubShot {
+        fn shoot(
+            &self,
+            _document: &SceneDocument,
+            _camera: Option<&str>,
+            _at: Option<f64>,
+            out_path: &str,
+        ) -> Result<midori_mcp::ShotImage, String> {
+            Ok(midori_mcp::ShotImage {
+                png: b"not a picture".to_vec(),
+                width: 1,
+                height: 1,
+                out_path: out_path.to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_serving_scene_answers_a_shot_only_with_a_shooter_wired() {
+        let live = live_scene(
+            SceneDocument::parse(
+                "schema = 1\nid = \"s\"\n[[nodes]]\nid = \"n\"\nkind = \"ui.node\"\n",
+            )
+            .unwrap(),
+            Arc::new(official_plugins().unwrap()),
+            None,
+        );
+        let error = live.call("scene.shot", serde_json::json!({})).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "a shot needs a renderer, and this scene was opened without one",
+        );
+        // The wire-up the binary does, with a stub for the renderer no unit
+        // test spawns; the verb answers, and moves nothing.
+        live.set_shot_shooter(Arc::new(StubShot));
+        let shot = live.call("scene.shot", serde_json::json!({})).unwrap();
+        assert_eq!(shot["mime"], "image/png");
+        assert!(live.shot_shooter().is_some());
+        assert_eq!(live.edits(), 0);
     }
 
     #[test]
@@ -6174,7 +6483,7 @@ text = "before"
         assert_eq!(lines.len(), 6, "one answer per message that gets one");
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["resultType"], "complete");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 11);
         assert_eq!(lines[2]["result"]["isError"], false);
         assert_eq!(lines[2]["result"]["structuredContent"]["revision"], 2);
         assert_eq!(lines[3]["error"]["code"], -32700);
