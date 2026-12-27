@@ -12,8 +12,8 @@ use clap::{Parser, Subcommand};
 use midori_cli::{
     CliError, EXIT_ISSUES, EXIT_TOOL, ScreenshotRequest, Serving, Status, build_app_in,
     build_app_serving_in, check_still_path, ensure_parent_dir, headless_app, list_plugins,
-    live_scene, load_scene, official_plugins, refuse_if_issues_in, run_headless, spawn_stdio,
-    spawn_watch, validate_in,
+    live_scene, load_scene, official_plugins, refuse_if_issues_in, run_headless, spawn_http,
+    spawn_stdio, spawn_watch, validate_in,
 };
 
 /// Scenes described in configuration files, interpreted by plugins, rendered
@@ -265,7 +265,7 @@ enum Command {
         /// The scene document to show.
         scene: PathBuf,
         /// Take one screenshot once the scene has settled, save it here, and exit.
-        #[arg(long, value_name = "PATH", conflicts_with = "serve_mcp")]
+        #[arg(long, value_name = "PATH", conflicts_with_all = &["serve_mcp", "serve_mcp_http"])]
         screenshot: Option<PathBuf>,
         /// Not before this many frames. The capture also waits until the renderer
         /// has nothing left to compile, so a still shows everything in the scene.
@@ -319,6 +319,17 @@ enum Command {
         /// done, and the window then closes.
         #[arg(long)]
         serve_mcp: bool,
+        /// Also serve the scene's tools over a minimal HTTP/1.1 face on this
+        /// address — one `POST /mcp`, one JSON-RPC object in, one JSON object
+        /// out — for connectors that open one connection per call.
+        ///
+        /// The face listens on loopback addresses only: this first slice is
+        /// for the connectors on this machine, and a non-loopback address is
+        /// refused before the window opens. It may be given together with
+        /// `--serve-mcp` or instead of it; the two faces share the one scene,
+        /// and each keeps a protocol server of its own.
+        #[arg(long, value_name = "ADDR")]
+        serve_mcp_http: Option<String>,
         /// While serving or watching, write pictures of the window into this directory,
         /// as `frame-<n>.png` (named for the frame each is of), with
         /// `edits.jsonl` and a `ready` marker beside them.
@@ -728,6 +739,7 @@ fn execute(cli: Cli) -> Result<Status, CliError> {
             resize,
             watch,
             serve_mcp,
+            serve_mcp_http,
             capture_dir,
         } => {
             let resize = match resize {
@@ -749,8 +761,8 @@ fn execute(cli: Cli) -> Result<Status, CliError> {
             if let Some(status) = refused {
                 return Ok(status);
             }
-            if serve_mcp || watch {
-                if capture_dir.is_some() && !(serve_mcp || watch) {
+            if serve_mcp || watch || serve_mcp_http.is_some() {
+                if capture_dir.is_some() && !(serve_mcp || watch || serve_mcp_http.is_some()) {
                     unreachable!("clap requires one of them");
                 }
                 let capture_dir = match capture_dir {
@@ -772,8 +784,24 @@ fn execute(cli: Cli) -> Result<Status, CliError> {
                 };
                 // A shot photographs the document as it stands, with the
                 // renderer this binary runs, in the scene's own directory.
-                if serve_mcp && let Some(root) = &assets {
+                if (serve_mcp || serve_mcp_http.is_some())
+                    && let Some(root) = &assets
+                {
                     live.set_shot_shooter(midori_cli::mcp_shot_shooter(root.clone()));
+                }
+                // The face binds before the application is built — and before
+                // the window's plugins are, which are the first thing that
+                // needs a screen. A refusal — an address that is not loopback,
+                // a port taken — is an exit status and a line, and no window is
+                // ever asked for.
+                if let Some(addr) = &serve_mcp_http {
+                    let face = spawn_http(&live, &stop, addr).map_err(|error| {
+                        CliError::Usage(format!("cannot serve the tools on {addr}: {error}"))
+                    })?;
+                    eprintln!("midori: serving the tools on http://{}/mcp", face.addr);
+                    // The accept loop runs detached from here: the stop flag
+                    // ends it, and the process's own exit — the window closing
+                    // — takes it down with everything else.
                 }
                 let mut app = build_app_serving_in(
                     scene.clone(),

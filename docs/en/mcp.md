@@ -154,4 +154,32 @@ client says it is done, and the window then closes. A host that would rather use
 an HTTP or websocket transport implements the same loop; nothing in the verbs
 changes.
 
+## The HTTP face
+
+The same wire answers on a minimal HTTP/1.1 listener too, for the connectors
+that open one connection per call: `midori run --serve-mcp-http 127.0.0.1:3023`,
+beside `--serve-mcp` or instead of it. The two faces share the one scene, and
+each keeps a server of its own. A call is one `POST /mcp` whose body is exactly
+one JSON-RPC object, and the answer is one JSON object, `Content-Type:
+application/json` — never an event stream, so a client that reads `resp.json()`
+needs nothing else. A message that asks for no answer is answered with `204`
+and no body; `GET /health` answers `200` for a readiness probe; any other
+method on `/mcp` is `405`; any other path is `404`; a request that cannot be
+parsed is `400`; a body larger than 8 MiB is `413`. The body is read by
+`Content-Length` alone.
+
+The listener takes loopback addresses only, and this first slice takes no
+credentials: it is for the connectors on this machine. An address that is not
+loopback is refused before the window opens.
+
+One process is one server, for as long as the listener lives, and that is what
+makes two eras behave on a face of unrelated POSTs. A connector that opens with
+`initialize` puts the *whole face* on the older, handshake-based semantics, and
+every later POST is served that way — the era is sticky, and no POST on this
+face carries the `_meta` that would say otherwise. For the single loopback
+consumer this face exists for, that is the right shape. The price is
+`object.destroy`: on the older semantics the question is a request on the same
+connection, which no later POST can answer, so a connector that handshakes its
+way in can never carry that verb out.
+
 See also: [the command line](cli.md) · [architecture](architecture.md)

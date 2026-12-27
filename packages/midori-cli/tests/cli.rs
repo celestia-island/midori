@@ -3,8 +3,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 fn midori(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_midori"))
@@ -363,4 +366,234 @@ fn help_names_every_command() {
     for flag in ["--screenshot", "--frames", "--timeout"] {
         assert!(text.contains(flag), "{flag} missing from {text}");
     }
+}
+
+// ---- the HTTP face -------------------------------------------------------
+
+/// One raw HTTP exchange with a serving face: `raw` in; the status code, the
+/// head and the body out. The face closes every connection, so reading to
+/// the end is the whole answer.
+fn exchange(addr: SocketAddr, raw: &str) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut whole = Vec::new();
+    stream.read_to_end(&mut whole).unwrap();
+    let text = String::from_utf8_lossy(&whole).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let code = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|word| word.parse().ok())
+        .unwrap_or(0);
+    (code, head.to_owned(), body.to_owned())
+}
+
+/// One `POST /mcp` of `body`, a connector's whole call.
+fn post_body(addr: SocketAddr, body: &str) -> (u16, String, String) {
+    exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: midori\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+/// An `Xvfb` of this test's own, on a display nothing else claims — the
+/// posture of `tools/mcp_shot.py`, which knows why `xvfb-run -a` is a race:
+/// a display whose lock file stands but whose server is long gone makes
+/// Xvfb refuse to start. The first display with neither a lock nor a socket
+/// is taken; the guard kills the server, reaps it, and takes its lock and
+/// socket down — a *killed* server leaves both behind, and the next lane
+/// would then refuse the display for nothing — when the test ends, however
+/// the test ends.
+struct Xvfb {
+    child: std::process::Child,
+    number: usize,
+}
+
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // The server was dead and was this test's; the two files it made are
+        // its to take down too.
+        let _ = std::fs::remove_file(format!("/tmp/.X{}-lock", self.number));
+        let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{}", self.number));
+    }
+}
+
+/// The binary under test, so a panic anywhere in the test still kills and
+/// reaps it — a serving binary left running would hold its port and its
+/// window's Xvfb for nothing.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start_xvfb() -> Option<(Xvfb, String)> {
+    for number in 200..280 {
+        let lock = format!("/tmp/.X{number}-lock");
+        let socket = format!("/tmp/.X11-unix/X{number}");
+        if Path::new(&lock).exists() || Path::new(&socket).exists() {
+            continue;
+        }
+        let Ok(child) = Command::new("Xvfb")
+            .arg(format!(":{number}"))
+            .args(["-screen", "0", "1440x900x24", "-nolisten", "tcp"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            // No `Xvfb` on this machine, or none this user may run.
+            return None;
+        };
+        let mut taken = Xvfb { child, number };
+        // The socket stands when the server is accepting. A server that
+        // died at once — a display number Xvfb refuses — is passed over.
+        let mut ready = false;
+        for _ in 0..100 {
+            if Path::new(&socket).exists() {
+                ready = true;
+                break;
+            }
+            if matches!(taken.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if ready {
+            return Some((taken, format!(":{number}")));
+        }
+        // Dropping `taken` kills and reaps it; the next number is tried.
+    }
+    None
+}
+
+/// The real binary serves the wire over the HTTP face: a connector's three
+/// POSTs — the handshake, the list, and a read of the scene — are each
+/// answered 200 with one JSON object, and the list is the eleven tools. This
+/// lane runs the windowed binary (the serving face shows the scene it is
+/// being fed edits for), so it needs a screen: the session's `DISPLAY` when
+/// there is one, an `Xvfb` of the test's own otherwise — taken down, and
+/// its process reaped, before the test returns.
+#[test]
+fn the_http_face_serves_the_wire_to_a_connector() {
+    let mut xvfb = None;
+    let display = match std::env::var("DISPLAY") {
+        Ok(display) if !display.is_empty() => display,
+        _ => {
+            let Some((taken, name)) = start_xvfb() else {
+                panic!(
+                    "no DISPLAY and no free Xvfb display: this lane needs a screen to run the windowed binary in"
+                );
+            };
+            xvfb = Some(taken);
+            name
+        }
+    };
+    // A port nobody holds. It is let go before the binary binds it, and the
+    // window in between is the test's only race — over a port chosen at
+    // random, on a loopback nothing else claims.
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut child = Child(
+        Command::new(env!("CARGO_BIN_EXE_midori"))
+            .args([
+                "run",
+                &scene("hello.toml").display().to_string(),
+                "--serve-mcp-http",
+                &format!("127.0.0.1:{port}"),
+            ])
+            .env("DISPLAY", &display)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the `midori` binary was built for this test"),
+    );
+    // Standard error is drained as it comes, so a logging binary cannot
+    // fill the pipe and stall on it, and what it said is still here to
+    // read when an assertion fails.
+    let errors = {
+        let mut stderr = child.0.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        })
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut ready = false;
+    for _ in 0..1200 {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            ready = true;
+            break;
+        }
+        if let Ok(Some(status)) = child.0.try_wait() {
+            let said = errors.join().unwrap_or_default();
+            let tail: Vec<&str> = said.lines().rev().take(10).collect();
+            panic!(
+                "the binary left before its face listened ({status}): {}",
+                tail.join(" | ")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(ready, "the HTTP face never answered on {addr}");
+
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"connector","version":"0"}}}"#;
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+    let describe = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene.describe","arguments":{}}}"#;
+    let mut tools = 0;
+    for request in [initialize, list, describe] {
+        let (status, head, body) = post_body(addr, request);
+        assert_eq!(status, 200, "{head}");
+        // The whole body is one object — the framing this face promises a
+        // connector that reads one `resp.json()` per call.
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(answer.get("error").is_none(), "{answer}");
+        if request == list {
+            tools = answer["result"]["tools"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0);
+        }
+    }
+    assert_eq!(tools, 11, "the list is the eleven tools");
+
+    child.0.kill().unwrap();
+    let _ = child.0.wait();
+    // The display of the test's own goes down with it: killed, reaped, and
+    // its lock and socket taken down, so nothing is left for the next lane
+    // to trip over.
+    if let Some(mut guard) = xvfb {
+        let _ = guard.child.kill();
+        guard.child.wait().unwrap();
+        drop(guard);
+    }
+}
+
+/// A non-loopback address is refused before anything opens: the refusal is
+/// the exit status and the words that say why, and no window is ever asked
+/// for — which is why this test needs no display.
+#[test]
+fn a_non_loopback_http_face_is_refused_before_any_window() {
+    let output = midori(&[
+        "run",
+        &scene("hello.toml").display().to_string(),
+        "--serve-mcp-http",
+        "0.0.0.0:3023",
+    ]);
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("loopback"), "{}", stderr(&output));
 }

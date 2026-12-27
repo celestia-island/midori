@@ -21,6 +21,8 @@
 #![forbid(unsafe_code)]
 
 pub mod editor;
+pub mod http;
+pub use http::spawn_http;
 
 use std::io;
 use std::io::{BufRead, BufReader, Write};
@@ -2262,8 +2264,9 @@ pub fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
 /// A lock, taken back rather than given up for lost when a holder panicked.
 ///
 /// What is behind it — a document, a revision, a history, an account of
-/// reloads — is plain data, so a panic leaves no invariant half-written.
-fn lock_of<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+/// reloads, the HTTP face's protocol server — is plain data, so a panic
+/// leaves no invariant half-written.
+pub(crate) fn lock_of<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
