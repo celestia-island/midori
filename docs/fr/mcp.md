@@ -47,7 +47,7 @@ Une requête à laquelle il manque l'un ou l'autre est rejetée avec `-32602`. U
 révision que ce serveur ne parle pas est rejetée avec `-32022`, et la réponse
 nomme celles qu'il parle. `server/discover` rapporte `supportedVersions`, les
 capacités (`{"tools": {}}`) et des instructions pour un modèle. `tools/list`
-répond avec les dix outils avec `ttlMs` et `cacheScope` en tête du résultat, et non
+répond avec les onze outils avec `ttlMs` et `cacheScope` en tête du résultat, et non
 dans `_meta`.
 
 Un résultat est `structuredContent` — le JSON propre au verbe — plus le même JSON
@@ -55,13 +55,13 @@ en un bloc de texte, pour les clients qui ne lisent que du texte. Un verbe qui
 refuse est un *résultat* avec `isError: true`, parce qu'un refus est au modèle de
 le corriger, non au transport d'y renoncer.
 
-## Les dix verbes
+## Les onze verbes
 
 | Verbe | Intention | Refuse |
 | --- | --- | --- |
-| `scene.describe` | L'id, la révision, l'empreinte, le mode de caméra, le nombre d'objets. | Rien ; lecture seule. |
+| `scene.describe` | L'id, la révision, l'empreinte, le mode de caméra, le nombre d'objets, les caméras qu'elle nomme. | Rien ; lecture seule. |
 | `object.get` | Un objet par id : genre, transformation, config. | Un id qu'aucun objet n'a. |
-| `object.query` | Des objets par genre et un champ de config ; 50 par défaut. | Rien ; lecture seule. |
+| `object.query` | Des objets par id, par genre et un champ de config ; 50 par défaut. | Un id qu'aucun objet n'a. |
 | `scene.diff` | Ce qui a changé entre deux révisions. | Une révision absente de l'historique. |
 | `object.spawn` | Un nouvel objet : genre, config, position. | Une révision périmée, un id déjà pris, une écriture rejetée. |
 | `object.update` | Des clés de config existantes, ou des axes. | Une révision périmée, une clé qui lui manque, une opération sans effet. |
@@ -69,10 +69,38 @@ le corriger, non au transport d'y renoncer.
 | `object.destroy` | Un objet, avec son sous-arbre. | Une révision périmée, un id manquant, pas de confirmation. |
 | `scene.transaction` | Plusieurs opérations, toutes ou aucune. | Une révision périmée, plus de 20 opérations, une opération sans effet. |
 | `scene.history` | `list`, `undo` ou `redo`. | Un pas au-delà d'une des deux extrémités de l'historique. |
+| `scene.shot` | Une image de la scène telle qu'elle est : son empreinte et le fichier ; en ligne sur demande. | Une caméra que la scène ne nomme pas, une empreinte dépassée, un nom qui n'est pas un `.png` à côté de la scène, ou pas de moteur de rendu raccordé. |
 
 `binding.attach` n'en fait pas partie. Il lui faut une source de données à
 laquelle se rattacher, et le moteur n'en a pas encore, si bien que le dixième
 verbe est `scene.validate` plutôt qu'un verbe qui ne fait rien.
+
+## Prendre une image
+
+`scene.shot` photographie la scène telle qu'elle est et ne consomme aucune
+révision : la réponse porte l'empreinte de l'image (`sha256:` des propres
+octets du PNG — deux moteurs qui s'accordent sur le document peuvent ne pas
+s'accorder sur le pixel), la révision et l'empreinte du document qu'elle a
+lues, la caméra, l'instant, la taille, et où se trouve le fichier. Par défaut
+l'image elle-même reste hors de la réponse — une session qui lit une scène n'a
+pas besoin de chaque image d'elle dans la transcription — et `inline: true`
+l'ajoute comme `png_b64`.
+
+`camera` nomme une entrée `[[cameras]]` ; sans elle, c'est la caméra de la
+fenêtre qui est photographiée, à la taille de la fenêtre. `at` épingle
+l'horloge de la scène, en secondes, exactement comme le fait `midori render
+--at` : sur la même machine, la même caméra au même instant donne la même
+empreinte, quoi que fasse d'autre le moteur de rendu. `expect_digest` refuse
+la prise quand le document n'est plus celui que l'appelant a lu. `out_path`
+nomme le fichier, un seul `.png` à côté de la scène ; sans nom, l'image se
+nomme elle-même `shot-<at>.png`, si bien que deux prises d'un même instant
+tombent dans un même fichier.
+
+Une prise demande un moteur de rendu. Ce crate ne travaille que sur des
+documents : celui qui ouvre la scène en raccorde un — le binaire derrière
+`midori run --serve-mcp` photographie avec sa propre voie `midori render --at`,
+lancée comme processus enfant sur une copie du document écrite à côté de la
+scène. Sans lui, le verbe refuse plutôt que de faire semblant.
 
 ## Confirmation
 

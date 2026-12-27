@@ -42,7 +42,7 @@ On the stateless semantics, every request's `params._meta` must contain:
 A request missing either is rejected with `-32602`. A revision this server does
 not speak is rejected with `-32022`, and the answer names the ones it does.
 `server/discover` reports `supportedVersions`, the capabilities
-(`{"tools": {}}`) and instructions for a model. `tools/list` answers the ten
+(`{"tools": {}}`) and instructions for a model. `tools/list` answers the eleven
 tools with `ttlMs` and `cacheScope` at the top of the result, not in `_meta`.
 
 A result is `structuredContent` — the verb's own JSON — plus the same JSON as
@@ -50,13 +50,13 @@ one text block for clients that read only text. A verb that refuses is a
 *result* with `isError: true`, because a refusal is the model's to fix, not the
 transport's to give up on.
 
-## The ten verbs
+## The eleven verbs
 
 | Verb | Intent | Refuses |
 | --- | --- | --- |
-| `scene.describe` | Id, revision, digest, camera mode, object count. | Nothing; reads only. |
+| `scene.describe` | Id, revision, digest, camera mode, object count, and the cameras it names. | Nothing; reads only. |
 | `object.get` | One object by id: kind, transform, config. | An id no object has. |
-| `object.query` | Objects by kind and one config field; 50 by default. | Nothing; reads only. |
+| `object.query` | Objects by id, by kind and one config field; 50 by default. | An id no object has. |
 | `scene.diff` | What changed between two revisions. | A revision not in the history. |
 | `object.spawn` | A new object: kind, config, position. | A stale revision, a used id, a rejected write. |
 | `object.update` | Existing config keys, or axes. | A stale revision, a key it lacks, a no-op. |
@@ -64,10 +64,35 @@ transport's to give up on.
 | `object.destroy` | One object, with its subtree. | A stale revision, a missing id, no confirmation. |
 | `scene.transaction` | Several operations, all or none. | A stale revision, over 20 ops, a no-op. |
 | `scene.history` | `list`, `undo` or `redo`. | A step past either end of the history. |
+| `scene.shot` | One picture of the scene as it stands: its digest and the file; inline on request. | A camera the scene does not name, a digest it is past, a name that is not one `.png` beside the scene, or no renderer wired. |
 
 `binding.attach` is not among them. It needs a data source to attach to, and the
 engine has none yet, so the tenth verb is `scene.validate` rather than a verb
 that does nothing.
+
+## Taking a picture
+
+`scene.shot` photographs the scene as it stands and consumes no revision: the
+answer carries the picture's digest (`sha256:` of the PNG's own bytes — two
+engines that agree on the document can still disagree on a pixel), the revision
+and the document digest it read, the camera, the instant, the size, and where
+the file stands. By default the picture itself stays out of the answer — a
+session that reads a scene does not need every picture of it in the transcript —
+and `inline: true` adds it as `png_b64`.
+
+`camera` names a `[[cameras]]` entry; without it the window camera is shot, at
+the window's size. `at` pins the scene's clock, in seconds, exactly as
+`midori render --at` does: the same camera at the same instant hashes the same,
+on the same machine, whatever else the renderer was doing. `expect_digest`
+refuses the shot when the document is no longer the one the caller read.
+`out_path` names the file, one `.png` beside the scene; unnamed, the shot
+names itself `shot-<at>.png`, so two shots of one instant land in one file.
+
+A shot needs a renderer. This crate works on documents alone: whoever opens the
+scene wires one — the binary behind `midori run --serve-mcp` photographs with
+its own `midori render --at` lane, run as a child process on a copy of the
+document written beside the scene. Without one, the verb refuses rather than
+pretends.
 
 ## Confirmation
 
