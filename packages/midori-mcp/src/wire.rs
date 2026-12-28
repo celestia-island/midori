@@ -61,7 +61,7 @@ use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{PROTOCOL_REVISION, SceneState, ToolError, server_info, tools};
+use crate::{PROTOCOL_REVISION, SceneState, ToolError, resolve_tool_name, server_info, tools};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -90,13 +90,13 @@ const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 /// What a client is told about using this server, where the protocol has a
 /// place for it.
 const INSTRUCTIONS: &str = "This server edits one scene, object by object, and shows every change in its \
-window. Read first: `scene.describe` gives the revision, and every write must pass that revision as \
-`expect_revision` — a stale revision is refused and changes nothing. Paint with `object.update`: \
+window. Read first: `scene_describe` gives the revision, and every write must pass that revision as \
+`expect_revision` — a stale revision is refused and changes nothing. Paint with `object_update`: \
 existing config keys, or the axes of a position (an axis you leave out keeps its value). A write \
 that would leave the scene with a problem it does not have — a kind no plugin owns, a value a plugin \
-refuses, a position that is not finite — is refused and costs no revision; `scene.validate` says \
-what is wrong. Removing an object asks the user to confirm. `scene.history` undoes and redoes, one \
-revision at a time. A picture: `scene.shot` renders the scene as it stands and answers the PNG's \
+refuses, a position that is not finite — is refused and costs no revision; `scene_validate` says \
+what is wrong. Removing an object asks the user to confirm. `scene_history` undoes and redoes, one \
+revision at a time. A picture: `scene_shot` renders the scene as it stands and answers the PNG's \
 digest and its file, the picture itself only when asked with `inline`.";
 
 /// The codes an answer can carry: JSON-RPC 2.0's own, and the one the protocol
@@ -539,14 +539,20 @@ impl Server {
                 None,
             ))];
         };
-        if !tools().iter().any(|tool| &tool.name == name) {
+        // The verbs are published under underscore names; a dotted spelling
+        // from before the rename is the same tool. Resolve before anything
+        // reads the name, so the question, the confirmation and the answer
+        // all carry the published spelling. A name that resolves to nothing
+        // is refused here, spelled the way the caller wrote it.
+        let Some(tool) = resolve_tool_name(name) else {
             return vec![line(&error(
                 id,
                 Code::InvalidParams,
                 format!("Unknown tool: {name}"),
                 None,
             ))];
-        }
+        };
+        let name: &str = &tool;
         let arguments = match params.get("arguments") {
             None | Some(Value::Null) => json!({}),
             Some(value @ Value::Object(_)) => value.clone(),
@@ -806,10 +812,11 @@ fn tool_list() -> Vec<Value> {
         .map(|tool| {
             let mut schema = tool.input_schema;
             let mut description = tool.description;
-            if tool.name == "object.destroy" {
+            if tool.name == "object_destroy" {
                 description = "Remove one object, with everything written under it. The user is \
 asked to agree first; nothing is removed if they do not."
                     .to_owned();
+                description.push_str(" Formerly `object.destroy`.");
                 if let Some(Value::Object(properties)) = schema.get_mut("properties") {
                     properties.remove("confirm_token");
                 }
@@ -878,10 +885,10 @@ fn unconfirmed(name: &str, mut arguments: Value) -> Value {
     let Value::Object(fields) = &mut arguments else {
         return arguments;
     };
-    if name == "object.destroy" {
+    if name == "object_destroy" {
         fields.remove("confirm_token");
     }
-    if name == "scene.transaction"
+    if name == "scene_transaction"
         && let Some(Value::Array(operations)) = fields.get_mut("ops")
     {
         for operation in operations {
@@ -905,7 +912,7 @@ fn confirmed(name: &str, arguments: &Value) -> Value {
     let agree = |args: &mut Map<String, Value>| {
         args.insert("confirm_token".into(), json!("confirm"));
     };
-    if name == "object.destroy" {
+    if name == "object_destroy" {
         agree(&mut arguments);
     }
     if let Some(Value::Array(operations)) = arguments.get_mut("ops") {
@@ -1282,17 +1289,17 @@ color = "#e6edf3"
         assert_eq!(
             names,
             [
-                "scene.describe",
-                "object.get",
-                "object.query",
-                "scene.diff",
-                "object.spawn",
-                "object.update",
-                "scene.validate",
-                "object.destroy",
-                "scene.transaction",
-                "scene.history",
-                "scene.shot",
+                "scene_describe",
+                "object_get",
+                "object_query",
+                "scene_diff",
+                "object_spawn",
+                "object_update",
+                "scene_validate",
+                "object_destroy",
+                "scene_transaction",
+                "scene_history",
+                "scene_shot",
             ]
         );
         for tool in listed {
@@ -1307,7 +1314,7 @@ color = "#e6edf3"
         }
         let destroy = listed
             .iter()
-            .find(|tool| tool["name"] == "object.destroy")
+            .find(|tool| tool["name"] == "object_destroy")
             .unwrap();
         assert!(
             destroy["inputSchema"]["properties"]
@@ -1334,6 +1341,160 @@ color = "#e6edf3"
             "{}",
             result["_meta"]
         );
+    }
+
+    #[test]
+    fn tools_list_publishes_underscore_names_alone() {
+        let mut server = Server::new().unwrap();
+        let mut state = fresh();
+        let (result, error) = answered(&mut server, &mut state, &modern("tools/list", json!({})));
+        assert!(error.is_null(), "{error}");
+        let listed = result["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), 11, "the whole verb set, listed and no other");
+        // MUT:names-lose-the-dots — the names go to a consumer whose
+        // tool-name alphabet has no dot in it, so every published name clears
+        // `^[a-z0-9_]+$`; one dotted name on the list is the failure this pins.
+        for tool in listed {
+            let name = tool["name"].as_str().unwrap();
+            assert!(!name.contains('.'), "`{name}` still carries a dot");
+            assert!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "`{name}` is not a name a `^[a-z0-9_]+$` consumer can take"
+            );
+            assert!(
+                tool["description"].as_str().unwrap().contains("Formerly"),
+                "the reader is told what the name was: {}",
+                tool["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn every_verb_answers_alike_to_its_published_and_its_dotted_name() {
+        // MUT:alias-pair-identical-bytes — the dotted spelling is an alias,
+        // and an alias that changed one byte of the answer would be a second
+        // verb, so both spellings answer the same fixture with the same line.
+        // A write runs each spelling against a state of its own, opened at the
+        // same revision, so the revision arithmetic cannot separate them; the
+        // clock is pinned and the server is one, so a question's token is the
+        // same bytes too.
+        let verbs: [(&str, &str, Value); 11] = [
+            ("scene_describe", "scene.describe", json!({})),
+            ("object_get", "object.get", json!({ "id": "plate" })),
+            ("object_query", "object.query", json!({ "kind": "ui.text" })),
+            (
+                "scene_diff",
+                "scene.diff",
+                json!({ "from_revision": 1, "to_revision": 1 }),
+            ),
+            (
+                "object_spawn",
+                "object.spawn",
+                json!({ "id": "note", "kind": "ui.text", "config": { "text": "x" }, "expect_revision": 1 }),
+            ),
+            (
+                "object_update",
+                "object.update",
+                json!({ "id": "plate", "config": { "color": "#111111" }, "expect_revision": 1 }),
+            ),
+            ("scene_validate", "scene.validate", json!({})),
+            (
+                "object_destroy",
+                "object.destroy",
+                json!({ "id": "label", "expect_revision": 1 }),
+            ),
+            (
+                "scene_transaction",
+                "scene.transaction",
+                json!({
+                    "expect_revision": 1,
+                    "ops": [
+                        { "op": "object.update", "args": { "id": "plate", "config": { "color": "#222222" } } }
+                    ]
+                }),
+            ),
+            ("scene_history", "scene.history", json!({ "op": "list" })),
+            ("scene_shot", "scene.shot", json!({})),
+        ];
+        for (published, older, arguments) in verbs {
+            let clock = Arc::new(AtomicU64::new(1_000));
+            let mut server = Server::new().unwrap().with_clock({
+                let clock = clock.clone();
+                move || clock.load(Ordering::Relaxed)
+            });
+            let answer = |server: &mut Server, name: &str| {
+                let mut state = fresh();
+                let Outcome::Lines(mut lines) =
+                    server.handle(&mut state, &call(name, arguments.clone()))
+                else {
+                    panic!("{name} is answered");
+                };
+                assert_eq!(lines.len(), 1, "{name}");
+                lines.swap_remove(0)
+            };
+            let by_published = answer(&mut server, published);
+            let by_dotted = answer(&mut server, older);
+            assert_eq!(by_published, by_dotted, "{published} against {older}");
+            let read = parsed(&by_published)["result"].clone();
+            if published == "object_destroy" {
+                // Removal asks first: the alias took the call to the same
+                // question, and neither spelling removed anything.
+                assert_eq!(read["resultType"], "input_required", "{published}");
+                continue;
+            }
+            if published == "scene_shot" {
+                // No shooter is wired here, so the answer is the refusal —
+                // the same refusal under either spelling.
+                assert_eq!(read["isError"], true, "{published}");
+                continue;
+            }
+            assert_eq!(read["isError"], false, "{published}: {read}");
+            if published == "object_update" {
+                assert_eq!(read["structuredContent"]["revision"], 2, "{read}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_resolves_to_nothing_is_refused_as_it_was_written() {
+        // MUT:unknown-name-stays-unknown — a mapping that answered every
+        // dotted name it was handed would invent tools the list denies, so an
+        // unknown spelling, dotted or not, meets the refusal that met it
+        // before, spelled the way the caller wrote it.
+        let mut server = Server::new().unwrap();
+        let mut state = fresh();
+        for invented in ["scene.nope", "scene_nope"] {
+            let (_, error) = answered(&mut server, &mut state, &call(invented, json!({})));
+            assert_eq!(error["code"], -32602, "{invented}");
+            assert_eq!(
+                error["message"],
+                format!("Unknown tool: {invented}"),
+                "the caller reads back the spelling it sent"
+            );
+        }
+        assert_eq!(state.edits(), 0);
+    }
+
+    #[test]
+    fn the_older_handshake_takes_both_spellings_of_a_name_too() {
+        // MUT:alias-both-eras — the spelling is resolved ahead of the eras,
+        // so a handshake client and a stateless client meet the same names;
+        // each request below is one raw line in and one raw line out, the
+        // framing the standard streams carry.
+        let (mut server, mut state) = opened(false, "2025-06-18");
+        for name in ["scene_describe", "scene.describe"] {
+            let (result, error) = answered(
+                &mut server,
+                &mut state,
+                &older("tools/call", json!({ "name": name, "arguments": {} })),
+            );
+            assert!(error.is_null(), "{name}: {error}");
+            assert_eq!(result["isError"], false, "{name}");
+            assert_eq!(result["structuredContent"]["revision"], 1, "{name}");
+        }
     }
 
     #[test]

@@ -71,6 +71,8 @@ le corriger, non au transport d'y renoncer.
 | `scene.history` | `list`, `undo` ou `redo`. | Un pas au-delà d'une des deux extrémités de l'historique. |
 | `scene.shot` | Une image de la scène telle qu'elle est : son empreinte et le fichier ; en ligne sur demande. | Une caméra que la scène ne nomme pas, une empreinte dépassée, un nom qui n'est pas un `.png` à côté de la scène, ou pas de moteur de rendu raccordé. |
 
+Chaque outil est publié sous son nom à souligné (`scene_describe`, et non `scene.describe`), et `tools/call` accepte toujours l'ancienne orthographe à points comme alias.
+
 `binding.attach` n'en fait pas partie. Il lui faut une source de données à
 laquelle se rattacher, et le moteur n'en a pas encore, si bien que le dixième
 verbe est `scene.validate` plutôt qu'un verbe qui ne fait rien.
