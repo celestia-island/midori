@@ -560,61 +560,82 @@ pub fn tools() -> Vec<ToolSpec> {
     }
     vec![
         spec::<DescribeArgs>(
-            "scene.describe",
-            "The scene's id, revision, digest, camera mode and how many objects it holds.",
+            "scene_describe",
+            "The scene's id, revision, digest, camera mode and how many objects it holds. Formerly `scene.describe`.",
             Annotations::reading(),
         ),
         spec::<GetArgs>(
-            "object.get",
-            "One object, by id, with its kind, transform and config.",
+            "object_get",
+            "One object, by id, with its kind, transform and config. Formerly `object.get`.",
             Annotations::reading(),
         ),
         spec::<QueryArgs>(
-            "object.query",
-            "Objects of a kind, optionally where a config key has a value; returns ids and fields, not geometry.",
+            "object_query",
+            "Objects of a kind, optionally where a config key has a value; returns ids and fields, not geometry. Formerly `object.query`.",
             Annotations::reading(),
         ),
         spec::<DiffArgs>(
-            "scene.diff",
-            "What changed between two revisions: the objects and the keys, so a change can be reviewed.",
+            "scene_diff",
+            "What changed between two revisions: the objects and the keys, so a change can be reviewed. Formerly `scene.diff`.",
             Annotations::reading(),
         ),
         spec::<SpawnArgs>(
-            "object.spawn",
-            "A new object from a kind a plugin owns, a config and a position; the id must be unused.",
+            "object_spawn",
+            "A new object from a kind a plugin owns, a config and a position; the id must be unused. Formerly `object.spawn`.",
             Annotations::adding(),
         ),
         spec::<UpdateArgs>(
-            "object.update",
-            "Change one object's paint — existing config keys, or the axes of its position — against an expected revision.",
+            "object_update",
+            "Change one object's paint — existing config keys, or the axes of its position — against an expected revision. Formerly `object.update`.",
             Annotations::changing(),
         ),
         spec::<ValidateArgs>(
-            "scene.validate",
-            "Check the document and report what is wrong with it.",
+            "scene_validate",
+            "Check the document and report what is wrong with it. Formerly `scene.validate`.",
             Annotations::reading(),
         ),
         spec::<DestroyArgs>(
-            "object.destroy",
-            "Remove one object, with everything written under it. Replay cannot bring it back, so it needs `confirm_token = \"confirm\"`.",
+            "object_destroy",
+            "Remove one object, with everything written under it. Replay cannot bring it back, so it needs `confirm_token = \"confirm\"`. Formerly `object.destroy`.",
             Annotations::changing(),
         ),
         spec::<TransactionArgs>(
-            "scene.transaction",
-            "Several operations, all or none, against one expected revision; one revision when it commits.",
+            "scene_transaction",
+            "Several operations, all or none, against one expected revision; one revision when it commits. Formerly `scene.transaction`.",
             Annotations::changing(),
         ),
         spec::<HistoryArgs>(
-            "scene.history",
-            "List the revisions, undo one, or redo one.",
+            "scene_history",
+            "List the revisions, undo one, or redo one. Formerly `scene.history`.",
             Annotations::changing(),
         ),
         spec::<ShotArgs>(
-            "scene.shot",
-            "One picture of the scene as it stands: its digest and where the PNG stands, or the picture itself with `inline`. Needs a renderer on the server.",
+            "scene_shot",
+            "One picture of the scene as it stands: its digest and where the PNG stands, or the picture itself with `inline`. Needs a renderer on the server. Formerly `scene.shot`.",
             Annotations::reading(),
         ),
     ]
+}
+
+/// The name a tool answers to: the name `tools/list` publishes, or an older
+/// dotted spelling of it, mapped onto the published one. The verbs are
+/// published without dots — a consumer of this list writes tool names into
+/// places where a dot is not a legal character — and a client written before
+/// the rename keeps working: both spellings name the same verb and answer
+/// identically. A name that maps to nothing names no tool.
+pub fn resolve_tool_name(name: &str) -> Option<String> {
+    let published = tools();
+    let listed = |candidate: &str| published.iter().any(|tool| tool.name == candidate);
+    if listed(name) {
+        return Some(name.to_owned());
+    }
+    if name.contains('.') {
+        let mapped = name.replace('.', "_");
+        if listed(&mapped) {
+            return Some(mapped);
+        }
+    }
+    None
 }
 
 /// What checks a document beyond the envelope: the plugins that own its kinds.
@@ -834,19 +855,31 @@ impl SceneState {
     }
 
     /// Calls a tool by name with JSON arguments.
+    ///
+    /// The name is the one `tools/list` publishes, or an older dotted
+    /// spelling of it — [`resolve_tool_name`] maps the two onto the one verb,
+    /// so whoever calls this crate by hand and whoever calls over the wire
+    /// meet the same tools.
     pub fn call(&mut self, name: &str, arguments: Value) -> Result<Value, ToolError> {
-        match name {
-            "scene.describe" => self.describe(arguments),
-            "object.get" => self.get(arguments),
-            "object.query" => self.query(arguments),
-            "scene.diff" => self.diff(arguments),
-            "object.spawn" => self.spawn(arguments),
-            "object.update" => self.update(arguments),
-            "scene.validate" => self.validate(arguments),
-            "object.destroy" => self.destroy(arguments),
-            "scene.transaction" => self.transaction(arguments),
-            "scene.history" => self.history_op(arguments),
-            "scene.shot" => self.shot(arguments),
+        let Some(resolved) = resolve_tool_name(name) else {
+            return Err(ToolError::NoSuchTool {
+                name: name.to_owned(),
+            });
+        };
+        match resolved.as_str() {
+            "scene_describe" => self.describe(arguments),
+            "object_get" => self.get(arguments),
+            "object_query" => self.query(arguments),
+            "scene_diff" => self.diff(arguments),
+            "object_spawn" => self.spawn(arguments),
+            "object_update" => self.update(arguments),
+            "scene_validate" => self.validate(arguments),
+            "object_destroy" => self.destroy(arguments),
+            "scene_transaction" => self.transaction(arguments),
+            "scene_history" => self.history_op(arguments),
+            "scene_shot" => self.shot(arguments),
+            // `resolve_tool_name` answers with a listed name alone, so this
+            // arm sits unread; it keeps the match total without a panic.
             other => Err(ToolError::NoSuchTool {
                 name: other.to_owned(),
             }),
@@ -1694,17 +1727,17 @@ color = "#e6edf3"
         assert_eq!(
             names,
             [
-                "scene.describe",
-                "object.get",
-                "object.query",
-                "scene.diff",
-                "object.spawn",
-                "object.update",
-                "scene.validate",
-                "object.destroy",
-                "scene.transaction",
-                "scene.history",
-                "scene.shot",
+                "scene_describe",
+                "object_get",
+                "object_query",
+                "scene_diff",
+                "object_spawn",
+                "object_update",
+                "scene_validate",
+                "object_destroy",
+                "scene_transaction",
+                "scene_history",
+                "scene_shot",
             ]
         );
         for tool in &tools {
@@ -1715,26 +1748,26 @@ color = "#e6edf3"
         // that takes arguments names them, because the schema comes from the
         // type rather than from a hand-written string.
         for (name, fields) in [
-            ("object.get", vec!["id"]),
+            ("object_get", vec!["id"]),
             (
-                "object.query",
+                "object_query",
                 vec!["id", "kind", "config_key", "config_value", "limit"],
             ),
             (
-                "scene.shot",
+                "scene_shot",
                 vec!["camera", "at", "expect_digest", "out_path", "inline"],
             ),
-            ("scene.diff", vec!["from_revision", "to_revision"]),
+            ("scene_diff", vec!["from_revision", "to_revision"]),
             (
-                "object.spawn",
+                "object_spawn",
                 vec!["id", "kind", "config", "transform", "expect_revision"],
             ),
             (
-                "object.destroy",
+                "object_destroy",
                 vec!["id", "expect_revision", "confirm_token"],
             ),
-            ("scene.transaction", vec!["ops", "expect_revision"]),
-            ("scene.history", vec!["op"]),
+            ("scene_transaction", vec!["ops", "expect_revision"]),
+            ("scene_history", vec!["op"]),
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             let properties = tool.input_schema["properties"]
@@ -1747,7 +1780,7 @@ color = "#e6edf3"
                 );
             }
         }
-        for name in ["scene.describe", "scene.validate"] {
+        for name in ["scene_describe", "scene_validate"] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert!(
                 tool.input_schema["properties"]
@@ -1761,7 +1794,7 @@ color = "#e6edf3"
         // takes an id, a config map, a position and the revision it expects.
         let update = tools
             .iter()
-            .find(|tool| tool.name == "object.update")
+            .find(|tool| tool.name == "object_update")
             .unwrap();
         let properties = update.input_schema["properties"].as_object().unwrap();
         for field in ["id", "config", "transform", "expect_revision"] {
@@ -1779,18 +1812,18 @@ color = "#e6edf3"
     #[test]
     fn every_tool_says_how_it_treats_the_scene_under_the_protocols_own_names() {
         let reading = [
-            "scene.describe",
-            "object.get",
-            "object.query",
-            "scene.diff",
-            "scene.validate",
-            "scene.shot",
+            "scene_describe",
+            "object_get",
+            "object_query",
+            "scene_diff",
+            "scene_validate",
+            "scene_shot",
         ];
         for tool in tools() {
             let hints = serde_json::to_value(tool.annotations).unwrap();
             let expected = if reading.contains(&tool.name.as_str()) {
                 json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true })
-            } else if tool.name == "object.spawn" {
+            } else if tool.name == "object_spawn" {
                 json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false })
             } else {
                 json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false })

@@ -71,6 +71,8 @@ cosa que el modelo debe corregir, no cosa que el transporte deba abandonar.
 | `scene.history` | `list`, `undo` o `redo`. | Un paso más allá de cualquiera de los dos extremos del historial. |
 | `scene.shot` | Una imagen de la escena tal como está: su huella y el archivo; en línea a petición. | Una cámara que la escena no nombra, una huella que ya pasó, un nombre que no es un `.png` junto a la escena, o falta de renderizador acoplado. |
 
+Cada herramienta se publica con su nombre de subrayado (`scene_describe`, no `scene.describe`), y `tools/call` sigue aceptando la escritura antigua con puntos como alias.
+
 `binding.attach` no está entre ellos. Necesita una fuente de datos a la que
 conectarse, y el motor todavía no tiene ninguna, así que el décimo verbo es
 `scene.validate` en lugar de un verbo que no hace nada.

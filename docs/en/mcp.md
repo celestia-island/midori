@@ -66,6 +66,8 @@ transport's to give up on.
 | `scene.history` | `list`, `undo` or `redo`. | A step past either end of the history. |
 | `scene.shot` | One picture of the scene as it stands: its digest and the file; inline on request. | A camera the scene does not name, a digest it is past, a name that is not one `.png` beside the scene, or no renderer wired. |
 
+Each tool is published under its underscore name (`scene_describe`, not `scene.describe`), and `tools/call` still accepts the older dotted spellings as aliases for the same verbs.
+
 `binding.attach` is not among them. It needs a data source to attach to, and the
 engine has none yet, so the tenth verb is `scene.validate` rather than a verb
 that does nothing.

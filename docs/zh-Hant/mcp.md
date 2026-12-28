@@ -61,6 +61,8 @@ pub const PROTOCOL_REVISION: &str = "2026-07-28";
 | `scene.history` | `list`、`undo` 或 `redo`。 | 越過歷史兩端任一步。 |
 | `scene.shot` | 此刻場景的一張照片：摘要與檔案；按需內嵌。 | 場景沒有指名的相機、一個過期的摘要、不是場景旁一個 `.png` 的名字，或者沒有接上渲染器。 |
 
+每個工具都以下劃線名發布（`scene_describe`，而非 `scene.describe`），`tools/call` 仍接受舊的點號拼寫作為別名。
+
 `binding.attach` 不在其中。它需要一個可以附接的資料來源，而引擎還沒有，所以
 第十個動詞是 `scene.validate`，而不是一個什麼都不做的動詞。
 
